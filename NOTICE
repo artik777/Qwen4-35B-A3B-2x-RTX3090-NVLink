@@ -47,3 +47,18 @@ Vendored dependencies retain their original copyright and license notices:
 No model weights are included in this source distribution. The Qwen4-35B-A3B
 base weights and the Integral-Inference/Qwen4-35B-A3B-NVFP4 quantization
 carry their own licenses and notices.
+
+---
+Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
+- Retargeted and optimized for 2x NVIDIA RTX 3090 (Ampere sm_86) with TP=2 over NVLink (NV4),
+  strictly validated at 250.00 W/card on CUDA 13.5.79.
+- Added single-process NVLink TP=2 worker (src/model/tp2_worker.*) and custom fused P2P
+  collectives (src/kernels/comm/nvlink_tp2.*): fused AllReduce + GR residual write + next-layer
+  RMSNorm, Sequence-Parallel GR (SP-GR) with fused in-register H64 + INT8 activation quantization,
+  and sharded TP=2 greedy argmax reduction.
+- Added DP=2 sharded DFlash-2 batched speculative drafting across both GPUs with direct NVLink
+  P2P draft writeback, padded bucket CUDA graphs with dual-GPU startup warmup, and batched cold
+  prefill admission.
+- Added SM86 FP16-accumulate NVFP4 grouped/tiled MoE kernels (moe_grouped_up/down_f16acc_kernel
+  and wgemm_f16acc_tm128_kernel) and unified INT8_H64 SM86 decode kernels (fp8_a16_ksplit_mma,
+  gr_down_ksplit, gr_up_mma_sm86) for lossless NVIDIA ModelOpt QAD + Wave-7 on-policy DFlash-2.

@@ -15,7 +15,7 @@ namespace qwengine::model {
 namespace {
 
 constexpr std::size_t kAlign = 256;
-constexpr int32_t kInitialMappedTokens = 4096;
+constexpr int32_t kInitialMappedTokens = 2048;
 constexpr int32_t kGrowStepTokens = 4096;
 constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 constexpr std::size_t align_up_to(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
@@ -627,9 +627,7 @@ void ModelState::reset(cudaStream_t stream) {
     at = std::max(at, r.offset + r.bytes);
   }
   if (bytes_ > at) CUDA_CHECK(cudaMemsetAsync(base_ + at, 0, bytes_ - at, stream));
-  const kernels::GdnStepControl control{0, 0, 0, 0};
-  CUDA_CHECK(cudaMemcpyAsync(gdn_control_, &control, sizeof(control), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaMemsetAsync(gdn_control_, 0, sizeof(kernels::GdnStepControl), stream));
 }
 
 float* ModelState::gdn_recurrent(int32_t gdn_layer, int32_t pass) const {

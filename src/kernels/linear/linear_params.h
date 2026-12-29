@@ -27,7 +27,13 @@ inline LinearEpilogueParams offset_epilogue_tokens(const LinearEpilogueParams& p
     const std::int64_t t   = offset;
     switch (p.kind) {
     case LinearEpilogue::StoreBf16: r.out = static_cast<__nv_bfloat16*>(p.out) + t * n; break;
-    case LinearEpilogue::StoreF32: r.out = static_cast<float*>(p.out) + t * n; break;
+    case LinearEpilogue::StoreF32:
+        if (p.peer_out != nullptr) {
+            r.token_off = p.token_off + offset;
+        } else {
+            r.out = static_cast<float*>(p.out) + t * n;
+        }
+        break;
     case LinearEpilogue::GrWrite:
         r.out = static_cast<float*>(p.out) + t * 4 * n;
         r.inj = p.inj + t * 4;
@@ -41,6 +47,7 @@ inline LinearEpilogueParams offset_epilogue_tokens(const LinearEpilogueParams& p
     case LinearEpilogue::GrMix:
         r.out = static_cast<__nv_bfloat16*>(p.out) + t * (n / 4);
         r.xn  = p.xn + t * n;
+        if (p.peer_out != nullptr) r.peer_out = static_cast<__nv_bfloat16*>(p.peer_out) + t * (n / 4);
         break;
     }
     return r;

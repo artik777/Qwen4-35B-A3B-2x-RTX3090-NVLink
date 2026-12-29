@@ -9,6 +9,8 @@ constexpr auto kKind = LinearEpilogue::StoreF32;
 using Gemv     = Fp8GemvSchedule<8, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
 using KSplit8  = Fp8A16KSplitSchedule<8, 8, 1>;
 using KSplit16 = Fp8A16KSplitSchedule<8, 16, 1>;
+using Gemm64   = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;
+using Gemm128  = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
 
 template <std::int32_t N>
 void launch_a16_n(const Fp8Call& call) {
@@ -16,7 +18,8 @@ void launch_a16_n(const Fp8Call& call) {
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
     if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit8>(call);
     if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit16>(call);
-    throw std::invalid_argument("draft head: at most 16 columns");
+    if (call.tokens <= 64) return launch_fp8_a16_gemm<Geometry, kKind, Gemm64>(call);
+    return launch_fp8_a16_gemm<Geometry, kKind, Gemm128>(call);
 }
 } // namespace
 

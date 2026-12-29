@@ -34,6 +34,7 @@
 // Prefill paths (eager; host scalars are read at launch): gdn_conv_prefill and gdn_prefill
 // (chunked for the leading T - T%64 tokens, chunk 64, then a recurrent tail; any T >= 1).
 
+#include "core/model_dims.h"
 #include "kernels/common/batch.h"
 
 #include <cuda_bf16.h>
@@ -46,8 +47,8 @@ namespace qwengine::kernels {
 
 namespace gdn_dims {
 inline constexpr std::int32_t kLayers         = 30;
-inline constexpr std::int32_t kQkHeads        = 16;
-inline constexpr std::int32_t kValueHeads     = 32;
+inline constexpr std::int32_t kQkHeads        = dims::kGdnQkHeads;
+inline constexpr std::int32_t kValueHeads     = dims::kGdnValueHeads;
 inline constexpr std::int32_t kHeadDim        = 128;
 inline constexpr std::int32_t kKeyDim         = kQkHeads * kHeadDim;               // 2048
 inline constexpr std::int32_t kValueDim       = kValueHeads * kHeadDim;            // 4096

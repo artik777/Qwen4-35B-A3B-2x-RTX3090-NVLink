@@ -43,9 +43,11 @@ struct Nvfp4Experts {
 // Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
 
 struct MoeDecodeWorkspace {
-    std::int32_t* idx   = nullptr;  // [8][8]
-    float* wts          = nullptr;  // [8][8]
-    __nv_bfloat16* act  = nullptr;  // [8][8][512]
+    std::int32_t* idx          = nullptr;  // [8][8]
+    float* wts                 = nullptr;  // [8][8]
+    __nv_bfloat16* act         = nullptr;  // [8][8][512]
+    float* router_partials     = nullptr;  // [4][8][257]
+    std::uint32_t* router_done = nullptr;  // [1] atomic counter, zero-initialized
 };
 
 std::size_t moe_decode_workspace_bytes();
@@ -54,6 +56,11 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base);  // 256-byte aligned
 // Softmax + top-8 + renormalize over router_logits [M][router_ld] (router_ld = 257).
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
                       std::int32_t* idx, float* wts, cudaStream_t stream);
+
+// Fused BF16 Tensor Core router GEMM [257, 2048] + top-8 softmax routing for M in 1..8.
+void moe_router_and_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w,
+                                 std::int32_t M, float* router_logits,
+                                 const MoeDecodeWorkspace& ws, cudaStream_t stream);
 
 // Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512].
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
@@ -126,12 +133,14 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
 
 void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
                          const MoePrefillWorkspace& ws, cudaStream_t stream,
-                         const MoeNextGrNorm* next_gr = nullptr);
+                         const MoeNextGrNorm* next_gr = nullptr, float* X_peer = nullptr,
+                         std::int32_t split_t = 0, std::int32_t split_rank = 0);
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,
                  const float* inj, float* X, const MoePrefillWorkspace& ws, cudaStream_t stream,
                  cudaEvent_t y_shared_ready = nullptr,
-                 const MoeNextGrNorm* next_gr = nullptr);
+                 const MoeNextGrNorm* next_gr = nullptr, float* X_peer = nullptr,
+                 std::int32_t split_t = 0, std::int32_t split_rank = 0);
 
 }  // namespace qwengine::kernels

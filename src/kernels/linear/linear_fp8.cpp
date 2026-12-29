@@ -35,7 +35,7 @@ const std::array kShapes{&detail::kFp8N12288K2048,       &detail::kFp8N9216K2048
                          &detail::kFp8N2048K10240,
                          // DMTP draft (after the same-(N, K) entries: find_shape(n, k) keeps them).
                          &detail::kFp8N1024K2048Store,   &detail::kFp8N2048K4096Store,
-                         &detail::kFp8N2048K512Store};
+                         &detail::kFp8N2048K512Store, &detail::kFp8N6144K2048, &detail::kFp8N4608K2048, &detail::kFp8N512K2048SwiGlu, &detail::kFp8N2048K256, &detail::kFp8N2048K2048F32, &detail::kFp8N124160K2048};
 
 const Fp8ShapeEntry* find_shape(std::int32_t n, std::int32_t k) {
     for (const auto* shape : kShapes)
@@ -115,6 +115,21 @@ std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int3
     const auto& shape = require_shape(n, k);
     // Covers a forced A8 call at any T as well as the automatic choice.
     return shape.a8 == nullptr ? 0 : detail::fp8_a8_workspace_bytes(max_tokens, k);
+}
+
+bool linear_fp8_will_use_int8_a8(std::int32_t n, std::int32_t k, std::int32_t tokens,
+                                 Fp8LinearPath path) {
+    const auto* shape = find_shape(n, k);
+    if (shape == nullptr || shape->a8_int8_h64 == nullptr || shape->a8_int8 == nullptr) return false;
+    static const std::int32_t int8_min_override = [] {
+        const char* v = std::getenv("QWENGINE_INT8_A8_MIN_T");
+        return v ? std::atoi(v) : -1;
+    }();
+    const std::int32_t eff_min =
+        int8_min_override > 0 ? int8_min_override : shape->int8_a8_min_tokens;
+    if (path == Fp8LinearPath::A16) return false;
+    if (path == Fp8LinearPath::A8) return true;
+    return tokens >= eff_min;
 }
 
 void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight& weight,

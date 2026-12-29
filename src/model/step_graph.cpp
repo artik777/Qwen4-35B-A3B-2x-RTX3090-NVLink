@@ -1,4 +1,5 @@
 #include "model/step_graph.h"
+#include "kernels/comm/nvlink_tp2.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -190,6 +191,9 @@ void StepRunner::reset_graphs() {
         for (auto& bank : ss.graphs) {
             for (auto& g : bank) g.reset();
         }
+    }
+    if constexpr (dims::kTpSize > 1) {
+        if (auto* tp2 = rt_.tp2_worker()) tp2->reset_graphs();
     }
 }
 
@@ -387,11 +391,23 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     }
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
     if (dmtp_) fwd.dmtp_capture_final_tap(ws.mix, T, s);
-    fwd.lm_head(ws.mix, T, ws.logits, s);
-    if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
+    const bool sharded_greedy =
+        (dims::kTpSize > 1) && (rt_.tp2_worker() != nullptr) && raw_greedy_ && !logit_diagnostics_;
+    if (sharded_greedy) {
+        fwd.lm_head_local(ws.mix, T, ws.logits_half, s);
+        k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, T,
+                                     dims::kLocalVocab, ws.logits_half, out_dev_->target, s);
+    } else {
+        fwd.lm_head(ws.mix, T, ws.logits, s);
+        if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
+    }
     bool transition_done = false;
     if (T == 1) {
-        if (raw_greedy_) {
+        if (sharded_greedy) {
+            step_greedy_accept_from_targets(1, in_dev_, out_dev_, scratch_, nullptr, config_dev_,
+                                            draft && mtp_, s);
+            transition_done = draft && mtp_;
+        } else if (raw_greedy_) {
             step_greedy_decode_1(ws.logits, dims::kVocab, in_dev_, out_dev_, scratch_, config_dev_,
                                  draft && mtp_, s);
             transition_done = draft && mtp_;
@@ -414,7 +430,11 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
             }
         }
     } else {
-        if (raw_greedy_) {
+        if (sharded_greedy) {
+            step_greedy_accept_from_targets(T, in_dev_, out_dev_, scratch_, st.gdn_control(),
+                                            config_dev_, draft && mtp_, s);
+            transition_done = draft && mtp_;
+        } else if (raw_greedy_) {
             step_greedy_verify_accept(ws.logits, T, dims::kVocab, in_dev_, out_dev_, scratch_,
                                       st.gdn_control(), config_dev_, draft && mtp_, s);
             transition_done = draft && mtp_;
@@ -430,6 +450,12 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         // (using double-buffered 8-column record banks, zero extra HBM pass). Join df_bg first
         // (already finished during layers 37..39 + lm_head) so record_gdn_pending + ple_fold
         // overlap on bg_stream with dflash_context_kv_write_all + dflash_draft_block.
+        if constexpr (dims::kTpSize > 1) {
+            if (auto* tp2 = rt_.tp2_worker()) {
+                k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 1, &out_dev_->licensed_count,
+                                 nullptr, s);
+            }
+        }
         if (df_bg) {
             fwd.join_background(s);
         }
@@ -515,6 +541,12 @@ StepResult StepRunner::first_token(int32_t length) {
     in_host_->seq          = rt_.next_seq();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     const float* x_last = ws.X + std::size_t(rows - 1) * dims::kStreamHidden;
+    if constexpr (dims::kTpSize > 1) {
+        if (auto* tp2 = rt_.tp2_worker()) {
+            tp2->begin_first_token_lm_head(rows - 1);
+            k::tp2_begin_step(tp2->rank0_comm(), s);
+        }
+    }
     fwd.final_mixer(rt_.weights().mixer(), x_last, 1, ws.mix, s);
     fwd.lm_head(ws.mix, 1, ws.logits, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, 1, out_dev_, s);
@@ -545,6 +577,9 @@ StepResult StepRunner::first_token(int32_t length) {
     if (draft_dflash) step_draft_confidence(dists_->next, out_dev_, k::kDflashDraftSlots, s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
     CUDA_CHECK(cudaStreamSynchronize(s));
+    if constexpr (dims::kTpSize > 1) {
+        if (auto* tp2 = rt_.tp2_worker()) tp2->wait();
+    }
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return finish(secs, draft);
@@ -626,6 +661,20 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
     }
+    if constexpr (dims::kTpSize > 1) {
+        if (auto* tp2 = rt_.tp2_worker()) {
+            Tp2StepArgs ta;
+            ta.slot           = active_slot_;
+            ta.T              = T;
+            ta.use_graph      = graph;
+            ta.async_ple      = overlap_ple;
+            ta.sharded_greedy = raw_greedy_ && !logit_diagnostics_;
+            ta.in_host_ptr    = in_host_;
+            ta.ple_ready_host = overlap_ple ? const_cast<const uint32_t*>(ple_ready_host_) : nullptr;
+            ta.ensure_cap     = p0 + T + (mtp_ ? kMtpDrafts : 0);
+            tp2->begin_step(ta);
+        }
+    }
     if (graph) {
         graph_slot->launch(s);
     } else {
@@ -642,6 +691,9 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         ple_guard.launched = false;
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
+    if constexpr (dims::kTpSize > 1) {
+        if (auto* tp2 = rt_.tp2_worker()) tp2->wait();
+    }
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r = finish(secs, draft);

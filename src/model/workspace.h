@@ -28,9 +28,9 @@ struct WorkspaceOptions {
   // single sequence): B <= kMaxBatchSeqs sequences x W rows, B * W <= batch_rows. Widens the QSA
   // attention split and batched acceptance workspaces, which batched steps size per row.
   int32_t batch_rows = 0;
-  static constexpr int32_t kMaxBatchSeqs = 8;
+  static constexpr int32_t kMaxBatchSeqs = 32;
   // Rows of a batched step with --slots > 1 (logit_rows is raised to it).
-  static constexpr int32_t kBatchRows = 32;
+  static constexpr int32_t kBatchRows = 256;
 };
 
 struct Workspace {
@@ -93,7 +93,8 @@ struct Workspace {
   __nv_bfloat16* emb_n = nullptr;   // [T][2560]
 
   // Head.
-  float* logits = nullptr;  // [logit_rows][248320]
+  float* logits = nullptr;
+  float* logits_half = nullptr;  // [logit_rows][248320]
 
   // DFlash2 (only populated when options.has_dflash is true).
   int32_t dflash_max_ctx_rows = 0;        // min(max_tokens, kDflashRingCapacity)

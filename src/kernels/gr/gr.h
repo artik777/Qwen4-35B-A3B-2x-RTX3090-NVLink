@@ -51,11 +51,17 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
 // the first call (the kernel leaves them zero).
 // inject (optional, with inj): extra CTAs also form gr_norm's inj from Xn, bit-identical to
 // gr_norm's (pairs with gr_norm(split), which leaves inj out of the critical path).
-inline constexpr std::int32_t kGrDownKSplitMaxTokens = 64;
+inline constexpr std::int32_t kGrDownKSplitMaxTokens = 160;
 std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens);
+// Zero-SMEM SM86 Tensor Core GR up [8192, 256] + fused 4-stream OutGrMix for T in 1..8.
+void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
+                    const std::uint8_t* up_codes, const __nv_bfloat16* up_scales,
+                    const __nv_bfloat16* Xn, __nv_bfloat16* mix_out, cudaStream_t stream,
+                    bool is_int8 = false, bool is_h64 = false);
+
 void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
                     const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
                     cudaStream_t stream, const __nv_bfloat16* inject = nullptr,
-                    float* inj = nullptr);
+                    float* inj = nullptr, bool is_int8 = false, bool is_h64 = false);
 
 }  // namespace qwengine::kernels

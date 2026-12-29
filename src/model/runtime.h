@@ -14,6 +14,7 @@
 #include "model/forward.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
+#include "model/tp2_worker.h"
 #include "model/vision_encoder.h"
 #include "model/weights.h"
 #include "model/workspace.h"
@@ -142,6 +143,7 @@ public:
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
     [[nodiscard]] const WorkspaceBuffer& workspace_buffer() const noexcept { return *workspace_; }
     [[nodiscard]] Forward& forward() noexcept { return *forward_; }
+    [[nodiscard]] Tp2Worker* tp2_worker() noexcept { return tp2_worker_.get(); }
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
     [[nodiscard]] io::PleStore& ple_store() noexcept { return *ple_store_; }
     [[nodiscard]] const io::PleStore& ple_store() const noexcept { return *ple_store_; }
@@ -172,6 +174,9 @@ public:
     [[nodiscard]] ModelState& slot_state(int32_t slot) {
         return *slots_.at(static_cast<std::size_t>(slot)).state;
     }
+    [[nodiscard]] bool has_pad_slot() const noexcept { return pad_state_ != nullptr; }
+    [[nodiscard]] int32_t pad_slot() const noexcept { return pad_state_ ? slot_count() : -1; }
+    [[nodiscard]] const ModelState& pad_state() const { return *pad_state_; }
     [[nodiscard]] int32_t position() const noexcept { return position_; }
     // Slot `slot`'s sequence position (the bound slot's is position()).
     [[nodiscard]] int32_t slot_position(int32_t slot) const {
@@ -285,15 +290,19 @@ private:
         int32_t swa_gap_end           = 0;
     };
     std::vector<SequenceSlot> slots_;
+    std::unique_ptr<ModelState> pad_state_;
     int32_t active_slot_ = 0;
     ModelState* state_   = nullptr;  // non-owning pointer to slots_[active_slot_].state
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;
     MappedHostBuffer ple_buf_[2];
+    MappedHostBuffer prefill_ple_flag_;
+    uint32_t prefill_ple_seq_ = 0;
     std::unique_ptr<PinnedHostBuffer> input_staging_[2];
     cudaEvent_t stage_done_[2] = {nullptr, nullptr};
     int32_t stage_slot_        = 0;
     std::unique_ptr<Forward> forward_;
+    std::unique_ptr<Tp2Worker> tp2_worker_;
     io::NgramHistory history_{};
     int32_t position_   = 0;
     int32_t rope_delta_ = 0;

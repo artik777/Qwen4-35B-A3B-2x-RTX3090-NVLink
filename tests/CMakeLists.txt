@@ -108,3 +108,12 @@ target_link_libraries(test_batching PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME batching COMMAND test_batching)
+
+add_executable(test_nvlink_tp2 test_nvlink_tp2.cu)
+qwengine_cuda_target(test_nvlink_tp2)
+qwengine_internal_includes(test_nvlink_tp2)
+target_link_libraries(test_nvlink_tp2 PRIVATE
+  qwengine_kernels_comm
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME nvlink_tp2 COMMAND test_nvlink_tp2)

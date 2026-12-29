@@ -67,7 +67,7 @@ struct alignas(16) StepDraftDists {
 
 // ---------------------------------------------------------------------------------------------
 // Batched decode step (model::BatchRunner, W = 1): row b is sequence b's anchor.
-inline constexpr int32_t kBatchMaxRows = dims::kMaxStepTokens;
+inline constexpr int32_t kBatchMaxRows = 32;
 
 // Device-resident inputs of one batched decode step, refreshed from device-mapped host memory at
 // the start of the step like StepInDev.
@@ -92,6 +92,7 @@ static_assert(sizeof(BatchStepOutDev) % 16 == 0);
 struct alignas(16) BatchStepScratch {
   unsigned long long argmax_key[kBatchMaxRows];  // reset to 0 by the last CTA of each row
   int32_t argmax_done[kBatchMaxRows];
+  int32_t targets[kBatchMaxRows];                // sharded TP2 argmax winners
 };
 
 // Raw-greedy rows of a batched decode step: for every b < B with in->greedy[b],
@@ -101,12 +102,16 @@ struct alignas(16) BatchStepScratch {
 void step_batch_greedy(const float* logits, int32_t vocab, int32_t B, const BatchStepInDev* in,
                        BatchStepOutDev* out, BatchStepScratch* scratch, cudaStream_t s);
 
+// Sharded TP2 greedy decode for all-greedy batched step (targets[0..B-1] already reduced).
+void step_batch_greedy_from_targets(const int32_t* targets, int32_t B, const BatchStepInDev* in,
+                                    BatchStepOutDev* out, cudaStream_t s);
+
 // ---------------------------------------------------------------------------------------------
 // Batched verify step (model::BatchRunner::verify, B sequences x W rows). Entry b's rows are
 // b*W .. b*W+W-1: its anchor, its live drafts, then padding (the anchor repeated at the last live
 // position; never committed). Entry b's results land in StepOutDev out[b] exactly where a 2.1
 // StepRunner step of that sequence leaves them.
-inline constexpr int32_t kBatchMaxVerifyRows = 64;
+inline constexpr int32_t kBatchMaxVerifyRows = 256;
 
 struct alignas(16) BatchVerifyInDev {
   kernels::BatchSeq seqs[kBatchMaxRows];
@@ -140,6 +145,8 @@ struct alignas(16) BatchVerifyScratch {
   int32_t argmax_done[kBatchMaxVerifyRows];
   int32_t accept_done[kBatchMaxRows];
   int32_t reserved[kBatchMaxRows];
+  int32_t targets[kBatchMaxVerifyRows];  // sharded TP2 argmax winners
+  int32_t committed[kBatchMaxRows * 2];  // packed licensed_count[0..B-1] + anchor[0..B-1]
 };
 
 // Raw-greedy entries of a batched verify (in->greedy[b]): entry b's live columns 0..k_b of the
@@ -150,6 +157,15 @@ struct alignas(16) BatchVerifyScratch {
 void step_batch_greedy_verify(const float* logits, int32_t vocab, int32_t B, int32_t W,
                               const BatchVerifyInDev* in, BatchVerifyOutDev* out,
                               BatchVerifyScratch* scratch, cudaStream_t s);
+
+// Sharded TP2 greedy verify acceptance from pre-reduced targets[0..B*W-1].
+void step_batch_greedy_verify_from_targets(const int32_t* targets, int32_t B, int32_t W,
+                                           const BatchVerifyInDev* in, BatchVerifyOutDev* out,
+                                           cudaStream_t s);
+
+// Pack out->out[b].licensed_count for b in [0, B) into contiguous dst[b] for TP2 broadcast.
+void step_pack_batch_commits(const BatchVerifyOutDev* out, int32_t B, int32_t* dst,
+                             cudaStream_t s);
 
 // cfg_out[b] = *in->configs[b] for b < B (per-entry config copies at stable addresses, for
 // kernels whose config pointer is fixed when a graph is captured).
@@ -248,5 +264,10 @@ void step_log_softmax_topk(const float* logits, int32_t rows, int32_t vocab, int
 void step_log_softmax_gather(const float* logits, int32_t rows, int32_t vocab,
                              const int32_t* ref_ids, int32_t K, float* out_logprobs,
                              int32_t* out_argmax, cudaStream_t s);
+
+void step_greedy_accept_from_targets(int32_t T, const StepInDev* in, StepOutDev* out,
+                                     StepScratch* scratch, kernels::GdnStepControl* gdn_control,
+                                     const kernels::SamplingConfig* config, bool do_mtp_transition,
+                                     cudaStream_t s);
 
 }  // namespace qwengine::model

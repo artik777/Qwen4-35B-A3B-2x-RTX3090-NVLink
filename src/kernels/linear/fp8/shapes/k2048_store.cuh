@@ -29,6 +29,9 @@ using C8             = Fp8SimtSchedule<2, 4, 16, 8, 1, Fp8SimtActivationAccess::
 using Tile8          = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
                                             Fp8A16KSplitCache::Streaming,
                                             Fp8A16KSplitActivationStage::ActiveOnly, 2>;
+using Tile8Sm86      = Fp8A16KSplitSchedule<4, 8, 2, Fp8A16KSplitCache::Default,
+                                            Fp8A16KSplitCache::EvictFirst,
+                                            Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 using Tile16         = Fp8A16KSplitSchedule<8, 16, 2>;
 
 template <int N, bool MmaTile8 = false, bool Int8 = false, bool H64 = false>
@@ -36,6 +39,9 @@ void launch_a16_tile(const Fp8Call& call) {
     using Geometry = Fp8Geometry<N, 2048>;
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8, H64>(call);
     if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2, false, Int8, H64>(call);
+    if (!current_device_supports_cluster() && call.tokens >= 3 && call.tokens <= 8) {
+        return launch_fp8_ksplit<Geometry, kKind, 8, Tile8Sm86, Int8, H64>(call);
+    }
     if (call.tokens == 3) return launch_fp8_simt<Geometry, kKind, 3, C3, true, Int8, H64>(call);
     if (call.tokens == 4) return launch_fp8_simt<Geometry, kKind, 4, C4, true, Int8, H64>(call);
     if (call.tokens == 5) return launch_fp8_simt<Geometry, kKind, 5, C5, true, Int8, H64>(call);

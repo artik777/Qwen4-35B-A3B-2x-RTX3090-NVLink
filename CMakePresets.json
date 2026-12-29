@@ -1,6 +1,10 @@
 {
   "version": 6,
-  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
   "configurePresets": [
     {
       "name": "release",
@@ -78,33 +82,83 @@
       "cacheVariables": {
         "QWENGINE_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "tp2-sm86",
+      "displayName": "TP2 NVLink4 binaries for 2x RTX 3090 sm_86",
+      "inherits": "dev-sm86",
+      "binaryDir": "${sourceDir}/build-tp2-sm86",
+      "cacheVariables": {
+        "QWENGINE_TP_SIZE": "2"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "release", "configurePreset": "release" },
-    { "name": "dev", "configurePreset": "dev" },
-    { "name": "release-sm86", "configurePreset": "release-sm86" },
-    { "name": "dev-sm86", "configurePreset": "dev-sm86" },
-    { "name": "release-sm89", "configurePreset": "release-sm89" },
-    { "name": "install", "configurePreset": "install" },
-    { "name": "spark", "configurePreset": "spark" },
-    { "name": "spark-dev", "configurePreset": "spark-dev" }
+    {
+      "name": "release",
+      "configurePreset": "release"
+    },
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "release-sm86",
+      "configurePreset": "release-sm86"
+    },
+    {
+      "name": "dev-sm86",
+      "configurePreset": "dev-sm86"
+    },
+    {
+      "name": "release-sm89",
+      "configurePreset": "release-sm89"
+    },
+    {
+      "name": "install",
+      "configurePreset": "install"
+    },
+    {
+      "name": "spark",
+      "configurePreset": "spark"
+    },
+    {
+      "name": "spark-dev",
+      "configurePreset": "spark-dev"
+    },
+    {
+      "name": "tp2-sm86",
+      "configurePreset": "tp2-sm86"
+    }
   ],
   "testPresets": [
     {
       "name": "dev",
       "configurePreset": "dev",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
       "name": "dev-sm86",
       "configurePreset": "dev-sm86",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
     },
     {
       "name": "spark-dev",
       "configurePreset": "spark-dev",
-      "output": { "outputOnFailure": true }
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tp2-sm86",
+      "configurePreset": "tp2-sm86",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

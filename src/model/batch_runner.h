@@ -42,6 +42,12 @@ struct BatchRow {
 };
 
 // One sequence of a batched verify step (BatchRunner::verify).
+struct BatchPrefillEntry {
+  int32_t slot           = 0;
+  const int32_t* tokens  = nullptr;  // k prompt tokens to prefill (1 <= k <= W)
+  int32_t k              = 0;
+};
+
 struct BatchVerifyEntry {
   int32_t slot   = 0;
   int32_t anchor = 0;
@@ -104,6 +110,7 @@ class BatchRunner {
   // StepRunner::step(anchor, drafts, dflash_drafts) would return for that slot, so the slot can
   // continue on either runner. Requires p0 + W + 1 <= max_context for every entry.
   BatchVerifyResult verify(std::span<const BatchVerifyEntry> entries, int32_t W);
+  double prefill_batch(std::span<const BatchPrefillEntry> entries, int32_t W);
 
   // Captures the verify graphs the engine can use: (B, W) for 2 <= B <= max_batch and
   // 1 <= W <= widths[B] (its W(B) table; B * W <= kMaxVerifyRows). Other shapes are captured on
@@ -124,10 +131,15 @@ class BatchRunner {
 
  private:
   static std::size_t max_verify_accept_ws_bytes();
-  void enqueue(int32_t B, cudaStream_t s, bool host_ple, const std::function<void()>& ple_ready);
-  void enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host_ple,
+  void enqueue(int32_t B, cudaStream_t s, bool host_ple, bool sharded_greedy, bool all_greedy,
+               const std::function<void()>& ple_ready);
+  void enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host_ple, bool sharded_greedy,
                       const std::function<void()>& ple_ready);
-  DecodeGraphExecutable& verify_graph(int32_t B, int32_t W, bool host_ple);
+  DecodeGraphExecutable& step_graph(int32_t B, bool host_ple, bool sharded_greedy);
+  DecodeGraphExecutable& verify_graph(int32_t B, int32_t W, bool host_ple, bool sharded_greedy);
+  void enqueue_prefill_batch(int32_t B, int32_t W, cudaStream_t s, bool host_ple,
+                             const std::function<void()>& after_layer0 = {});
+  DecodeGraphExecutable& prefill_graph(int32_t B, int32_t W, bool host_ple);
   void enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W, bool batched, cudaStream_t s);
 
   ModelRuntime& rt_;
@@ -181,11 +193,18 @@ class BatchRunner {
   const uint32_t* vple_ready_mapped_       = nullptr;
   std::vector<std::vector<int32_t>> supp_uploaded_;  // per entry, what supp_dev_ holds
   std::vector<bool> supp_valid_;
-  // graphs_[host_ple][B][W]
+  // step_graphs_[host_ple * 2 + sharded_greedy][B] (all-greedy W = 1)
+  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kBatchMaxRows + 1>, 4>
+      step_graphs_{};
+  // graphs_[host_ple * 2 + sharded_greedy][B][W]
+  std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>,
+                        kBatchMaxRows + 1>,
+             4>
+      graphs_{};
   std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>,
                         kBatchMaxRows + 1>,
              2>
-      graphs_{};
+      prefill_graphs_{};
 };
 
 }  // namespace qwengine::model

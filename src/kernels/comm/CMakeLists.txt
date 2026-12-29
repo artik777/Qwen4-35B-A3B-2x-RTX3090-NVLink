@@ -1,0 +1,6 @@
+add_library(qwengine_kernels_comm STATIC
+  nvlink_tp2.cu
+)
+qwengine_cuda_target(qwengine_kernels_comm)
+qwengine_internal_includes(qwengine_kernels_comm)
+target_link_libraries(qwengine_kernels_comm PUBLIC qwengine_core CUDA::cudart)

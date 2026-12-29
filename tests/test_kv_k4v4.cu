@@ -16,10 +16,10 @@ using namespace qwengine::kernels;
 namespace {
 
 void run_case(int ctx_len, int T, bool sparse) {
-    constexpr int kQHeads = 16;
-    constexpr int kKvHeads = 2;
+    constexpr int kQHeads = qwengine::dims::kQsaHeads;
+    constexpr int kKvHeads = qwengine::dims::kQsaKvHeads;
     constexpr int kD = 256;
-    constexpr int kQkvCols = 9216;  // 16*2*256 (q+gate) + 2*256 (k) + 2*256 (v)
+    constexpr int kQkvCols = qwengine::dims::kQsaQkvRows;  // 16*2*256 (q+gate) + 2*256 (k) + 2*256 (v)
 
     std::mt19937 rng(100 + ctx_len + T);
     std::normal_distribution<float> dist(0.0f, 0.7f);
@@ -146,10 +146,10 @@ void run_case(int ctx_len, int T, bool sparse) {
 }
 
 void test_fused_append_parity(QsaKvFormat fmt, const char* name, int kT) {
-    constexpr int kQHeads  = 16;
-    constexpr int kKvHeads = 2;
+    constexpr int kQHeads  = qwengine::dims::kQsaHeads;
+    constexpr int kKvHeads = qwengine::dims::kQsaKvHeads;
     constexpr int kD       = 256;
-    constexpr int kQkvCols = 9216;
+    constexpr int kQkvCols = qwengine::dims::kQsaQkvRows;
     constexpr int kCap     = 256;
 
     std::mt19937 rng(42 + int(fmt) + kT * 17);

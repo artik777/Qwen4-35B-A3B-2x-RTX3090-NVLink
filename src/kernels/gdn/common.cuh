@@ -22,7 +22,7 @@ inline constexpr std::int32_t kChunkSize = 64;
 
 // qwengine geometry (Qwen4-35B-A3B): 16 Q/K heads, 32 value heads, head dim 128; value head h
 // reads Q/K head h / 2.
-inline constexpr std::int32_t kQkHeadCount    = 16;
-inline constexpr std::int32_t kValueHeadCount = 32;
+inline constexpr std::int32_t kQkHeadCount    = gdn_dims::kQkHeads;
+inline constexpr std::int32_t kValueHeadCount = gdn_dims::kValueHeads;
 
 } // namespace qwengine::kernels::gdn

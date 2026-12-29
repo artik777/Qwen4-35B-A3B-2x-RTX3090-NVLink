@@ -369,6 +369,10 @@ void launch_int8_a8_quantize_h64_token(const __nv_bfloat16* x, std::int32_t toke
         int8_a8_quantize_h64_token_kernel<4096, 256><<<tokens, 256, 0, stream>>>(
             x, workspace.codes, workspace.scales);
         break;
+    case 6144:
+        int8_a8_quantize_h64_token_kernel<6144, 256><<<tokens, 256, 0, stream>>>(
+            x, workspace.codes, workspace.scales);
+        break;
     case 8192:
         int8_a8_quantize_h64_token_kernel<8192, 512><<<tokens, 512, 0, stream>>>(
             x, workspace.codes, workspace.scales);

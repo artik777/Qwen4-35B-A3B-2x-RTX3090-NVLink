@@ -65,13 +65,26 @@ struct OutBf16 {
 struct OutF32 {
     float* data;
     std::int32_t ld;
+    float* peer_data        = nullptr;
+    std::int32_t split_t    = 0;
+    std::int32_t split_rank = 0;
+    std::int32_t token_off  = 0;
 
+    __device__ __forceinline__ float* dst_ptr(std::int32_t row, std::int32_t token) const {
+        if (peer_data != nullptr) {
+            const std::int32_t tok   = token + token_off;
+            const bool to_peer       = (split_rank == 0) ? (tok >= split_t) : (tok < split_t);
+            const std::int32_t dst_t = to_peer ? (split_rank == 0 ? (tok - split_t) : (tok + split_t)) : tok;
+            return (to_peer ? peer_data : data) + static_cast<std::int64_t>(dst_t) * ld + row;
+        }
+        return data + static_cast<std::int64_t>(token) * ld + row;
+    }
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
-        data[static_cast<std::int64_t>(token) * ld + row] = v;
+        *dst_ptr(row, token) = v;
     }
     __device__ __forceinline__ void store8(std::int32_t row, std::int32_t token,
                                            const float (&v)[8]) const {
-        float* d = data + static_cast<std::int64_t>(token) * ld + row;
+        float* d = dst_ptr(row, token);
         store_vec(d, make_float4(v[0], v[1], v[2], v[3]));
         store_vec(d + 4, make_float4(v[4], v[5], v[6], v[7]));
     }
@@ -207,6 +220,7 @@ struct OutGrMix {
     __nv_bfloat16* data;       // [T][dims]
     const __nv_bfloat16* xn;   // [T][4 * dims]
     std::int32_t dims;
+    __nv_bfloat16* peer_data = nullptr;  // Optional NVLink P2P dual-write mirror
 
     __device__ __forceinline__ float4 preload(std::int32_t row, std::int32_t token) const {
         const __nv_bfloat16* xt =
@@ -222,8 +236,10 @@ struct OutGrMix {
     }
     __device__ __forceinline__ void store_mix(std::int32_t group_row, std::int32_t token,
                                               float sum) const {
-        data[static_cast<std::int64_t>(token) * dims + (group_row >> 2)] =
-            __float2bfloat16_rn(0.25f * sum);
+        const std::int64_t off = static_cast<std::int64_t>(token) * dims + (group_row >> 2);
+        const __nv_bfloat16 val = __float2bfloat16_rn(0.25f * sum);
+        data[off] = val;
+        if (peer_data != nullptr) peer_data[off] = val;
     }
     __device__ __forceinline__ void store_group4(std::int32_t row, std::int32_t token, float4 v,
                                                  float4 x) const {
@@ -261,8 +277,10 @@ struct OutGrMix {
         s1       = fmaf(sig_fast(v[5]), x1.y, s1);
         s1       = fmaf(sig_fast(v[6]), x2.y, s1);
         s1       = fmaf(sig_fast(v[7]), x3.y, s1);
-        store_vec(data + static_cast<std::int64_t>(token) * dims + col,
-                  pack_bf16x2(0.25f * s0, 0.25f * s1));
+        const std::int64_t off     = static_cast<std::int64_t>(token) * dims + col;
+        const std::uint32_t packed = pack_bf16x2(0.25f * s0, 0.25f * s1);
+        store_vec(data + off, packed);
+        if (peer_data != nullptr) store_vec(peer_data + off, packed);
     }
 };
 
@@ -461,7 +479,8 @@ struct EpilogueTraits<LinearEpilogue::StoreF32> {
     using Output                  = OutF32;
     static constexpr bool kPair   = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t rows) {
-        return {static_cast<float*>(p.out), rows};
+        return {static_cast<float*>(p.out), rows, static_cast<float*>(p.peer_out), p.split_t,
+                p.split_rank, p.token_off};
     }
 };
 template <>
@@ -502,7 +521,8 @@ struct EpilogueTraits<LinearEpilogue::GrMix> {
     using Output                  = OutGrMix;
     static constexpr bool kPair   = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t rows) {
-        return {static_cast<__nv_bfloat16*>(p.out), p.xn, rows / 4};
+        return {static_cast<__nv_bfloat16*>(p.out), p.xn, rows / 4,
+                static_cast<__nv_bfloat16*>(p.peer_out)};
     }
 };
 

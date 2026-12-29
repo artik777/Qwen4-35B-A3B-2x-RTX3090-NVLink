@@ -87,13 +87,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     Timer timer;
     std::map<std::string, double> us;
 
-    // Warmup 2 full passes
-    for (int w = 0; w < 2; ++w) {
-        fwd.embed(io, s);
-        fwd.all_layers(io, s);
-        fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
-        fwd.lm_head(ws.mix, T, ws.logits, s);
-        CUDA_CHECK(cudaStreamSynchronize(s));
+    // Warmup 2 full passes (skip TP2 collectives in single-GPU kernel breakdown)
+    if constexpr (dims::kTpSize == 1) {
+        for (int w = 0; w < 2; ++w) {
+            fwd.embed(io, s);
+            fwd.all_layers(io, s);
+            fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
+            fwd.lm_head(ws.mix, T, ws.logits, s);
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
     }
 
     auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k, w.is_int8, w.is_h64}; };
@@ -137,11 +139,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                     L.attn_gr.down.codes, L.attn_gr.down.scales, ws.Xn, ws.inj, ws.r, s, L.attn_gr.down.is_int8, L.attn_gr.down.is_h64);
                 } else {
                     k::gr_norm(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data, ws.Xn, ws.inj, s);
-                    dense_fp8(ws.Xn, L.attn_gr.down, k::linear_silu_quarter(ws.r));
+                    k::gr_down_ksplit(ws.Xn, T, L.attn_gr.down.codes, L.attn_gr.down.scales, ws.gr_down_ws, ws.r, s);
                 }
             });
             us["03b_attn_gr_up_x40"] += timer.measure_us(s, [&] {
-                dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+                if (!current_device_supports_cluster() && T >= 3 && T <= 8)
+                    k::gr_up_mma_sm86(ws.r, T, L.attn_gr.up.codes, L.attn_gr.up.scales, ws.Xn, ws.mix, s);
+                else
+                    dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
             });
 
             if (L.qsa) {
@@ -166,7 +171,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
                 });
                 us["09_qsa_oproj_x10"] += timer.measure_us(s, [&] {
-                    dense_fp8(ws.attn, qw.o, k::linear_gr_write(ws.X, ws.inj));
+                    dense_fp8(ws.attn, qw.o, dims::kTpSize > 1 ? k::linear_store_f32(ws.X) : k::linear_gr_write(ws.X, ws.inj));
                 });
             } else {
                 const GdnWeights& gw = L.gdn;
@@ -189,7 +194,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, gw.norm.data, ws.normed, T, s);
                 });
                 us["05b_gdn_outproj_x30"] += timer.measure_us(s, [&] {
-                    dense_fp8(ws.normed, gw.out, k::linear_gr_write(ws.X, ws.inj));
+                    dense_fp8(ws.normed, gw.out, dims::kTpSize > 1 ? k::linear_store_f32(ws.X) : k::linear_gr_write(ws.X, ws.inj));
                 });
             }
 
@@ -200,11 +205,14 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                     L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.Xn, ws.inj, ws.r, s, L.mlp_gr.down.is_int8, L.mlp_gr.down.is_h64);
                 } else {
                     k::gr_norm(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data, ws.Xn, ws.inj, s);
-                    dense_fp8(ws.Xn, L.mlp_gr.down, k::linear_silu_quarter(ws.r));
+                    k::gr_down_ksplit(ws.Xn, T, L.mlp_gr.down.codes, L.mlp_gr.down.scales, ws.gr_down_ws, ws.r, s);
                 }
             });
             us["10b_mlp_gr_up_x40"] += timer.measure_us(s, [&] {
-                dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+                if (!current_device_supports_cluster() && T >= 3 && T <= 8)
+                    k::gr_up_mma_sm86(ws.r, T, L.mlp_gr.up.codes, L.mlp_gr.up.scales, ws.Xn, ws.mix, s);
+                else
+                    dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
             });
 
             // MoE breakdown
@@ -232,7 +240,11 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             fwd.final_mixer(wts.mixer(), ws.X, T, ws.mix, s);
         });
         us["16_lm_head"] += timer.measure_us(s, [&] {
-            fwd.lm_head(ws.mix, T, ws.logits, s);
+            if constexpr (dims::kTpSize > 1) {
+                dense_fp8(ws.mix, wts.lm_head(), k::linear_store_f32(ws.logits_half));
+            } else {
+                fwd.lm_head(ws.mix, T, ws.logits, s);
+            }
         });
         if (wts.draft_head().codes) {
             us["17_draft_head_x3"] += timer.measure_us(s, [&] {
@@ -378,6 +390,149 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
 
 }  // namespace
 
+
+void profile_prefill_breakdown(ModelRuntime& rt, int32_t T) {
+    cudaStream_t s  = rt.stream();
+    Workspace& ws   = rt.ws();
+    ModelState& st  = rt.state();
+    Forward& fwd    = rt.forward();
+    const auto& wts = rt.weights();
+
+    rt.reset_sequence();
+    st.ensure_capacity(std::min(st.capacity(), T + 64));
+    std::vector<int32_t> h_toks(T, 100);
+    std::vector<int32_t> h_pos(T);
+    for (int32_t i = 0; i < T; ++i) h_pos[i] = i;
+    CUDA_CHECK(cudaMemcpy(ws.tokens, h_toks.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ws.positions, h_pos.data(), sizeof(int32_t) * T, cudaMemcpyHostToDevice));
+
+    Timer timer;
+    std::map<std::string, double> ms;
+    const auto t_ple0 = std::chrono::steady_clock::now();
+    if (!rt.ple_in_vram()) {
+        rt.ple_store().gather_tokens(h_toks.data(), T, rt.ngram_history(), rt.ple_staging_host());
+    }
+    const double ple_cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
+
+    StepIo io;
+    io.T             = T;
+    io.tokens        = ws.tokens;
+    io.positions     = ws.positions;
+    io.pass          = Pass::Prefill;
+    io.last_position = T - 1;
+    io.ple_prev1     = rt.ngram_history().prev1;
+    io.ple_prev2     = rt.ngram_history().prev2;
+    if (!rt.ple_in_vram()) io.ple_rows = rt.ple_staging_device();
+
+    auto fp8 = [](const Fp8Weight& w) -> k::Fp8RowWeight { return {w.codes, w.scales, w.n, w.k, w.is_int8, w.is_h64}; };
+    auto bf16 = [](const Bf16Weight& w) -> k::Bf16Weight { return {w.data, w.n, w.k}; };
+    auto dense_fp8 = [&](const __nv_bfloat16* x, const Fp8Weight& w, const k::LinearEpilogueParams& ep) {
+        k::linear_fp8(x, T, fp8(w), ep, ws.linear_ws, ws.linear_ws_bytes, s, rt.options().fp8_path);
+    };
+    auto dense_bf16 = [&](const __nv_bfloat16* x, const Bf16Weight& w, const k::LinearEpilogueParams& ep) {
+        k::linear_bf16(x, T, bf16(w), ep, fwd.context().cublas, ws.linear_ws, ws.linear_ws_bytes, s);
+    };
+
+    // Warmup 1 real full TP2 prefill!
+    rt.reset_sequence();
+    const auto tp0 = std::chrono::steady_clock::now();
+    rt.prefill(h_toks);
+    const double tp_first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    rt.reset_sequence();
+    const auto tp1 = std::chrono::steady_clock::now();
+    rt.prefill(h_toks);
+    const double tp_warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp1).count();
+    std::cout << "\n=== REAL TP2 PREFILL T=" << T << " ===\n"
+              << "  cold: " << tp_first_ms << " ms (" << (T * 1000.0 / tp_first_ms) << " tok/s)\n"
+              << "  warm: " << tp_warm_ms << " ms (" << (T * 1000.0 / tp_warm_ms) << " tok/s)\n"
+              << "  host_ple_gather: " << ple_cpu_ms << " ms\n";
+
+    // Stage breakdown on GPU 0 (with TP2 sharded weights!)
+    ms["01_embed"] += timer.measure_us(s, [&] { fwd.embed(io, s); }) / 1000.0;
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        const LayerWeights& L = wts.layer(l);
+        if (l == dims::kPleLayer) {
+            ms["02_ple_L1"] += timer.measure_us(s, [&] {
+                const PleWeights& pw = wts.ple();
+                k::ple_dequant(rt.ple_staging_device(), T, rt.ple_store().weight_scale(), ws.E, s);
+                dense_fp8(ws.E, pw.key, k::linear_store_bf16(ws.K));
+                dense_fp8(ws.E, pw.value, k::linear_store_bf16(ws.V));
+                const k::PleMixWeights mw{pw.norm_key.data, pw.norm_query.data, pw.norm_conv.data, pw.conv.data};
+                k::ple_mix(ws.X, ws.K, ws.V, mw, st.ple_conv_state(), ws.c_record, T, true, ws.ple_ws, ws.ple_ws_bytes, s);
+            }) / 1000.0;
+        }
+        ms["03a_gr_norm_x80"] += timer.measure_us(s, [&] {
+            k::gr_norm(ws.X, T, L.attn_gr.hc_norm.data, L.attn_gr.inject.data, ws.Xn, ws.inj, s);
+        }) / 1000.0;
+        ms["03b_gr_down_x80"] += timer.measure_us(s, [&] {
+            dense_fp8(ws.Xn, L.attn_gr.down, k::linear_silu_quarter(ws.r));
+        }) / 1000.0;
+        ms["03c_gr_up_x80"] += timer.measure_us(s, [&] {
+            dense_fp8(ws.r, L.attn_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+        }) / 1000.0;
+        if (L.qsa) {
+            const QsaWeights& qw = L.attn;
+            const QsaLayerState& qst = st.qsa(dims::qsa_index(l));
+            ms["06_qsa_qkv_idx_x10"] += timer.measure_us(s, [&] {
+                dense_fp8(ws.mix, qw.qkv, k::linear_store_bf16(ws.qkv));
+                dense_bf16(ws.mix, qw.idx_qk, k::linear_store_bf16(ws.idx));
+            }) / 1000.0;
+            ms["07_qsa_rope_idx_attn_x10"] += timer.measure_us(s, [&] {
+                k::qsa_qk_norm_rope_kv_append(qst.kv, ws.qkv, qw.q_norm.data, qw.k_norm.data, io.positions, T, ws.q, ws.k, s);
+                k::indexer_prepare(ws.idx, io.positions, T, qw.idx_q_norm.data, qw.idx_k_norm.data, qst.ring, qst.block_keys, ws.q_idx, s);
+                k::indexer_score_topk(ws.q_idx, qst.block_keys, io.positions, T, st.max_blocks(), ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s);
+                k::qsa_attention(qst.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
+            }) / 1000.0;
+            ms["08_qsa_oproj_x10"] += timer.measure_us(s, [&] {
+                dense_fp8(ws.attn, qw.o, k::linear_store_f32(ws.X));
+            }) / 1000.0;
+        } else {
+            const GdnWeights& gw = L.gdn;
+            const int32_t gi = dims::gdn_index(l);
+            ms["04a_gdn_qkvz_ab_x30"] += timer.measure_us(s, [&] {
+                dense_fp8(ws.mix, gw.qkvz, k::linear_store_bf16(ws.qkvz));
+                dense_bf16(ws.mix, gw.ab, k::linear_store_f32(ws.ab));
+            }) / 1000.0;
+            ms["04b_gdn_conv_prefill_norm_x30"] += timer.measure_us(s, [&] {
+                k::gdn_conv_prefill(ws.qkvz, gw.conv.data, st.gdn_conv(gi, 0), st.gdn_conv(gi, 0), ws.conv_out, T, s);
+                k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
+                k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, 0), st.gdn_recurrent(gi, 0), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
+                k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, gw.norm.data, ws.normed, T, s);
+            }) / 1000.0;
+            ms["04c_gdn_outproj_x30"] += timer.measure_us(s, [&] {
+                dense_fp8(ws.normed, gw.out, k::linear_store_f32(ws.X));
+            }) / 1000.0;
+        }
+        ms["03a_gr_norm_x80"] += timer.measure_us(s, [&] {
+            k::gr_norm(ws.X, T, L.mlp_gr.hc_norm.data, L.mlp_gr.inject.data, ws.Xn, ws.inj, s);
+        }) / 1000.0;
+        ms["03b_gr_down_x80"] += timer.measure_us(s, [&] {
+            dense_fp8(ws.Xn, L.mlp_gr.down, k::linear_silu_quarter(ws.r));
+        }) / 1000.0;
+        ms["03c_gr_up_x80"] += timer.measure_us(s, [&] {
+            dense_fp8(ws.r, L.mlp_gr.up, k::linear_gr_mix(ws.mix, ws.Xn));
+        }) / 1000.0;
+        ms["10_moe_router_shared_x40"] += timer.measure_us(s, [&] {
+            dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
+            dense_fp8(ws.mix, L.moe.shared_gate_up, k::linear_swiglu(ws.shared_h));
+            dense_fp8(ws.shared_h, L.moe.shared_down, k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride));
+        }) / 1000.0;
+        ms["11_moe_experts_x40"] += timer.measure_us(s, [&] {
+            k::moe_prefill_experts(ws.mix, ws.router, dims::kRouterStride, T, L.experts, ws.moe_prefill, s);
+        }) / 1000.0;
+        ms["12_moe_combine_x40"] += timer.measure_us(s, [&] {
+            k::moe_prefill_combine(T, ws.y_shared, ws.inj, ws.X, ws.moe_prefill, s);
+        }) / 1000.0;
+    }
+    double sum_ms = 0;
+    for (const auto& [k_name, v] : ms) sum_ms += v;
+    std::cout << "\n=== Prefill Stage Breakdown (T=" << T << ") ===\n";
+    for (const auto& [k_name, v] : ms) {
+        std::cout << "  " << std::left << std::setw(32) << k_name << std::right << std::setw(7) << std::fixed << std::setprecision(2) << v << " ms (" << std::setw(5) << std::setprecision(1) << (100.0 * v / sum_ms) << "%)\n";
+    }
+    std::cout << "  SUM (GPU0 compute, excl NVLink AR): " << sum_ms << " ms (implied AR+sync+PLE=" << (tp_warm_ms - sum_ms) << " ms)\n";
+}
+
 int main(int argc, char** argv) {
     try {
         auto sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
@@ -389,6 +544,7 @@ int main(int argc, char** argv) {
         opt.prefill_chunk = 2048;
         int32_t ctx_pos = 256;
         int32_t profile_T = 0;
+        int32_t prefill_T = 0;
         int iters = 10;
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
@@ -403,6 +559,7 @@ int main(int argc, char** argv) {
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
             else if (a == "--T" && i + 1 < argc) profile_T = std::stoi(argv[++i]);
+            else if (a == "--prefill-T" && i + 1 < argc) { prefill_T = std::stoi(argv[++i]); opt.prefill_chunk = std::max(opt.prefill_chunk, prefill_T); opt.enable_vision = false; }
             else if (a == "--kv" && i + 1 < argc) {
                 std::string_view v = argv[++i];
                 if (v == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
@@ -422,6 +579,10 @@ int main(int argc, char** argv) {
         ModelRuntime rt(opt);
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());
 
+        if (prefill_T > 0) {
+            profile_prefill_breakdown(rt, prefill_T);
+            return 0;
+        }
         // Prefill `ctx_pos` tokens
         std::vector<int32_t> prompt(std::size_t(ctx_pos), 100);
         rt.reset_sequence();

@@ -3,6 +3,7 @@
 // take raw pointers; adds the K-split MMA and tiled A16 MMA launches used by lm_head.
 
 #pragma once
+#include <mutex>
 
 #include "core/device.h"
 #include "kernels/common/math.h"
@@ -10,6 +11,7 @@
 #include "kernels/linear/fp8/fp8_a16_ksplit_mma.cuh"
 #include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/linear/fp8/fp8_a8_mma.cuh"
+#include "kernels/linear/fp8/fp8_a8_schedule.cuh"
 #include "kernels/linear/fp8/fp8_gemv.cuh"
 #include "kernels/linear/fp8/fp8_shapes.h"
 #include "kernels/linear/fp8/fp8_simt.cuh"
@@ -81,7 +83,8 @@ void launch_fp8_a16_chunks(const Fp8Call& call) {
 }
 
 // K-split BF16 MMA over sixteen-row CTAs (elementwise and SwiGLU pair outputs); T <= TileTokens.
-template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule, bool Int8 = false>
+template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule, bool Int8 = false,
+          bool H64 = false>
 void launch_fp8_ksplit(const Fp8Call& call) {
     using Traits = EpilogueTraits<Kind>;
     static_assert(output_row_group<typename Traits::Output>() == 1);
@@ -89,13 +92,14 @@ void launch_fp8_ksplit(const Fp8Call& call) {
     constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
     const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
     constexpr auto kernel = fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
-                                                      typename Traits::Output, true, Traits::kPair, Int8>;
+                                                      typename Traits::Output, true, Traits::kPair,
+                                                      Int8, H64>;
     if constexpr (Schedule::kClusterK > 1) {
         // Clusters of kClusterK consecutive CTAs (one row tile), programmatic dependent; GPUs
         // without thread-block clusters run the same schedule unclustered.
         if (!current_device_supports_cluster()) {
             return launch_fp8_ksplit<Geometry, Kind, TileTokens, typename Schedule::Unclustered,
-                                     Int8>(call);
+                                     Int8, H64>(call);
         }
         cudaLaunchConfig_t cfg{};
         cfg.gridDim  = dim3(kBlocks * Schedule::kClusterK);
@@ -134,9 +138,13 @@ void launch_fp8_a16_gemm_tiles(const Fp8Call& call) {
     constexpr int row_tiles = Geometry::kOutputRows / Schedule::kBlockRows;
     static_assert(Schedule::kRowFast || row_tiles <= 65535);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        static std::once_flag attr_once[16];
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+        std::call_once(attr_once[cur_dev & 15], [&] {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes));
+        });
     }
     // The fast tile index is grid.x (no practical limit).
     const unsigned token_tiles = static_cast<unsigned>(div_up(call.tokens, Schedule::kBlockTokens));
@@ -199,6 +207,7 @@ void launch_fp8_a16_gemm_pdl(const Fp8Call& call) {
 // Prefill A16 GEMM schedules (64-row tiles divide every registered N, incl. 320 and the SwiGLU
 // half 640): 64-token tiles up to T = 64, 128-token tiles above.
 using Fp8A16GemmTile64  = Fp8A16GemmSchedule<64, 64, 64, 64, 16, 2, 2>;
+using Fp8A16GemmTile96  = Fp8A16GemmSchedule<64, 96, 64, 64, 16, 2, 2>;
 using Fp8A16GemmTile128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
 // Narrow-N shapes (N <= 2560) at medium T: 32 x 32 tiles multiply the CTA count (a 64 x 64 grid
 // leaves most SMs idle below T = 256); the 128-wide K step halves the per-tile latency chain when
@@ -215,6 +224,11 @@ void launch_fp8_a16_any(const Fp8Call& call) {
     if (call.tokens <= kFp8A16MaxVerifyTokens) return Small(call);
     if (call.tokens <= MediumMaxTokens)
         return launch_fp8_a16_gemm<Geometry, Kind, Medium, Int8>(call);
+    if constexpr (std::is_same_v<Large, Fp8A16GemmTile128>) {
+        if ((call.tokens >= 65 && call.tokens <= 96) || (call.tokens >= 129 && call.tokens <= 192)) {
+            return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile96, Int8>(call);
+        }
+    }
     launch_fp8_a16_gemm<Geometry, Kind, Large, Int8>(call);
 }
 
@@ -269,9 +283,13 @@ void launch_fp8_a8_mma(const Fp8Call& call) {
     const int row_tiles   = Geometry::kOutputRows / Schedule::kBlockRows;
     const int token_tiles = div_up(call.tokens, Schedule::kBlockTokens);
     if constexpr (Schedule::kSharedBytes > 48 * 1024) {
-        static const cudaError_t attribute = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes);
-        CUDA_CHECK(attribute);
+        static std::once_flag attr_once[16];
+        int cur_dev = 0;
+        (void)cudaGetDevice(&cur_dev);
+        std::call_once(attr_once[cur_dev & 15], [&] {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Schedule::kSharedBytes));
+        });
     }
     kernel<<<row_tiles * token_tiles, Schedule::kThreads, Schedule::kSharedBytes, call.stream>>>(
         call.a8.codes, call.a8.scales, call.codes, call.scales, call.tokens,
@@ -284,8 +302,10 @@ template <class Geometry, LinearEpilogue Kind, class Small, int SmallLimit, clas
           Fp8MmaMode Mode = Fp8MmaMode::Fp8>
 void launch_fp8_a8(const Fp8Call& call) {
     if constexpr (Mode == Fp8MmaMode::Int8Token) {
-        launch_int8_a8_quantize_h64_token(call.x, call.tokens, Geometry::kInputRows, call.a8,
-                                          call.stream);
+        if (!call.epilogue->prequant_a8) {
+            launch_int8_a8_quantize_h64_token(call.x, call.tokens, Geometry::kInputRows, call.a8,
+                                              call.stream);
+        }
     } else if constexpr (Mode == Fp8MmaMode::Int8Block64) {
         launch_int8_a8_quantize_block64(call.x, call.tokens, Geometry::kInputRows, call.a8,
                                         call.stream);

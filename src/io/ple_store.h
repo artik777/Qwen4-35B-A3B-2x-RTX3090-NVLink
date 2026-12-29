@@ -117,6 +117,7 @@ public:
     void gather_tokens_begin(const std::int32_t* tokens, int T, const NgramHistory& history,
                              std::uint8_t* staging);
     void gather_tokens_finish();
+    static constexpr int max_async_tokens() noexcept { return kAsyncTokensMaxT; }
 
     // gather_tokens_begin for T <= 32 rows of different sequences (one batched decode step): row t
     // hashes tokens[t] after histories[t]. Same staging layout [T][16][row_bytes()]; finish with
@@ -170,8 +171,8 @@ private:
     // Lightweight persistent work-stealing worker pool for parallel PLE gathers.
     // Rows of one async gather: gather_tokens_begin keeps 2.1's 16-row limit (larger T falls back
     // to the synchronous gather); the batched gathers take up to 32 rows in one dispatch.
-    static constexpr int kAsyncTokensMaxT = 16;
-    static constexpr int kAsyncMaxT       = 32;
+    static constexpr int kAsyncTokensMaxT = 4096;
+    static constexpr int kAsyncMaxT       = 4096;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
     std::vector<std::thread> workers_;

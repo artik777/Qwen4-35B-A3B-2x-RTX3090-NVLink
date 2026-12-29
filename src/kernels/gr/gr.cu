@@ -932,7 +932,7 @@ constexpr std::size_t kKsCounterBytes = 256;
 static_assert(kKsRowTiles * sizeof(unsigned) <= kKsCounterBytes);
 static_assert(kKsWarpK == 128, "a lane quad holds one row's 128 codes in two 64-byte halves");
 
-__device__ __forceinline__ uint4 load_u4_cg(const std::uint8_t* p) {
+[[maybe_unused]] __device__ __forceinline__ uint4 load_u4_cg(const std::uint8_t* p) {
     uint4 v;
     asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -940,11 +940,52 @@ __device__ __forceinline__ uint4 load_u4_cg(const std::uint8_t* p) {
     return v;
 }
 
+__device__ __forceinline__ std::uint32_t s8x2_to_bf16x2_lo(std::uint32_t bits32) {
+    const float a          = __int2float_rn(static_cast<int>(static_cast<std::int8_t>(bits32 & 0xffu)));
+    const float b          = __int2float_rn(static_cast<int>(static_cast<std::int8_t>((bits32 >> 8) & 0xffu)));
+    const __nv_bfloat162 r = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const std::uint32_t*>(&r);
+}
+
+__device__ __forceinline__ std::uint32_t s8x2_to_bf16x2_hi(std::uint32_t bits32) {
+    return s8x2_to_bf16x2_lo(bits32 >> 16);
+}
+
+__device__ __forceinline__ void h64_u4_pair(uint4& x0, uint4& x1, int lane) {
+    auto u2f = [](std::uint32_t w) -> float2 {
+        __nv_bfloat162 b;
+        *reinterpret_cast<std::uint32_t*>(&b) = w;
+        return __bfloat1622float2(b);
+    };
+    auto f2u = [](float a, float b) -> std::uint32_t {
+        const __nv_bfloat162 r = __floats2bfloat162_rn(a, b);
+        return *reinterpret_cast<const std::uint32_t*>(&r);
+    };
+    const float2 p0 = u2f(x0.x), p1 = u2f(x0.y), p2 = u2f(x0.z), p3 = u2f(x0.w);
+    const float2 p4 = u2f(x1.x), p5 = u2f(x1.y), p6 = u2f(x1.z), p7 = u2f(x1.w);
+    float v[16]     = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
+                       p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+    h64_inplace<16>(v, lane);
+    x0 = make_uint4(f2u(v[0], v[1]), f2u(v[2], v[3]), f2u(v[4], v[5]), f2u(v[6], v[7]));
+    x1 = make_uint4(f2u(v[8], v[9]), f2u(v[10], v[11]), f2u(v[12], v[13]), f2u(v[14], v[15]));
+}
+
 __device__ __forceinline__ std::uint32_t e4m3x2_to_bf16x2(std::uint32_t bits16) {
-    __nv_fp8x2_e4m3 fp;
-    fp.__x = static_cast<__nv_fp8x2_storage_t>(bits16);
-    const float2 f = static_cast<float2>(fp);  // exact
-    return pack_bf16x2(f.x, f.y);              // exact (E4M3 fits BF16)
+    const std::uint32_t h = f16x2_from_e4m3x2(static_cast<std::uint16_t>(bits16));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const std::uint32_t*>(&b);
+}
+
+__device__ __forceinline__ std::uint32_t e4m3x2_hi_to_bf16x2(std::uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const std::uint32_t h = f16x2_from_e4m3x2(static_cast<std::uint16_t>(word >> 16));
+#else
+    const std::uint32_t h = f16x2_from_e4m3x2_hi_sw(word);
+#endif
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const std::uint32_t*>(&b);
 }
 
 // One element inj[t][r] of gr_norm_kernel<true> from the stored Xn (its BF16 values are the kernel's
@@ -1012,7 +1053,7 @@ __device__ __forceinline__ void ks_inject(const __nv_bfloat16* xn, int token, in
 // of the warp's 128-code K range and the same 16 K of token g of each token MMA (two 16-byte
 // loads), and feeds them to four MMAs per 64-K block without shuffles. The first inject_rows grid
 // rows (dispatched first) each form inj[t][r] for one (t, r).
-template <int TileTokens>
+template <int TileTokens, bool Int8 = false, bool H64 = false>
 __global__ void __launch_bounds__(kKsWarps * 32)
 gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* __restrict__ codes,
                       const __nv_bfloat16* __restrict__ scales, float* partials,
@@ -1040,8 +1081,11 @@ gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* _
     // Weights are immutable: in flight before pdl_wait().
     const std::uint8_t* c0 = codes + static_cast<std::int64_t>(row0) * kWidth + k_base;
     const std::uint8_t* c1 = c0 + static_cast<std::int64_t>(8) * kWidth;
-    const uint4 w0a = load_u4_cg(c0 + lid * 16), w0b = load_u4_cg(c0 + 64 + lid * 16);
-    const uint4 w1a = load_u4_cg(c1 + lid * 16), w1b = load_u4_cg(c1 + 64 + lid * 16);
+    const std::uint64_t wpol = l2::policy<l2::Evict::first>();
+    const uint4 w0a = l2::ld_stream<l2::Evict::first>(c0 + lid * 16, wpol);
+    const uint4 w0b = l2::ld_stream<l2::Evict::first>(c0 + 64 + lid * 16, wpol);
+    const uint4 w1a = l2::ld_stream<l2::Evict::first>(c1 + lid * 16, wpol);
+    const uint4 w1b = l2::ld_stream<l2::Evict::first>(c1 + 64 + lid * 16, wpol);
     pdl_wait();
     pdl_trigger();
     const __nv_bfloat16* x = pdl_coherent(xn);
@@ -1050,27 +1094,8 @@ gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* _
 #pragma unroll
     for (int tm = 0; tm < kTokenMmas; ++tm) acc[tm][0] = acc[tm][1] = acc[tm][2] = acc[tm][3] = 0.f;
 
-    // A fragments, both 64-K blocks: MMA m of block b takes K 4m..4m+3 of the lane's 16 codes, as
-    // the m16n8k16 k pairs (2t, 2t+1) and (2t+8, 2t+9) (the same K permutation for the tokens).
-    std::uint32_t a[2][4][4];
 #pragma unroll
     for (int b = 0; b < 2; ++b) {
-        const uint4& v0 = b == 0 ? w0a : w0b;
-        const uint4& v1 = b == 0 ? w1a : w1b;
-        const std::uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
-        const std::uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            a[b][m][0] = e4m3x2_to_bf16x2(r0[m] & 0xffffu);
-            a[b][m][1] = e4m3x2_to_bf16x2(r1[m] & 0xffffu);
-            a[b][m][2] = e4m3x2_to_bf16x2(r0[m] >> 16);
-            a[b][m][3] = e4m3x2_to_bf16x2(r1[m] >> 16);
-        }
-    }
-#pragma unroll
-    for (int b = 0; b < 2; ++b) {
-        // Token gid of each token MMA: 16 K (32 bytes) at the lane's code offset, every load in
-        // flight before the MMAs.
         uint4 xv[kTokenMmas][2];
 #pragma unroll
         for (int tm = 0; tm < kTokenMmas; ++tm) {
@@ -1082,16 +1107,27 @@ gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* _
                 xv[tm][0] = *reinterpret_cast<const uint4*>(xp);
                 xv[tm][1] = *reinterpret_cast<const uint4*>(xp + 8);
             }
+            if constexpr (H64) {
+                h64_u4_pair(xv[tm][0], xv[tm][1], lane);
+            }
         }
+        const uint4& v0 = b == 0 ? w0a : w0b;
+        const uint4& v1 = b == 0 ? w1a : w1b;
+        const std::uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const std::uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
-        for (int tm = 0; tm < kTokenMmas; ++tm) {
-            if (tm * 8 >= tokens) break;  // warp-uniform
-            const std::uint32_t xw[8] = {xv[tm][0].x, xv[tm][0].y, xv[tm][0].z, xv[tm][0].w,
-                                         xv[tm][1].x, xv[tm][1].y, xv[tm][1].z, xv[tm][1].w};
+        for (int m = 0; m < 4; ++m) {
+            const std::uint32_t a0 = Int8 ? s8x2_to_bf16x2_lo(r0[m]) : e4m3x2_to_bf16x2(r0[m]);
+            const std::uint32_t a1 = Int8 ? s8x2_to_bf16x2_lo(r1[m]) : e4m3x2_to_bf16x2(r1[m]);
+            const std::uint32_t a2 = Int8 ? s8x2_to_bf16x2_hi(r0[m]) : e4m3x2_hi_to_bf16x2(r0[m]);
+            const std::uint32_t a3 = Int8 ? s8x2_to_bf16x2_hi(r1[m]) : e4m3x2_hi_to_bf16x2(r1[m]);
 #pragma unroll
-            for (int m = 0; m < 4; ++m)
-                mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], a[b][m][0], a[b][m][1],
-                         a[b][m][2], a[b][m][3], xw[2 * m], xw[2 * m + 1]);
+            for (int tm = 0; tm < kTokenMmas; ++tm) {
+                if (tm * 8 >= tokens) break;
+                const std::uint32_t bx0 = (m == 0) ? xv[tm][0].x : (m == 1) ? xv[tm][0].z : (m == 2) ? xv[tm][1].x : xv[tm][1].z;
+                const std::uint32_t bx1 = (m == 0) ? xv[tm][0].y : (m == 1) ? xv[tm][0].w : (m == 2) ? xv[tm][1].y : xv[tm][1].w;
+                mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], a0, a1, a2, a3, bx0, bx1);
+            }
         }
     }
 
@@ -1168,9 +1204,123 @@ std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens) {
            std::size_t(kKsSlices) * std::size_t(max_tokens) * kRLd * sizeof(float);
 }
 
+namespace {
+
+// Zero-SMEM, zero-barrier SM86 Tensor Core GR up [8192, 256] + 4-stream OutGrMix for T in 1..8.
+template <bool Int8 = false, bool H64 = false>
+__global__ void __launch_bounds__(128, 3)
+gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
+                      const std::uint8_t* __restrict__ codes,
+                      const __nv_bfloat16* __restrict__ scales,
+                      const __nv_bfloat16* __restrict__ xn_in,
+                      __nv_bfloat16* __restrict__ mix_out) {
+    const int tile  = static_cast<int>(blockIdx.x);
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int gid   = lane >> 2;
+    const int lid   = lane & 3;
+    const int row_w = tile * 64 + warp * 16;
+
+    const std::uint8_t* c0 = codes + static_cast<std::int64_t>(row_w + gid) * kRLd;
+    const std::uint8_t* c1 = codes + static_cast<std::int64_t>(row_w + gid + 8) * kRLd;
+    const std::uint64_t wpol = l2::policy<l2::Evict::first>();
+
+    uint4 w0_cur = l2::ld_stream<l2::Evict::first>(c0 + 16 * lid, wpol);
+    uint4 w1_cur = l2::ld_stream<l2::Evict::first>(c1 + 16 * lid, wpol);
+
+    pdl_wait();
+    pdl_trigger();
+    const __nv_bfloat16* r  = pdl_coherent(r_in);
+    const __nv_bfloat16* xn = pdl_coherent(xn_in);
+
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint4 v0 = w0_cur;
+        const uint4 v1 = w1_cur;
+        if (b + 1 < 4) {
+            w0_cur = l2::ld_stream<l2::Evict::first>(c0 + (b + 1) * 64 + 16 * lid, wpol);
+            w1_cur = l2::ld_stream<l2::Evict::first>(c1 + (b + 1) * 64 + 16 * lid, wpol);
+        }
+        uint4 x0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 x1 = make_uint4(0u, 0u, 0u, 0u);
+        if (gid < tokens) {
+            const __nv_bfloat16* xp = r + static_cast<std::int64_t>(gid) * kRLd + b * 64 + 16 * lid;
+            x0 = *reinterpret_cast<const uint4*>(xp);
+            x1 = *reinterpret_cast<const uint4*>(xp + 8);
+        }
+        if constexpr (H64) {
+            h64_u4_pair(x0, x1, lane);
+        }
+        const std::uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const std::uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};
+        const std::uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const std::uint32_t a0 = Int8 ? s8x2_to_bf16x2_lo(r0[m]) : e4m3x2_to_bf16x2(r0[m]);
+            const std::uint32_t a1 = Int8 ? s8x2_to_bf16x2_lo(r1[m]) : e4m3x2_to_bf16x2(r1[m]);
+            const std::uint32_t a2 = Int8 ? s8x2_to_bf16x2_hi(r0[m]) : e4m3x2_hi_to_bf16x2(r0[m]);
+            const std::uint32_t a3 = Int8 ? s8x2_to_bf16x2_hi(r1[m]) : e4m3x2_hi_to_bf16x2(r1[m]);
+            mma_bf16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, xw[2 * m], xw[2 * m + 1]);
+        }
+    }
+
+    const float sc_lo = __bfloat162float(scales[row_w + gid]);
+    const float sc_hi = __bfloat162float(scales[row_w + gid + 8]);
+    const int s       = gid & 3;
+    const int d_lo    = tile * 16 + warp * 4 + (gid >> 2);
+    const int d_hi    = d_lo + 2;
+    const int t0      = 2 * lid;
+    const int t1      = t0 + 1;
+
+    auto emit = [&](float val, float sc, int tok, int d) {
+        float prod = 0.f;
+        if (tok < tokens) {
+            const float v   = val * sc;
+            const float e   = __expf(-fabsf(v));
+            const float inv = __fdividef(1.0f, 1.0f + e);
+            const float sig = v >= 0.0f ? inv : e * inv;
+            const float xv =
+                __bfloat162float(xn[static_cast<std::int64_t>(tok) * kWidth + s * kHidden + d]);
+            prod = sig * xv;
+        }
+        prod += __shfl_xor_sync(0xffffffffu, prod, 4);
+        prod += __shfl_xor_sync(0xffffffffu, prod, 8);
+        if (s == 0 && tok < tokens) {
+            mix_out[static_cast<std::int64_t>(tok) * kHidden + d] = __float2bfloat16_rn(0.25f * prod);
+        }
+    };
+    emit(acc[0], sc_lo, t0, d_lo);
+    emit(acc[1], sc_lo, t1, d_lo);
+    emit(acc[2], sc_hi, t0, d_hi);
+    emit(acc[3], sc_hi, t1, d_hi);
+}
+
+}  // namespace
+
+void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
+                    const std::uint8_t* up_codes, const __nv_bfloat16* up_scales,
+                    const __nv_bfloat16* Xn, __nv_bfloat16* mix_out, cudaStream_t stream,
+                    bool is_int8, bool is_h64) {
+    if (tokens <= 0) return;
+    if (tokens > 8) throw std::invalid_argument("gr_up_mma_sm86: tokens > 8");
+    if (is_int8 && is_h64) {
+        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, true>, dim3(128), dim3(128), 0, stream, r,
+                              int(tokens), up_codes, up_scales, Xn, mix_out));
+    } else if (is_int8) {
+        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, false>, dim3(128), dim3(128), 0, stream, r,
+                              int(tokens), up_codes, up_scales, Xn, mix_out));
+    } else {
+        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<false, false>, dim3(128), dim3(128), 0, stream, r,
+                              int(tokens), up_codes, up_scales, Xn, mix_out));
+    }
+}
+
 void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
                     const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
-                    cudaStream_t stream, const __nv_bfloat16* inject, float* inj) {
+                    cudaStream_t stream, const __nv_bfloat16* inject, float* inj,
+                    bool is_int8, bool is_h64) {
     if (tokens <= 0 || tokens > kGrDownKSplitMaxTokens)
         throw std::invalid_argument("gr_down_ksplit: tokens must be in [1, 64]");
     if (Xn == nullptr || down_codes == nullptr || down_scales == nullptr || workspace == nullptr ||
@@ -1183,18 +1333,33 @@ void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uin
     }
     auto* counters = static_cast<unsigned*>(workspace);
     auto* partials = reinterpret_cast<float*>(static_cast<unsigned char*>(workspace) + kKsCounterBytes);
-    const int inject_rows =
-        inject != nullptr ? (tokens * kStreams + kKsRowTiles - 1) / kKsRowTiles : 0;
-    const dim3 grid(kKsRowTiles, unsigned(kKsSlices + inject_rows));
-    if (tokens <= 32) {
-        CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<32>, grid, dim3(kKsWarps * 32), 0, stream, Xn,
-                              int(tokens), down_codes, down_scales, partials, counters, r, inject,
-                              inj, inject_rows));
-    } else {
-        CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<64>, grid, dim3(kKsWarps * 32), 0, stream, Xn,
-                              int(tokens), down_codes, down_scales, partials, counters, r, inject,
-                              inj, inject_rows));
-    }
+    auto launch = [&]<bool I8, bool H>() {
+        for (std::int32_t t0 = 0; t0 < tokens; t0 += 64) {
+            const std::int32_t m      = std::min<std::int32_t>(64, tokens - t0);
+            const __nv_bfloat16* xn_c = Xn + static_cast<std::size_t>(t0) * kWidth;
+            __nv_bfloat16* r_c        = r + static_cast<std::size_t>(t0) * kRLd;
+            float* inj_c = inj != nullptr ? (inj + static_cast<std::size_t>(t0) * kStreams) : nullptr;
+            const int inject_rows =
+                inject != nullptr ? (m * kStreams + kKsRowTiles - 1) / kKsRowTiles : 0;
+            const dim3 grid(kKsRowTiles, unsigned(kKsSlices + inject_rows));
+            if (m <= 8) {
+                CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<8, I8, H>, grid, dim3(kKsWarps * 32), 0,
+                                      stream, xn_c, int(m), down_codes, down_scales, partials,
+                                      counters, r_c, inject, inj_c, inject_rows));
+            } else if (m <= 32) {
+                CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<32, I8, H>, grid, dim3(kKsWarps * 32), 0,
+                                      stream, xn_c, int(m), down_codes, down_scales, partials,
+                                      counters, r_c, inject, inj_c, inject_rows));
+            } else {
+                CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<64, I8, H>, grid, dim3(kKsWarps * 32), 0,
+                                      stream, xn_c, int(m), down_codes, down_scales, partials,
+                                      counters, r_c, inject, inj_c, inject_rows));
+            }
+        }
+    };
+    if (is_int8 && is_h64) launch.template operator()<true, true>();
+    else if (is_int8) launch.template operator()<true, false>();
+    else launch.template operator()<false, false>();
 }
 
 namespace {

@@ -1,0 +1,801 @@
+#include "model/tp2_worker.h"
+
+#include "core/device.h"
+#include "kernels/gdn/gdn.h"
+#include "kernels/ple/ple.h"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
+namespace qwengine::model {
+namespace {
+
+inline void cpu_pause() {
+#if defined(__x86_64__)
+    _mm_pause();
+#endif
+}
+
+constexpr std::size_t align256(std::size_t x) { return (x + 255) & ~std::size_t(255); }
+
+}  // namespace
+
+Tp2Worker::Tp2Worker(const Tp2InitArgs& args) : init_args_(args) {
+    comm_ = std::make_unique<kernels::Tp2Comm>(args.dev0, args.dev1, args.wsopt.max_tokens);
+    thread_ = std::thread([this] { thread_main(); });
+    submit(Op::Init);
+    wait();
+}
+
+Tp2Worker::~Tp2Worker() {
+    if (thread_.joinable()) {
+        try {
+            submit(Op::Shutdown);
+            wait();
+        } catch (...) {
+        }
+        thread_.join();
+    }
+}
+
+void Tp2Worker::submit(Op op) {
+    err_ = nullptr;
+    op_  = op;
+    expected_epoch_ = job_epoch_.load(std::memory_order_relaxed) + 1;
+    job_epoch_.store(expected_epoch_, std::memory_order_release);
+}
+
+void Tp2Worker::wait() {
+    int spins = 0;
+    while (done_epoch_.load(std::memory_order_acquire) < expected_epoch_) {
+        if (++spins < 200000) {
+            cpu_pause();
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    if (err_) {
+        std::exception_ptr e = err_;
+        err_ = nullptr;
+        std::rethrow_exception(e);
+    }
+}
+
+void Tp2Worker::bind_slot(int32_t slot) {
+    arg_i32_ = slot;
+    submit(Op::BindSlot);
+    wait();
+}
+
+void Tp2Worker::reset_sequence() {
+    submit(Op::ResetSeq);
+    wait();
+}
+
+void Tp2Worker::reset_graphs() {
+    submit(Op::ResetGraphs);
+    wait();
+}
+
+void Tp2Worker::begin_prefill_chunk(const Tp2PrefillArgs& args) {
+    pf_args_ = args;
+    submit(Op::PrefillChunk);
+}
+
+void Tp2Worker::begin_first_token_lm_head(int32_t last_row_idx) {
+    arg_i32_ = last_row_idx;
+    submit(Op::FirstTokenLmHead);
+}
+
+void Tp2Worker::begin_step(const Tp2StepArgs& args) {
+    step_args_ = args;
+    submit(Op::Step);
+}
+
+void Tp2Worker::begin_batch_step(const Tp2BatchStepArgs& args) {
+    bstep_args_ = args;
+    submit(Op::BatchStep);
+}
+
+void Tp2Worker::begin_batch_verify(const Tp2BatchVerifyArgs& args) {
+    bverify_args_ = args;
+    submit(Op::BatchVerify);
+}
+
+void Tp2Worker::warmup_batch_verify(const Tp2BatchVerifyArgs& args) {
+    bverify_args_ = args;
+    submit(Op::WarmupBatchVerify);
+    wait();
+}
+
+void Tp2Worker::thread_main() {
+    uint64_t seen = 0;
+    while (true) {
+        int spins = 0;
+        uint64_t cur = job_epoch_.load(std::memory_order_acquire);
+        while (cur == seen) {
+            if (++spins < 50000) {
+                cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
+            cur = job_epoch_.load(std::memory_order_acquire);
+        }
+        seen = cur;
+        const Op op = op_;
+        try {
+            switch (op) {
+                case Op::Init:
+                    do_init();
+                    break;
+                case Op::BindSlot:
+                    active_slot_ = arg_i32_;
+                    state_       = slots_.at(std::size_t(active_slot_)).get();
+                    forward_->set_state(*state_);
+                    break;
+                case Op::ResetSeq:
+                    state_->reset(stream_);
+                    break;
+                case Op::ResetGraphs:
+                    for (auto& sl : step_slots_) {
+                        for (auto& bank : sl.graphs) for (auto& g : bank) g.reset();
+                    }
+                    for (auto& bank : batch_step_graphs_) for (auto& g : bank) g.reset();
+                    for (auto& b0 : batch_verify_graphs_) {
+                        for (auto& b1 : b0) for (auto& g : b1) g.reset();
+                    }
+                    break;
+                case Op::PrefillChunk:
+                    do_prefill_chunk();
+                    break;
+                case Op::FirstTokenLmHead:
+                    do_first_token_lm_head();
+                    break;
+                case Op::Step:
+                    do_step();
+                    break;
+                case Op::BatchStep:
+                    do_batch_step();
+                    break;
+                case Op::BatchVerify:
+                    do_batch_verify();
+                    break;
+                case Op::WarmupBatchVerify:
+                    do_warmup_batch_verify();
+                    break;
+                case Op::Shutdown:
+                    CUDA_CHECK(cudaSetDevice(init_args_.dev1));
+                    if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    for (auto& bank : batch_step_graphs_) for (auto& g : bank) g.reset();
+                    for (auto& b0 : batch_verify_graphs_) {
+                        for (auto& b1 : b0) for (auto& g : b1) g.reset();
+                    }
+                    batch_dev_ = DeviceBuffer{};
+                    batch_views_.reset();
+                    step_slots_.clear();
+                    forward_.reset();
+                    workspace_.reset();
+                    slots_.clear();
+                    weights_ = ModelWeights{};
+                    cublas_.reset();
+                    pf_stage_.reset();
+                    if (bg_stream_) cudaStreamDestroy(bg_stream_);
+                    if (aux_stream_) cudaStreamDestroy(aux_stream_);
+                    if (stream_) cudaStreamDestroy(stream_);
+                    done_epoch_.store(seen, std::memory_order_release);
+                    return;
+                case Op::None:
+                    break;
+            }
+        } catch (...) {
+            err_ = std::current_exception();
+        }
+        done_epoch_.store(seen, std::memory_order_release);
+    }
+}
+
+void Tp2Worker::do_init() {
+    CUDA_CHECK(cudaSetDevice(init_args_.dev1));
+    {
+        const cudaError_t fl_err = cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost);
+        if (fl_err != cudaSuccess && fl_err != cudaErrorSetOnActiveProcess) {
+            CUDA_CHECK(fl_err);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    int least_prio = 0, greatest_prio = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&bg_stream_, cudaStreamNonBlocking, least_prio));
+    const int aux_prio = std::min(least_prio, greatest_prio + 1);
+    CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_prio));
+
+    WeightsOptions wopt = init_args_.wopt;
+    wopt.tp_rank        = 1;
+    wopt.load_mtp_experts = false;
+    weights_            = ModelWeights::load(*init_args_.sf, stream_, wopt);
+
+    bool dp_dflash_on = false;
+    if (!init_args_.dflash_dir.empty() && init_args_.rank0_draft_head.codes != nullptr) {
+        dflash_weights_ = DFlashWeights::load(init_args_.dflash_dir, stream_,
+                                              init_args_.dense_bf16, 512ull << 20);
+        weights_.attach_peer_draft_weights(init_args_.rank0_draft_head,
+                                           init_args_.rank0_draft_vocab,
+                                           init_args_.rank0_lm_head_full, stream_);
+        dp_dflash_on = dflash_weights_.loaded();
+    }
+
+    StateOptions sopt = init_args_.sopt;
+    sopt.has_dflash   = dp_dflash_on;
+    sopt.has_dmtp     = false;
+    sopt.has_mtp      = false;
+    slots_.reserve(std::size_t(init_args_.nslots));
+    for (int32_t i = 0; i < init_args_.nslots; ++i) {
+        slots_.push_back(std::make_unique<ModelState>(sopt));
+    }
+    if (init_args_.nslots > 1) {
+        slots_.back()->ensure_capacity(std::min<int32_t>(slots_.back()->capacity(), dims::kMaxStepTokens));
+        slots_.back()->reset(stream_);
+    }
+    active_slot_ = 0;
+    state_       = slots_[0].get();
+
+    WorkspaceOptions wsopt = init_args_.wsopt;
+    wsopt.has_dflash       = dp_dflash_on;
+    wsopt.has_dmtp         = false;
+    workspace_             = std::make_unique<WorkspaceBuffer>(wsopt);
+    comm_->set_peer_ws(init_args_.rank0_mix, workspace_->get().mix, init_args_.rank0_x,
+                       workspace_->get().X);
+    cublas_                = std::make_unique<kernels::CublasLtContext>();
+
+    if (init_args_.ple_buf0_host) {
+        void* d0 = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&d0, init_args_.ple_buf0_host, 0));
+        ple_dev_[0] = static_cast<const uint8_t*>(d0);
+    }
+    if (init_args_.ple_buf1_host) {
+        void* d1 = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&d1, init_args_.ple_buf1_host, 0));
+        ple_dev_[1] = static_cast<const uint8_t*>(d1);
+    }
+
+    pf_stage_ = std::make_unique<PinnedHostBuffer>(
+        sizeof(int32_t) * (3 * std::size_t(init_args_.wsopt.max_tokens) + 128));
+
+    ForwardContext ctx;
+    ctx.weights            = &weights_;
+    ctx.tp2                = &comm_->rank(1);
+    ctx.tp2_full_logits_r0 = init_args_.rank0_full_logits;
+    ctx.state              = state_;
+    ctx.ws                 = &workspace_->get();
+    ctx.ple_rows           = ple_dev_[0];
+    ctx.ple_weight_scale   = init_args_.ple_weight_scale;
+    ctx.ple_int4           = init_args_.ple_int4;
+    ctx.dense_bf16         = init_args_.dense_bf16;
+    ctx.fp8_path           = init_args_.fp8_path;
+    ctx.cublas             = cublas_.get();
+    ctx.bg_stream          = bg_stream_;
+    ctx.aux_stream         = aux_stream_;
+    ctx.dflash             = dp_dflash_on ? &dflash_weights_ : nullptr;
+    forward_               = std::make_unique<Forward>(ctx);
+
+    step_slots_.resize(std::size_t(init_args_.nslots));
+    const std::size_t in_sz  = align256(sizeof(StepInDev));
+    const std::size_t out_sz = align256(sizeof(StepOutDev));
+    for (auto& sl : step_slots_) {
+        sl.dev     = DeviceBuffer(in_sz + out_sz);
+        auto* base = static_cast<uint8_t*>(sl.dev.p);
+        sl.in_dev  = reinterpret_cast<StepInDev*>(base);
+        sl.out_dev = reinterpret_cast<StepOutDev*>(base + in_sz);
+        CUDA_CHECK(cudaMemsetAsync(sl.dev.p, 0, in_sz + out_sz, stream_));
+    }
+    if (slots_.size() >= 2) {
+        std::vector<const ModelState*> ptrs;
+        ptrs.reserve(slots_.size());
+        for (const auto& sp : slots_) ptrs.push_back(sp.get());
+        batch_views_ = std::make_unique<BatchStateViews>(ptrs);
+        const std::size_t bs_sz  = align256(sizeof(BatchStepInDev));
+        const std::size_t bv_sz  = align256(sizeof(BatchVerifyInDev));
+        const std::size_t cm_sz  = align256(sizeof(int32_t) * kBatchMaxRows * 2);
+        const std::size_t one_sz = 256;
+        batch_dev_               = DeviceBuffer(bs_sz + bv_sz + cm_sz + one_sz);
+        auto* base               = static_cast<uint8_t*>(batch_dev_.p);
+        bin_dev_                 = reinterpret_cast<BatchStepInDev*>(base);
+        bvin_dev_                = reinterpret_cast<BatchVerifyInDev*>(base + bs_sz);
+        bcommitted_r1_           = reinterpret_cast<int32_t*>(base + bs_sz + bv_sz);
+        one_dev_                 = reinterpret_cast<int32_t*>(base + bs_sz + bv_sz + cm_sz);
+        CUDA_CHECK(cudaMemsetAsync(batch_dev_.p, 0, bs_sz + bv_sz + cm_sz + one_sz, stream_));
+        const int32_t one_val = 1;
+        CUDA_CHECK(cudaMemcpyAsync(one_dev_, &one_val, sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   stream_));
+        if (dp_dflash_on) {
+            dflash_dev_r1_ = DeviceBuffer(dflash_batch_scratch_bytes());
+            dflash_dev_r1_.fill(0);
+            dflash_batch_scratch_carve(dflash_dev_r1_.p, dscratch_r1_);
+        }
+    }
+    for (auto& sp : slots_) sp->reset(stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    spdlog::info("[TP2 rank 1] ready on GPU {}: dense {:.2f} GiB, NVFP4 experts {:.2f} GiB{}",
+                 init_args_.dev1, double(weights_.dense_vram_bytes()) / double(1ULL << 30),
+                 double(weights_.experts_vram_bytes()) / double(1ULL << 30),
+                 dp_dflash_on ? ", DP2-DFlash2 ON" : "");
+}
+
+void Tp2Worker::do_prefill_chunk() {
+    const auto& a = pf_args_;
+    Workspace& w  = workspace_->get();
+    if (a.p0 > 0) {
+        kernels::gdn_flush_pending(state_->gdn_pool(0), state_->gdn_records(0), 0, stream_, 0,
+                                   dims::kGdnLayers);
+    }
+    state_->ensure_capacity(std::min(state_->capacity(), a.p0 + a.T));
+
+    auto* stage = static_cast<int32_t*>(pf_stage_->data());
+    std::memcpy(stage, a.tokens, sizeof(int32_t) * std::size_t(a.T));
+    int32_t* pos = stage + a.T;
+    for (int32_t t = 0; t < a.T; ++t) pos[t] = a.p0 + t;
+    CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t) * std::size_t(a.T),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(a.T),
+                               cudaMemcpyHostToDevice, stream_));
+
+    StepIo io;
+    io.T             = a.T;
+    io.tokens        = w.tokens;
+    io.positions     = w.positions;
+    io.pass          = Pass::Prefill;
+    io.last_position = a.p0 + a.T - 1;
+    io.ple_prev1     = a.ple_prev1;
+    io.ple_prev2     = a.ple_prev2;
+    io.ple_rows      = ple_dev_[a.ple_slot];
+    if (a.ple_ready_host != nullptr && a.ple_expected_host != nullptr) {
+        void* rf = nullptr;
+        void* ef = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&rf, const_cast<void*>(a.ple_ready_host), 0));
+        CUDA_CHECK(cudaHostGetDevicePointer(&ef, const_cast<void*>(a.ple_expected_host), 0));
+        io.ple_ready_flag   = static_cast<const uint32_t*>(rf);
+        io.ple_expected_seq = static_cast<const uint32_t*>(ef);
+    }
+    if (a.rope_delta != 0) {
+        int32_t* d = pos + a.T;
+        d[0] = a.rope_delta;
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, d, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        io.rope_delta_dev = w.mrope_pos;
+    }
+
+    forward_->embed(io, stream_);
+    forward_->all_layers(io, stream_);
+    if (dflash_weights_.loaded() && !a.skip_swa) {
+        forward_->dflash_context_materialize(a.T, nullptr, nullptr, a.p0, stream_);
+    }
+    if (a.need_final_mix) {
+        forward_->final_mixer(weights_.mixer(), w.X, a.T, w.mix, stream_);
+        if (a.on_logits_rows > 0) {
+            for (int32_t r0 = 0; r0 < a.T; r0 += a.logit_rows_step) {
+                const int32_t rows = std::min(a.logit_rows_step, a.T - r0);
+                kernels::tp2_begin_step(comm_->rank(1), stream_);
+                forward_->lm_head(w.mix + std::size_t(r0) * dims::kHidden, rows, w.logits, stream_);
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::do_first_token_lm_head() {
+    Workspace& w        = workspace_->get();
+    const float* x_last = w.X + std::size_t(arg_i32_) * dims::kStreamHidden;
+    kernels::tp2_begin_step(comm_->rank(1), stream_);
+    forward_->final_mixer(weights_.mixer(), x_last, 1, w.mix, stream_);
+    forward_->lm_head(w.mix, 1, w.logits, stream_);
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy,
+                                const StepInDev* in_mapped_r1, const uint32_t* ple_ready_mapped_r1) {
+    PeerStepSlot& sl = step_slots_[std::size_t(active_slot_)];
+    Workspace& ws    = workspace_->get();
+    step_copy(sl.in_dev, in_mapped_r1, sizeof(StepInDev), stream_);
+    StepIo io;
+    io.T               = T;
+    io.tokens          = sl.in_dev->tokens;
+    io.positions       = sl.in_dev->positions;
+    io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    io.ple_history_dev = sl.in_dev->ple_history;
+    if (async_ple && ple_ready_mapped_r1 != nullptr) {
+        io.ple_ready_flag   = ple_ready_mapped_r1;
+        io.ple_expected_seq = &sl.in_dev->ple_seq;
+    }
+    io.rope_delta_dev = &sl.in_dev->rope_delta;
+
+    forward_->embed(io, stream_);
+    cudaStream_t df_bg = nullptr;
+    if (dflash_weights_.loaded() && !init_args_.dense_bf16 && T <= dims::kMaxGraphWidth) {
+        forward_->all_layers(io, stream_, [&](int32_t l) {
+            if (!df_bg && dflash_weights_.tap_slot_for_layer(l) == kernels::kDflashNumTaps - 1) {
+                df_bg = forward_->fork_background(stream_);
+                if (df_bg) forward_->dflash_context_proj(T, df_bg);
+            }
+        });
+        if (!df_bg) {
+            df_bg = forward_->fork_background(stream_);
+            if (df_bg) forward_->dflash_context_proj(T, df_bg);
+        }
+    } else {
+        forward_->all_layers(io, stream_);
+    }
+    forward_->final_mixer(weights_.mixer(), ws.X, T, ws.mix, stream_);
+    if (sharded_greedy) {
+        forward_->lm_head_local(ws.mix, T, ws.logits_half, stream_);
+        kernels::tp2_sharded_argmax_reduce(comm_->rank(1), /*flag_idx=*/80, T, dims::kLocalVocab,
+                                           ws.logits_half, nullptr, stream_);
+    } else {
+        forward_->lm_head(ws.mix, T, ws.logits, stream_);
+    }
+    if (T == 1) {
+        step_clear_gdn_pending(state_->gdn_records(0).pending, stream_);
+        if (dflash_weights_.loaded()) {
+            if (df_bg) forward_->join_background(stream_);
+            if (df_bg) {
+                forward_->dflash_context_kv_write_all(T, &sl.in_dev->positions[0], one_dev_, 0,
+                                                      stream_);
+            } else {
+                forward_->dflash_context_materialize(T, &sl.in_dev->positions[0], one_dev_, 0,
+                                                     stream_);
+            }
+        }
+    } else {
+        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 1, nullptr,
+                               &sl.out_dev->licensed_count, stream_);
+        if (df_bg) forward_->join_background(stream_);
+        step_record_gdn_pending(sl.out_dev, state_->gdn_records(0).pending, stream_);
+        kernels::ple_fold(state_->ple_conv_state(), ws.c_record, &sl.out_dev->licensed_count, T,
+                          stream_);
+        if (dflash_weights_.loaded()) {
+            if (df_bg) {
+                forward_->dflash_context_kv_write_all(T, &sl.in_dev->positions[0],
+                                                      &sl.out_dev->licensed_count, 0, stream_);
+            } else {
+                forward_->dflash_context_materialize(T, &sl.in_dev->positions[0],
+                                                     &sl.out_dev->licensed_count, 0, stream_);
+            }
+        }
+    }
+}
+
+void Tp2Worker::do_step() {
+    const auto& a = step_args_;
+    if (a.slot != active_slot_) {
+        active_slot_ = a.slot;
+        state_       = slots_.at(std::size_t(active_slot_)).get();
+        forward_->set_state(*state_);
+    }
+    if (a.ensure_cap > 0) {
+        state_->ensure_capacity(std::min(state_->capacity(), a.ensure_cap));
+    }
+    void* in_dev_alias = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&in_dev_alias, const_cast<void*>(a.in_host_ptr), 0));
+    const auto* in_mapped_r1 = static_cast<const StepInDev*>(in_dev_alias);
+
+    const uint32_t* ple_ready_r1 = nullptr;
+    if (a.ple_ready_host != nullptr) {
+        const auto off = static_cast<const unsigned char*>(a.ple_ready_host) -
+                         static_cast<const unsigned char*>(a.in_host_ptr);
+        ple_ready_r1 = reinterpret_cast<const uint32_t*>(
+            static_cast<const unsigned char*>(in_dev_alias) + off);
+    }
+
+    PeerStepSlot& sl = step_slots_[std::size_t(active_slot_)];
+    if (sl.captured_in_host != a.in_host_ptr) {
+        for (auto& bank : sl.graphs) for (auto& g : bank) g.reset();
+        sl.captured_in_host = a.in_host_ptr;
+    }
+
+    auto& graph = sl.graphs[a.sharded_greedy ? 1u : 0u][std::size_t(a.T)];
+    if (a.use_graph && !graph) {
+        DecodeGraphDefinition def;
+        def.capture(stream_, [&] { enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, in_mapped_r1, ple_ready_r1); });
+        graph = std::make_unique<DecodeGraphExecutable>();
+        graph->instantiate(def);
+        graph->upload(stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (a.use_graph) {
+        graph->launch(stream_);
+    } else {
+        enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, in_mapped_r1, ple_ready_r1);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::enqueue_batch_step_r1(int32_t B, bool async_ple, bool sharded_greedy,
+                                      const BatchStepInDev* in_mapped_r1,
+                                      const uint32_t* ple_ready_mapped_r1) {
+    Workspace& ws = workspace_->get();
+    step_copy(bin_dev_, in_mapped_r1, sizeof(BatchStepInDev), stream_);
+    BatchStepIo bio;
+    bio.seqs          = bin_dev_->seqs;
+    bio.row_positions = bin_dev_->positions;
+    bio.ple_history   = &bin_dev_->ple_history[0][0];
+    bio.views         = batch_views_.get();
+    bio.B             = B;
+    bio.W             = 1;
+    StepIo io;
+    io.T         = B;
+    io.tokens    = bin_dev_->tokens;
+    io.positions = bin_dev_->positions;
+    io.pass      = Pass::Decode;
+    io.batch     = &bio;
+    if (async_ple && ple_ready_mapped_r1 != nullptr) {
+        io.ple_ready_flag   = ple_ready_mapped_r1;
+        io.ple_expected_seq = &bin_dev_->ple_seq;
+    }
+    forward_->embed(io, stream_);
+    forward_->all_layers(io, stream_);
+    forward_->final_mixer(weights_.mixer(), ws.X, B, ws.mix, stream_, /*batched=*/true);
+    if (sharded_greedy) {
+        forward_->lm_head_local(ws.mix, B, ws.logits_half, stream_, /*batched=*/true);
+        kernels::tp2_sharded_argmax_reduce(comm_->rank(1), /*flag_idx=*/80, B, dims::kLocalVocab,
+                                           ws.logits_half, nullptr, stream_);
+    } else {
+        forward_->lm_head(ws.mix, B, ws.logits, stream_, /*batched=*/true);
+    }
+    for (int32_t p = 0; p < batch_views_->num_loop_passes(); ++p) {
+        kernels::gdn_pending_clear_batched(batch_views_->gdn(p), bin_dev_->seqs, B, stream_);
+    }
+}
+
+void Tp2Worker::do_batch_step() {
+    const auto& a = bstep_args_;
+    for (int32_t b = 0; b < a.B; ++b) {
+        ModelState* st = slots_.at(std::size_t(a.slots[b])).get();
+        if (a.ensure_caps[b] > 0) {
+            st->ensure_capacity(std::min(st->capacity(), a.ensure_caps[b]));
+        }
+    }
+    void* in_dev_alias = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&in_dev_alias, const_cast<void*>(a.in_host_ptr), 0));
+    const auto* in_mapped_r1 = static_cast<const BatchStepInDev*>(in_dev_alias);
+    const uint32_t* ple_ready_r1 = nullptr;
+    if (a.ple_ready_host != nullptr) {
+        void* fl_alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.ple_ready_host), 0));
+        ple_ready_r1 = static_cast<const uint32_t*>(fl_alias);
+    }
+    if (captured_bin_host_ != a.in_host_ptr) {
+        for (auto& bank : batch_step_graphs_) for (auto& g : bank) g.reset();
+        captured_bin_host_ = a.in_host_ptr;
+    }
+    auto& graph = batch_step_graphs_[a.sharded_greedy ? 1u : 0u][std::size_t(a.B)];
+    if (a.use_graph && !graph) {
+        DecodeGraphDefinition def;
+        def.capture(stream_, [&] {
+            enqueue_batch_step_r1(a.B, a.async_ple, a.sharded_greedy, in_mapped_r1, ple_ready_r1);
+        });
+        graph = std::make_unique<DecodeGraphExecutable>();
+        graph->instantiate(def);
+        graph->upload(stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (a.use_graph) {
+        graph->launch(stream_);
+    } else {
+        enqueue_batch_step_r1(a.B, a.async_ple, a.sharded_greedy, in_mapped_r1, ple_ready_r1);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::enqueue_batch_verify_r1(int32_t B, int32_t W, bool async_ple, bool sharded_greedy,
+                                        bool prefill_only, bool dp_dflash,
+                                        const BatchVerifyInDev* vin_mapped_r1,
+                                        const uint32_t* vple_ready_mapped_r1,
+                                        const int32_t* r0_supp_dev, BatchVerifyOutDev* r0_vout_dev,
+                                        kernels::DraftDistribution* r0_dists_local,
+                                        const kernels::SamplingConfig* r0_cfg_local) {
+    Workspace& ws      = workspace_->get();
+    const int32_t rows = B * W;
+    step_copy(bvin_dev_, vin_mapped_r1, sizeof(BatchVerifyInDev), stream_);
+    BatchStepIo bio;
+    bio.seqs          = bvin_dev_->seqs;
+    bio.row_positions = bvin_dev_->positions;
+    bio.ple_history   = &bvin_dev_->ple_history[0][0];
+    bio.views         = batch_views_.get();
+    bio.B             = B;
+    bio.W             = W;
+    StepIo io;
+    io.T         = rows;
+    io.tokens    = bvin_dev_->tokens;
+    io.positions = bvin_dev_->positions;
+    io.pass      = (prefill_only || W > 1) ? Pass::Verify : Pass::Decode;
+    io.batch     = &bio;
+    if (async_ple && vple_ready_mapped_r1 != nullptr) {
+        io.ple_ready_flag   = vple_ready_mapped_r1;
+        io.ple_expected_seq = &bvin_dev_->ple_seq;
+    }
+    forward_->embed(io, stream_);
+    const bool track_df = dflash_weights_.loaded();
+    bool df_proj        = false;
+    cudaStream_t df_bg  = nullptr;
+    if (track_df) {
+        forward_->all_layers(io, stream_, [&](int32_t l) {
+            if (!df_proj && dflash_weights_.tap_slot_for_layer(l) == kernels::kDflashNumTaps - 1) {
+                df_proj = true;
+                df_bg   = forward_->fork_background(stream_);
+                forward_->dflash_context_proj(rows, df_bg ? df_bg : stream_, /*batched=*/true);
+            }
+        });
+        if (!df_proj) forward_->dflash_context_proj(rows, stream_, /*batched=*/true);
+    } else {
+        forward_->all_layers(io, stream_);
+    }
+    if (prefill_only) {
+        if (df_bg) forward_->join_background(stream_);
+        const cudaStream_t bg     = track_df ? forward_->fork_background(stream_) : nullptr;
+        const cudaStream_t fold_s = bg ? bg : stream_;
+        for (int32_t p = 0; p < batch_views_->num_loop_passes(); ++p) {
+            kernels::gdn_pending_record_batched(batch_views_->gdn(p), bvin_dev_->seqs, B,
+                                                bvin_dev_->k, /*count_stride=*/1, fold_s);
+        }
+        kernels::ple_fold_batched(batch_views_->ple(), bvin_dev_->seqs, ws.c_record, bvin_dev_->k,
+                                  /*count_stride=*/1, B, W, fold_s);
+        if (track_df) {
+            forward_->dflash_context_kv_write_all_batched(bio, bvin_dev_->k, /*stride=*/1, stream_);
+            if (bg) forward_->join_background(stream_);
+        }
+        return;
+    }
+    forward_->final_mixer(weights_.mixer(), ws.X, rows, ws.mix, stream_, /*batched=*/true);
+    if (sharded_greedy) {
+        forward_->lm_head_local(ws.mix, rows, ws.logits_half, stream_, /*batched=*/true);
+        kernels::tp2_sharded_argmax_reduce(comm_->rank(1), /*flag_idx=*/80, rows, dims::kLocalVocab,
+                                           ws.logits_half, nullptr, stream_);
+    } else {
+        forward_->lm_head(ws.mix, rows, ws.logits, stream_, /*batched=*/true);
+    }
+    const bool run_dp_df =
+        dp_dflash && track_df && (W > 1) && (B >= 4) && (r0_vout_dev != nullptr) &&
+        (r0_dists_local != nullptr) && (r0_cfg_local != nullptr) && (r0_supp_dev != nullptr);
+    if (W == 1) {
+        if (df_bg) forward_->join_background(stream_);
+        for (int32_t p = 0; p < batch_views_->num_loop_passes(); ++p) {
+            kernels::gdn_pending_clear_batched(batch_views_->gdn(p), bvin_dev_->seqs, B, stream_);
+        }
+        if (track_df) {
+            constexpr int32_t kSeqStride = static_cast<int32_t>(sizeof(kernels::BatchSeq) / sizeof(int32_t));
+            forward_->dflash_context_kv_write_all_batched(bio, &bvin_dev_->seqs[0].valid,
+                                                          kSeqStride, stream_);
+        }
+    } else {
+        const int32_t bcast_words = run_dp_df ? (2 * B) : B;
+        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, bcast_words, nullptr,
+                               bcommitted_r1_, stream_);
+        if (df_bg) forward_->join_background(stream_);
+        const cudaStream_t bg     = track_df ? forward_->fork_background(stream_) : nullptr;
+        const cudaStream_t fold_s = bg ? bg : stream_;
+        for (int32_t p = 0; p < batch_views_->num_loop_passes(); ++p) {
+            kernels::gdn_pending_record_batched(batch_views_->gdn(p), bvin_dev_->seqs, B,
+                                                bcommitted_r1_, /*n_commit_stride=*/1, fold_s);
+        }
+        kernels::ple_fold_batched(batch_views_->ple(), bvin_dev_->seqs, ws.c_record, bcommitted_r1_,
+                                  /*n_commit_stride=*/1, B, W, fold_s);
+        if (track_df) {
+            forward_->dflash_context_kv_write_all_batched(bio, bcommitted_r1_, /*stride=*/1,
+                                                          stream_);
+            if (run_dp_df) {
+                constexpr int32_t kSuppStride = 4 + kernels::kDflashMaxSupplement;
+                const int32_t B0              = B / 2;
+                const int32_t B1              = B - B0;
+                BatchStepIo bio1              = bio;
+                bio1.seqs                     = bvin_dev_->seqs + B0;
+                bio1.B                        = B1;
+                DflashBatchDraft d1           = dscratch_r1_;
+                d1.anchor                     = bcommitted_r1_ + B + B0;
+                d1.anchor_stride              = 1;
+                d1.pos0                       = bvin_dev_->positions + B0 * W;
+                d1.pos0_stride                = W;
+                d1.add_count                  = bcommitted_r1_ + B0;
+                d1.add_stride                 = 1;
+                d1.seq                        = bvin_dev_->draft_seq + B0;
+                d1.cfg                        = r0_cfg_local + B0;
+                d1.drafts                     = r0_vout_dev->out[B0].mtp_drafts;
+                d1.drafts_stride              = kStepOutStride;
+                d1.dists                      = r0_dists_local + std::size_t(B0) * kernels::kDflashDraftSlots;
+                d1.supp_ids                   = r0_supp_dev + std::size_t(B0) * kSuppStride + 4;
+                d1.supp_count                 = r0_supp_dev + std::size_t(B0) * kSuppStride;
+                d1.supp_stride                = kSuppStride;
+                forward_->dflash_draft_block_batched(bio1, d1, stream_);
+                kernels::tp2_barrier(comm_->rank(1), /*flag_idx=*/82, stream_);
+            }
+            if (bg) forward_->join_background(stream_);
+        }
+    }
+}
+
+void Tp2Worker::do_batch_verify() {
+    const auto& a = bverify_args_;
+    for (int32_t b = 0; b < a.B; ++b) {
+        ModelState* st = slots_.at(std::size_t(a.slots[b])).get();
+        if (a.ensure_caps[b] > 0) {
+            st->ensure_capacity(std::min(st->capacity(), a.ensure_caps[b]));
+        }
+    }
+    void* vin_dev_alias = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
+    const auto* vin_mapped_r1 = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
+    const uint32_t* vple_ready_r1 = nullptr;
+    if (a.vple_ready_host != nullptr) {
+        void* fl_alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
+        vple_ready_r1 = static_cast<const uint32_t*>(fl_alias);
+    }
+    if (captured_bvin_host_ != a.vin_host_ptr) {
+        for (auto& b0 : batch_verify_graphs_) {
+            for (auto& b1 : b0) for (auto& g : b1) g.reset();
+        }
+        captured_bvin_host_ = a.vin_host_ptr;
+    }
+    const std::size_t bank = a.prefill_only ? 2u : (a.sharded_greedy ? 1u : 0u);
+    auto& graph            = batch_verify_graphs_[bank][std::size_t(a.B)][std::size_t(a.W)];
+    if (a.use_graph && !graph) {
+        DecodeGraphDefinition def;
+        def.capture(stream_, [&] {
+            enqueue_batch_verify_r1(a.B, a.W, a.async_ple, a.sharded_greedy, a.prefill_only,
+                                    a.dp_dflash, vin_mapped_r1, vple_ready_r1, a.r0_supp_dev,
+                                    a.r0_vout_dev, a.r0_dists_local, a.r0_cfg_local);
+        });
+        graph = std::make_unique<DecodeGraphExecutable>();
+        graph->instantiate(def);
+        graph->upload(stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+    if (a.use_graph) {
+        graph->launch(stream_);
+    } else {
+        enqueue_batch_verify_r1(a.B, a.W, a.async_ple, a.sharded_greedy, a.prefill_only,
+                                a.dp_dflash, vin_mapped_r1, vple_ready_r1, a.r0_supp_dev,
+                                a.r0_vout_dev, a.r0_dists_local, a.r0_cfg_local);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::do_warmup_batch_verify() {
+    const auto& a = bverify_args_;
+    void* vin_dev_alias = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
+    const auto* vin_mapped_r1 = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
+    const uint32_t* vple_ready_r1 = nullptr;
+    if (a.vple_ready_host != nullptr) {
+        void* fl_alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
+        vple_ready_r1 = static_cast<const uint32_t*>(fl_alias);
+    }
+    if (captured_bvin_host_ != a.vin_host_ptr) {
+        for (auto& b0 : batch_verify_graphs_) {
+            for (auto& b1 : b0) for (auto& g : b1) g.reset();
+        }
+        captured_bvin_host_ = a.vin_host_ptr;
+    }
+    const std::size_t bank = a.prefill_only ? 2u : (a.sharded_greedy ? 1u : 0u);
+    auto& graph            = batch_verify_graphs_[bank][std::size_t(a.B)][std::size_t(a.W)];
+    if (!graph) {
+        DecodeGraphDefinition def;
+        def.capture(stream_, [&] {
+            enqueue_batch_verify_r1(a.B, a.W, a.async_ple, a.sharded_greedy, a.prefill_only,
+                                    a.dp_dflash, vin_mapped_r1, vple_ready_r1, a.r0_supp_dev,
+                                    a.r0_vout_dev, a.r0_dists_local, a.r0_cfg_local);
+        });
+        graph = std::make_unique<DecodeGraphExecutable>();
+        graph->instantiate(def);
+        graph->upload(stream_);
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+}
+
+}  // namespace qwengine::model

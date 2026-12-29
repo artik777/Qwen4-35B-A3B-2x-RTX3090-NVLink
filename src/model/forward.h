@@ -6,6 +6,7 @@
 // nothing allocates or synchronizes, so decode/verify bodies are CUDA-graph capturable.
 #include "kernels/common/batch.h"
 #include "kernels/head/head.h"
+#include "kernels/comm/nvlink_tp2.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
 #include "kernels/ple/ple.h"
@@ -136,6 +137,8 @@ struct StepIo {
 
 struct ForwardContext {
     const ModelWeights* weights          = nullptr;
+    const kernels::Tp2RankComm* tp2      = nullptr;
+    float* tp2_full_logits_r0            = nullptr;
     ModelState* state                    = nullptr;
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
@@ -194,12 +197,15 @@ public:
     // Runs all 40 decoder layers, looping [core_start, core_end) with cross-pass bridges when
     // ctx_.loop is loaded (and executing the exact linear 0..39 loop with zero overhead when off).
     void all_layers(const StepIo& io, cudaStream_t s,
-                    const std::function<void(int32_t)>& after_layer = {});
+                    const std::function<void(int32_t)>& after_layer = {},
+                    const std::function<void()>& after_layer0       = {});
     // batched: a BatchRunner step (B x W rows of several sequences), see gr_front.
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s, bool batched = false);
     void lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
                  bool batched = false);
+    void lm_head_local(const __nv_bfloat16* mix, int32_t rows, float* local_out, cudaStream_t s,
+                       bool batched = false);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);
@@ -291,14 +297,19 @@ private:
         BatchedDenseScope(const BatchedDenseScope&)            = delete;
         BatchedDenseScope& operator=(const BatchedDenseScope&) = delete;
     };
-    bool batched_dense_ = false;
+    bool batched_dense_   = false;
+    bool sp_gr_           = false;
+    bool xn_a8_prequant_  = false;
+    void rs_gr_write_norm_prequant(int ar_idx, int32_t T, const float* inj_half, float* X_half,
+                                   const GrWeights& next_gr, cudaStream_t s);
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s, bool batched = false);
     bool gr_down_ksplit_ok(int32_t T, const Fp8Weight& down) const;
     void gr_read(const GrWeights& w, const float* X, int32_t T, cudaStream_t s,
                  bool skip_norm = false, bool batched = false);
     void gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat16* mix_out,
-                 cudaStream_t s, bool skip_norm = false, bool batched = false);
+                 cudaStream_t s, bool skip_norm = false, bool batched = false,
+                 __nv_bfloat16* peer_mix_out = nullptr);
     void ple(const StepIo& io, cudaStream_t s);
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,

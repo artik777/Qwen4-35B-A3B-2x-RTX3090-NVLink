@@ -124,6 +124,7 @@ struct WeightsOptions {
     bool dense_bf16                  = false;
     bool load_mtp_experts            = true;
     int read_threads                 = 8;
+    int tp_rank                      = 0;
     std::uint64_t embed_vram_reserve = 4ull << 30;
 };
 
@@ -147,6 +148,7 @@ public:
 
     [[nodiscard]] const LayerWeights& layer(int i) const { return layers_.at(std::size_t(i)); }
     [[nodiscard]] const Fp8Weight& lm_head() const noexcept { return lm_head_; }
+    [[nodiscard]] const Fp8Weight& lm_head_full() const noexcept { return lm_head_full_.codes ? lm_head_full_ : lm_head_; }
     [[nodiscard]] const MixerWeights& mixer() const noexcept { return mixer_; }
     [[nodiscard]] const PleWeights& ple() const noexcept { return ple_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
@@ -155,6 +157,9 @@ public:
     [[nodiscard]] bool has_mtp() const noexcept { return mtp_.experts.w13 != nullptr; }
 
     void build_draft_head(const std::vector<std::int32_t>& vocab, cudaStream_t stream);
+    void attach_peer_draft_weights(const Fp8Weight& peer_draft_head,
+                                   const std::int32_t* peer_draft_vocab,
+                                   const Fp8Weight& peer_lm_head_full, cudaStream_t stream);
     void update_fp8_weight(const Fp8Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     void update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& draft_head() const noexcept { return draft_head_; }
@@ -178,6 +183,7 @@ private:
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};
     Fp8Weight lm_head_;
+    Fp8Weight lm_head_full_;
     MixerWeights mixer_;
     PleWeights ple_;
     MtpWeights mtp_;

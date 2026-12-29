@@ -48,7 +48,7 @@ std::uint64_t ModelRuntime::extra_slot_graph_bytes(int32_t slots) {
     // runner's step buffers.
     constexpr std::uint64_t kVerifyGraphBytesPerB = 16ull << 20;
     constexpr std::uint64_t kRunnerBufferBytes    = 4ull << 20;
-    const auto bmax = std::uint64_t(std::min<int32_t>(slots, dims::kMaxStepTokens));
+    const auto bmax = std::uint64_t(std::min<int32_t>(slots, 16));
     const std::uint64_t verify =
         (bmax - 1) * kVerifyGraphBytesPerB + dflash_batch_scratch_bytes() + kRunnerBufferBytes;
     return std::uint64_t(slots - 1) * kSlotGraphBytes + verify;
@@ -69,11 +69,12 @@ int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
         has_loop ? (options.loop_depth > 1 ? options.loop_depth : 2) : 1;
 
     // Conservative fixed VRAM estimate (excluding embed, state, and workspace).
-    constexpr std::uint64_t kExpertLayerBytes = 432ull << 20;
+    constexpr std::uint64_t kExpertLayerBytes = (432ull << 20) / std::uint64_t(dims::kTpSize);
     const std::uint64_t experts_est =
         std::uint64_t(dims::kLayers + (has_mtp ? 1 : 0)) * kExpertLayerBytes;
     const std::uint64_t dense_est =
-        (options.dense_bf16 ? (5250ull << 20) : (2720ull << 20)) +
+        ((options.dense_bf16 ? (5250ull << 20) : (2720ull << 20)) / std::uint64_t(dims::kTpSize)) +
+        (dims::kTpSize > 1 ? (640ull << 20) : 0) +
         (has_mtp ? (80ull << 20) : 0);
     const std::uint64_t dflash_est = has_dflash ? (200ull << 20) : 0;
     const std::uint64_t draft_est =
@@ -152,6 +153,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                                     std::to_string(config_.max_positions) + ")");
     }
 
+    if constexpr (dims::kTpSize > 1) {
+        if (cudaSetDevice(1) == cudaSuccess) {
+            (void)cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost);
+            (void)cudaGetLastError();
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+    }
     CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost));
     int least_prio = 0, greatest_prio = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
@@ -219,8 +227,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
 
         if (has_dflash) {
+            // Keep both 240 MiB DFlash2 codebooks VRAM-resident when VMM slots only map initial
+            // pages on demand (still leaves > 6 GiB headroom on 24 GiB SM86 TP2).
+            const std::uint64_t df_reserve = std::min<std::uint64_t>(post_dflash_reserve, 2ull << 30);
             dflash_weights_ = DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16,
-                                                  post_dflash_reserve);
+                                                  df_reserve);
         }
         if (has_dmtp) {
             if (options_.dense_bf16) throw StartupError("DMTP drafting does not support --dense-bf16");
@@ -302,6 +313,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             s.state        = std::make_unique<ModelState>(sopt);
             s.draft_stream = static_cast<uint32_t>(i) & 31u;
             slots_.push_back(std::move(s));
+        }
+        if (nslots > 1) {
+            StateOptions psopt = sopt;
+            psopt.max_context  = std::min<int32_t>(sopt.max_context, 4096);
+            pad_state_         = std::make_unique<ModelState>(psopt);
+            pad_state_->ensure_capacity(std::min<int32_t>(pad_state_->capacity(), dims::kMaxStepTokens));
+            pad_state_->reset(stream_);
         }
         active_slot_ = 0;
         state_       = slots_[0].state.get();
@@ -402,6 +420,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 std::size_t(wsopt.max_tokens) * dims::kPleHeads * ple_store_->row_bytes();
             ple_buf_[0] = MappedHostBuffer(ple_bytes);
             ple_buf_[1] = MappedHostBuffer(ple_bytes);
+            prefill_ple_flag_ = MappedHostBuffer(4 * sizeof(uint32_t));
+            std::memset(prefill_ple_flag_.data(), 0, 4 * sizeof(uint32_t));
             ple_store_->start_background_prewarm(options_.ple_prewarm_partial);
         }
         const std::size_t in_bytes =
@@ -409,6 +429,37 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         for (int i = 0; i < 2; ++i) {
             input_staging_[i] = std::make_unique<PinnedHostBuffer>(in_bytes);
             CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
+        }
+        if constexpr (dims::kTpSize > 1) {
+            Tp2InitArgs ta;
+            ta.dev0              = 0;
+            ta.dev1              = 1;
+            ta.sf                = &sf;
+            ta.wopt              = wopt;
+            ta.sopt              = sopt;
+            ta.wsopt             = wsopt;
+            ta.nslots            = nslots + (pad_state_ ? 1 : 0);
+            ta.dense_bf16        = options_.dense_bf16;
+            ta.fp8_path          = options_.fp8_path;
+            ta.ple_weight_scale  = ple_store_->weight_scale();
+            ta.ple_int4          = !ple_in_vram() && ple_store_->is_int4();
+            ta.ple_buf0_host     = ple_in_vram() ? nullptr : ple_buf_[0].data();
+            ta.ple_buf1_host     = ple_in_vram() ? nullptr : ple_buf_[1].data();
+            ta.rank0_full_logits = workspace_->get().logits;
+            ta.rank0_mix         = workspace_->get().mix;
+            ta.rank0_x           = workspace_->get().X;
+            static const bool dp_df_env = [] {
+                const char* v = std::getenv("QWENGINE_TP2_DP_DFLASH");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (dp_df_env && has_dflash && nslots > 1 && weights_.draft_head().codes != nullptr) {
+                ta.dflash_dir         = options_.dflash_dir;
+                ta.rank0_draft_head   = weights_.draft_head();
+                ta.rank0_draft_vocab  = weights_.draft_vocab();
+                ta.rank0_lm_head_full = weights_.lm_head_full();
+            }
+            tp2_worker_          = std::make_unique<Tp2Worker>(ta);
+            CUDA_CHECK(cudaSetDevice(0));
         }
     } catch (const std::exception& e) {
         const std::string what = e.what();
@@ -421,7 +472,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     }
 
     ForwardContext ctx;
-    ctx.weights          = &weights_;
+    ctx.weights            = &weights_;
+    ctx.tp2                = tp2_worker_ ? &tp2_worker_->rank0_comm() : nullptr;
+    ctx.tp2_full_logits_r0 = tp2_worker_ ? workspace_->get().logits : nullptr;
     ctx.state            = state_;
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();
@@ -447,6 +500,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 ModelRuntime::~ModelRuntime() {
     if (stream_) {
         cudaStreamSynchronize(stream_);
+        tp2_worker_.reset();
         forward_.reset();
         if (bg_stream_) {
             cudaStreamSynchronize(bg_stream_);
@@ -491,6 +545,7 @@ void ModelRuntime::bind_slot(int32_t slot) {
     SequenceSlot& dst         = slots_[static_cast<std::size_t>(active_slot_)];
     state_                    = dst.state.get();
     forward_->set_state(*state_);
+    if (tp2_worker_) tp2_worker_->bind_slot(slot);
     history_                  = dst.history;
     position_                 = dst.position;
     rope_delta_               = dst.rope_delta;
@@ -519,8 +574,8 @@ void ModelRuntime::bind_slot(int32_t slot) {
 }
 
 void ModelRuntime::reset_sequence() {
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     state_->reset(stream_);
+    if (tp2_worker_) tp2_worker_->reset_sequence();
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     history_    = io::NgramHistory::start(eos);
@@ -745,7 +800,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         }
     }
 
-    const bool async_pipe = (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
+    const bool async_pipe = (tp2_worker_ == nullptr) && (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
     const int32_t slot    = async_pipe ? stage_slot_ : 0;
     if (async_pipe) {
         stage_slot_ ^= 1;
@@ -754,10 +809,19 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
-    // Gather FP8 PLE rows from host RAM/mmap into this slot while the GPU runs the previous chunk
-    // (skipped completely when the PLE table is VRAM-resident).
+    // Gather FP8 PLE rows from host RAM/mmap. When async_ple_chunk is true, start the multi-threaded
+    // host gather immediately and overlap it with GPU embed + Layer 0 execution via ple_ready_flag.
+    const bool async_ple_chunk = false;
+    uint32_t ple_seq = 0;
     if (ple_in_vram()) {
         ple_store_->note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else if (async_ple_chunk) {
+        ple_seq = ++prefill_ple_seq_;
+        auto* fl = static_cast<uint32_t*>(prefill_ple_flag_.data());
+        fl[2 * slot + 1] = ple_seq;
+        std::atomic_thread_fence(std::memory_order_release);
+        ple_store_->gather_tokens_begin(tokens, T, history_,
+                                        static_cast<uint8_t*>(ple_buf_[slot].data()));
     } else {
         ple_store_->gather_tokens(tokens, T, history_, static_cast<uint8_t*>(ple_buf_[slot].data()));
     }
@@ -783,6 +847,11 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     if (!ple_in_vram()) {
         io.ple_rows = static_cast<const uint8_t*>(ple_buf_[slot].device_ptr());
         if (async_pipe) io.ple_done = stage_done_[slot];
+        if (async_ple_chunk) {
+            const auto* fl_dev  = static_cast<const uint32_t*>(prefill_ple_flag_.device_ptr());
+            io.ple_ready_flag   = fl_dev + 2 * slot;
+            io.ple_expected_seq = fl_dev + 2 * slot + 1;
+        }
     }
 
     const bool use_mrope = vision != nullptr && has_mrope_arrays(vision);
@@ -840,6 +909,26 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaEventRecord(stage_done_[slot], stream_));
     }
 
+    if (tp2_worker_) {
+        Tp2PrefillArgs pa;
+        pa.tokens          = tokens;
+        pa.T               = T;
+        pa.p0              = p0;
+        pa.ple_prev1       = history_.prev1;
+        pa.ple_prev2       = history_.prev2;
+        pa.ple_slot        = slot;
+        if (async_ple_chunk) {
+            const auto* fl_h     = static_cast<const uint32_t*>(prefill_ple_flag_.data());
+            pa.ple_ready_host    = fl_h + 2 * slot;
+            pa.ple_expected_host = fl_h + 2 * slot + 1;
+        }
+        pa.rope_delta      = use_mrope ? 0 : rope_delta_;
+        pa.need_final_mix  = (hooks && hooks->on_logits) || dmtp_weights_.loaded();
+        pa.on_logits_rows  = (hooks && hooks->on_logits) ? T : 0;
+        pa.logit_rows_step = options_.logit_rows;
+        pa.skip_swa        = skip_swa;
+        tp2_worker_->begin_prefill_chunk(pa);
+    }
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -853,14 +942,29 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         };
     }
     const bool early_stop = hooks && hooks->stop_after_layer >= 0;
+    bool ple_released = false;
+    auto release_ple = [&] {
+        if (async_ple_chunk && !ple_released) {
+            ple_store_->gather_tokens_finish();
+            std::atomic_thread_fence(std::memory_order_release);
+            auto* fl = static_cast<volatile uint32_t*>(prefill_ple_flag_.data());
+            fl[2 * slot] = ple_seq;
+            ple_released = true;
+        }
+    };
     if (early_stop) {
         const int32_t stop_l = std::min<int32_t>(hooks->stop_after_layer, dims::kLayers - 1);
         for (int32_t l = 0; l <= stop_l; ++l) {
             forward_->layer(l, io, stream_, /*loop_pass=*/0, /*capture_dflash=*/false);
+            if (l == 0) release_ple();
             if (after_layer) after_layer(l);
         }
+        release_ple();
     } else {
-        forward_->all_layers(io, stream_, after_layer);
+        forward_->all_layers(io, stream_, after_layer,
+                             async_ple_chunk ? std::function<void()>(release_ple)
+                                             : std::function<void()>{});
+        release_ple();
         const bool need_final_mix = (hooks && hooks->on_logits) || dmtp_weights_.loaded();
         if (need_final_mix) {
             // Tap 4 = final mixer output; before the MTP layer, whose gr_read overwrites w.mix.
@@ -871,6 +975,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             if (hooks && hooks->on_logits) {
                 for (int32_t r0 = 0; r0 < T; r0 += options_.logit_rows) {
                     const int32_t rows = std::min(options_.logit_rows, T - r0);
+                    if (tp2_worker_) kernels::tp2_begin_step(tp2_worker_->rank0_comm(), stream_);
                     forward_->lm_head(w.mix + std::size_t(r0) * dims::kHidden, rows, w.logits, stream_);
                     CUDA_CHECK(cudaStreamSynchronize(stream_));
                     hooks->on_logits(p0 + r0, rows, w.logits);
@@ -895,6 +1000,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         }
     }
     if (!async_pipe) CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (tp2_worker_) tp2_worker_->wait();
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();

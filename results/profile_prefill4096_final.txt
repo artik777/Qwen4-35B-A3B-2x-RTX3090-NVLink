@@ -1,0 +1,26 @@
+[2026-12-29 05:52:14.276] [profile] [info] loaded Qwen4-35B-A3B in 2.05s (dense 0.58s, embed 0.09s, experts 1.38s): dense 1.54 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-29 05:52:16.310] [profile] [info] loaded Qwen4-35B-A3B in 1.96s (dense 0.52s, embed 0.09s, experts 1.35s): dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-29 05:52:16.372] [profile] [info] [TP2 rank 1] ready on GPU 1: dense 1.31 GiB, NVFP4 experts 8.44 GiB
+[2026-12-29 05:52:16.421] [profile] [info] runtime ready in 5.4 s: dense 1.54 GiB, NVFP4 experts 8.44 GiB, state 0.18/0.20 GiB (vmm), workspace 0.82 GiB, PLE mmap 19.07 GiB, ctx 16384, chunk 4096, kv k8v8, dense fp8, mtp off
+
+=== REAL TP2 PREFILL T=4096 ===
+  cold: 440.707 ms (9294.16 tok/s)
+  warm: 270.111 ms (15164.1 tok/s)
+  host_ple_gather: 7.73978 ms
+
+=== Prefill Stage Breakdown (T=4096) ===
+  01_embed                           0.22 ms (  0.1%)
+  02_ple_L1                          2.53 ms (  0.8%)
+  03a_gr_norm_x80                   32.35 ms ( 10.8%)
+  03b_gr_down_x80                   25.00 ms (  8.4%)
+  03c_gr_up_x80                     18.72 ms (  6.3%)
+  04a_gdn_qkvz_ab_x30               25.06 ms (  8.4%)
+  04b_gdn_conv_prefill_norm_x30     21.30 ms (  7.1%)
+  04c_gdn_outproj_x30                9.63 ms (  3.2%)
+  06_qsa_qkv_idx_x10                 7.25 ms (  2.4%)
+  07_qsa_rope_idx_attn_x10          27.42 ms (  9.2%)
+  08_qsa_oproj_x10                   3.22 ms (  1.1%)
+  10_moe_router_shared_x40          13.83 ms (  4.6%)
+  11_moe_experts_x40                88.00 ms ( 29.5%)
+  12_moe_combine_x40                23.96 ms (  8.0%)
+  SUM (GPU0 compute, excl NVLink AR): 298.5 ms (implied AR+sync+PLE=-28.4 ms)

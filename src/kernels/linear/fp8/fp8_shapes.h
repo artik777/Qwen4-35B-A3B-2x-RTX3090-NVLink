@@ -73,4 +73,11 @@ extern const Fp8ShapeEntry kFp8N1024K2048Store;    // DMTP context K|V (per draf
 extern const Fp8ShapeEntry kFp8N2048K4096Store;    // DMTP o_proj
 extern const Fp8ShapeEntry kFp8N2048K512Store;     // DMTP MLP down_proj
 
+extern const Fp8ShapeEntry kFp8N6144K2048;         // TP2 GDN qkvz
+extern const Fp8ShapeEntry kFp8N4608K2048;         // TP2 QSA qkv
+extern const Fp8ShapeEntry kFp8N512K2048SwiGlu;    // TP2 shared gate_up
+extern const Fp8ShapeEntry kFp8N2048K256;          // TP2 shared down
+extern const Fp8ShapeEntry kFp8N2048K2048F32;      // TP2 GDN out / QSA o -> FP32 AR partial
+extern const Fp8ShapeEntry kFp8N124160K2048;       // TP2 lm_head half vocab
+
 } // namespace qwengine::kernels::detail

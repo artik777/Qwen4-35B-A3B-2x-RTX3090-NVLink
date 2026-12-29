@@ -5,13 +5,21 @@
 // routed experts, FP8-row dense weights, and RAM-resident FP8 PLE n-gram tables.
 #include <cstdint>
 
+#ifndef QWENGINE_TP_SIZE
+#define QWENGINE_TP_SIZE 1
+#endif
+
 namespace qwengine::dims {
+
+inline constexpr int32_t kTpSize = QWENGINE_TP_SIZE;
+static_assert(kTpSize == 1 || kTpSize == 2, "QWENGINE_TP_SIZE must be 1 or 2");
 
 inline constexpr int32_t kHidden = 2048;
 inline constexpr int32_t kStreams = 4;
 inline constexpr int32_t kStreamHidden = kStreams * kHidden;  // 8192
 inline constexpr int32_t kLayers = 40;
 inline constexpr int32_t kVocab = 248320;
+inline constexpr int32_t kLocalVocab = kVocab / kTpSize;
 inline constexpr float kRmsEps = 1e-6f;
 
 // Layer i is sparse attention (QSA) when (i + 1) % 4 == 0; the other 30 are GDN.
@@ -28,8 +36,10 @@ inline constexpr int32_t kGrLowRank = 256;
 inline constexpr int32_t kGrLowRankPadded = 256;
 
 // Gated DeltaNet.
-inline constexpr int32_t kGdnQkHeads = 16;
-inline constexpr int32_t kGdnValueHeads = 32;
+inline constexpr int32_t kFullGdnQkHeads = 16;
+inline constexpr int32_t kFullGdnValueHeads = 32;
+inline constexpr int32_t kGdnQkHeads = kFullGdnQkHeads / kTpSize;
+inline constexpr int32_t kGdnValueHeads = kFullGdnValueHeads / kTpSize;
 inline constexpr int32_t kGdnHeadDim = 128;
 inline constexpr int32_t kGdnKeyDim = kGdnQkHeads * kGdnHeadDim;        // 2048
 inline constexpr int32_t kGdnValueDim = kGdnValueHeads * kGdnHeadDim;   // 4096
@@ -38,8 +48,10 @@ inline constexpr int32_t kGdnConvWidth = 4;
 inline constexpr int32_t kGdnQkvzRows = kGdnConvChannels + kGdnValueDim;  // 12288
 
 // Sparse attention (QSA).
-inline constexpr int32_t kQsaHeads = 16;
-inline constexpr int32_t kQsaKvHeads = 2;
+inline constexpr int32_t kFullQsaHeads = 16;
+inline constexpr int32_t kFullQsaKvHeads = 2;
+inline constexpr int32_t kQsaHeads = kFullQsaHeads / kTpSize;
+inline constexpr int32_t kQsaKvHeads = kFullQsaKvHeads / kTpSize;
 inline constexpr int32_t kQsaHeadDim = 256;
 inline constexpr int32_t kQsaRotaryDim = 64;
 inline constexpr float kRopeTheta = 1e7f;
@@ -58,8 +70,10 @@ inline constexpr int32_t kQsaMaxKeys = kIndexerTopBlocks * kIndexerBlock + kInde
 // Mixture of experts.
 inline constexpr int32_t kExperts = 256;
 inline constexpr int32_t kTopK = 8;
-inline constexpr int32_t kExpertInter = 512;
-inline constexpr int32_t kSharedInter = 512;
+inline constexpr int32_t kFullExpertInter = 512;
+inline constexpr int32_t kFullSharedInter = 512;
+inline constexpr int32_t kExpertInter = kFullExpertInter / kTpSize;
+inline constexpr int32_t kSharedInter = kFullSharedInter / kTpSize;
 inline constexpr int32_t kRouterRows   = kExperts + 1;           // router | shared-expert gate
 inline constexpr int32_t kRouterStride = (kRouterRows + 3) & ~3; // 260: 16B-aligned FP32 rows for cuBLASLt
 

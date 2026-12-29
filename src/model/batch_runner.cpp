@@ -2,11 +2,13 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/comm/nvlink_tp2.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
+#include "model/tp2_worker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,9 +54,19 @@ constexpr std::size_t kVHostBytes =
 
 BatchStateViews all_slot_views(ModelRuntime& rt) {
   std::vector<const ModelState*> states;
-  states.reserve(static_cast<std::size_t>(rt.slot_count()));
+  states.reserve(static_cast<std::size_t>(rt.slot_count() + (rt.has_pad_slot() ? 1 : 0)));
   for (int32_t i = 0; i < rt.slot_count(); ++i) states.push_back(&rt.slot_state(i));
+  if (rt.has_pad_slot()) states.push_back(&rt.pad_state());
   return BatchStateViews(states);
+}
+
+int32_t pad_verify_bucket(int32_t B, int32_t W, int32_t max_b) {
+  static constexpr int32_t kBuckets[] = {2, 4, 8, 12, 16, 20, 24, 28, 32};
+  const int32_t limit                 = std::min(max_b, kBatchMaxVerifyRows / W);
+  for (int32_t cand : kBuckets) {
+    if (cand >= B && cand <= limit) return cand;
+  }
+  return B;
 }
 
 }  // namespace
@@ -176,14 +188,29 @@ BatchRunner::BatchRunner(ModelRuntime& rt, StepRunner& steps, bool use_graphs)
 std::size_t BatchRunner::max_verify_accept_ws_bytes() {
   std::size_t bytes = 0;
   for (int32_t W = 1; W <= kStepMaxTokens; ++W) {
-    const int32_t B = std::min(kBatchMaxRows, kMaxVerifyRows / W);
+    const int32_t B = std::min(kBatchMaxRows, kBatchMaxVerifyRows / W);
     bytes = std::max(bytes, k::speculative_accept_batched_workspace_bytes(dims::kVocab, B, W));
   }
   return bytes;
 }
 
-void BatchRunner::enqueue(int32_t B, cudaStream_t s, bool host_ple,
-                          const std::function<void()>& ple_ready) {
+DecodeGraphExecutable& BatchRunner::step_graph(int32_t B, bool host_ple, bool sharded_greedy) {
+  auto& g = step_graphs_[std::size_t((host_ple ? 2 : 0) + (sharded_greedy ? 1 : 0))][std::size_t(B)];
+  if (!g) {
+    cudaStream_t s = rt_.stream();
+    DecodeGraphDefinition def;
+    def.capture(s, [&] { enqueue(B, s, host_ple, sharded_greedy, /*all_greedy=*/true, {}); });
+    auto exec = std::make_unique<DecodeGraphExecutable>();
+    exec->instantiate(def);
+    exec->upload(s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    g = std::move(exec);
+  }
+  return *g;
+}
+
+void BatchRunner::enqueue(int32_t B, cudaStream_t s, bool host_ple, bool sharded_greedy,
+                          bool all_greedy, const std::function<void()>& ple_ready) {
   Forward& fwd  = rt_.forward();
   Workspace& ws = rt_.ws();
   step_copy(in_dev_, in_mapped_, sizeof(BatchStepInDev), s);
@@ -210,25 +237,36 @@ void BatchRunner::enqueue(int32_t B, cudaStream_t s, bool host_ple,
   cudaStream_t df_bg = nullptr;
   bool df_proj       = false;
   fwd.all_layers(io, s, [&](int32_t l) {
-    if (l == 0 && host_ple) ple_ready();
+    if (l == 0 && host_ple && ple_ready) ple_ready();
     if (dflash_ && !df_proj &&
         rt_.dflash_weights().tap_slot_for_layer(l) == k::kDflashNumTaps - 1) {
       df_bg   = fwd.fork_background(s);
       df_proj = true;
-      fwd.dflash_context_proj(B, df_bg ? df_bg : s);
+      fwd.dflash_context_proj(B, df_bg ? df_bg : s, /*batched=*/true);
     }
   });
-  if (dflash_ && !df_proj) fwd.dflash_context_proj(B, s);
-  fwd.final_mixer(rt_.weights().mixer(), ws.X, B, ws.mix, s);
-  fwd.lm_head(ws.mix, B, ws.logits, s);
-  bool any_greedy = false;
-  for (int32_t b = 0; b < B; ++b) any_greedy = any_greedy || in_host_->greedy[b] != 0;
-  if (any_greedy) step_batch_greedy(ws.logits, dims::kVocab, B, in_dev_, out_dev_, scratch_, s);
-  for (int32_t b = 0; b < B; ++b) {
-    if (in_host_->greedy[b] != 0) continue;
-    k::sample(ws.logits + std::size_t(b) * dims::kVocab, 1, dims::kVocab, in_host_->configs[b],
-              &in_dev_->positions[b], k::kSamplePurposeDecode, &out_dev_->tokens[b], ws.sample_ws,
-              ws.sample_ws_bytes, s);
+  if (dflash_ && !df_proj) fwd.dflash_context_proj(B, s, /*batched=*/true);
+  fwd.final_mixer(rt_.weights().mixer(), ws.X, B, ws.mix, s, /*batched=*/true);
+  if (sharded_greedy) {
+    fwd.lm_head_local(ws.mix, B, ws.logits_half, s, /*batched=*/true);
+    k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, B,
+                                 dims::kLocalVocab, ws.logits_half, scratch_->targets, s);
+    step_batch_greedy_from_targets(scratch_->targets, B, in_dev_, out_dev_, s);
+  } else {
+    fwd.lm_head(ws.mix, B, ws.logits, s, /*batched=*/true);
+    if (all_greedy) {
+      step_batch_greedy(ws.logits, dims::kVocab, B, in_dev_, out_dev_, scratch_, s);
+    } else {
+      bool any_greedy = false;
+      for (int32_t b = 0; b < B; ++b) any_greedy = any_greedy || in_host_->greedy[b] != 0;
+      if (any_greedy) step_batch_greedy(ws.logits, dims::kVocab, B, in_dev_, out_dev_, scratch_, s);
+      for (int32_t b = 0; b < B; ++b) {
+        if (in_host_->greedy[b] != 0) continue;
+        k::sample(ws.logits + std::size_t(b) * dims::kVocab, 1, dims::kVocab, in_host_->configs[b],
+                  &in_dev_->positions[b], k::kSamplePurposeDecode, &out_dev_->tokens[b], ws.sample_ws,
+                  ws.sample_ws_bytes, s);
+      }
+    }
   }
   // The decode kernels folded every slot's pending verify columns in place.
   for (int32_t p = 0; p < views_.num_loop_passes(); ++p) {
@@ -244,7 +282,7 @@ void BatchRunner::enqueue(int32_t B, cudaStream_t s, bool host_ple,
 
 BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
   const auto B = static_cast<int32_t>(rows.size());
-  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("BatchRunner::step: 1..8 rows");
+  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("BatchRunner::step: 1..32 rows");
   for (int32_t b = 0; b < B; ++b) {
     const int32_t slot = rows[std::size_t(b)].slot;
     if (slot < 0 || slot >= rt_.slot_count()) {
@@ -259,6 +297,9 @@ BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
   cudaStream_t s = rt_.stream();
   std::memset(in_host_, 0, sizeof(BatchStepInDev));
   io::NgramHistory hist[kBatchMaxRows];
+  Tp2BatchStepArgs ta{};
+  ta.B = B;
+  bool all_greedy = true;
   for (int32_t b = 0; b < B; ++b) {
     const BatchRow& row = rows[std::size_t(b)];
     rt_.bind_slot(row.slot);
@@ -266,7 +307,10 @@ BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
     if (p0 + 1 > rt_.options().max_context) {
       throw std::length_error("batched step exceeds the context capacity");
     }
-    rt_.state().ensure_capacity(std::min(rt_.state().capacity(), p0 + 1));
+    const int32_t cap = std::min(rt_.state().capacity(), p0 + 1);
+    rt_.state().ensure_capacity(cap);
+    ta.slots[b]                 = row.slot;
+    ta.ensure_caps[b]           = cap;
     in_host_->seqs[b]           = k::BatchSeq{row.slot, p0, rt_.rope_delta(), 1};
     in_host_->tokens[b]         = row.anchor;
     in_host_->positions[b]      = p0;
@@ -275,11 +319,17 @@ BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
     in_host_->ple_history[b][1] = hist[b].prev2;
     in_host_->configs[b]        = steps_.sampling_config(row.slot);
     in_host_->greedy[b]         = steps_.raw_greedy(row.slot) ? 1 : 0;
+    all_greedy                  = all_greedy && (in_host_->greedy[b] != 0);
   }
   in_host_->B             = B;
   const uint32_t ple_seq  = ++ple_seq_;
   in_host_->ple_seq       = ple_seq;
   const bool host_ple     = !rt_.ple_in_vram();
+  auto* tp2               = rt_.tp2_worker();
+  const bool sharded_greedy = (tp2 != nullptr) && all_greedy;
+  const bool use_step_graph = use_graphs_ && all_greedy;
+  DecodeGraphExecutable* graph =
+      use_step_graph ? &step_graph(B, host_ple, sharded_greedy) : nullptr;
 
   // The host PLE gather of the B rows overlaps the launch of the embedding and layer 0; layer 1's
   // dequant waits for the ready flag, which is set right after layer 0 is enqueued.
@@ -304,12 +354,27 @@ BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
   } else {
     rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B) * io::kNgramHeads);
   }
-  enqueue(B, s, host_ple, [&] {
+  if (tp2 != nullptr) {
+    ta.use_graph      = use_step_graph;
+    ta.async_ple      = host_ple;
+    ta.sharded_greedy = sharded_greedy;
+    ta.in_host_ptr    = in_host_;
+    ta.ple_ready_host = host_ple ? const_cast<uint32_t*>(ple_ready_host_) : nullptr;
+    tp2->begin_batch_step(ta);
+  }
+  if (graph != nullptr) {
+    graph->launch(s);
     (void)cudaStreamQuery(s);
     ple_guard.release();
-  });
+  } else {
+    enqueue(B, s, host_ple, sharded_greedy, all_greedy, [&] {
+      (void)cudaStreamQuery(s);
+      ple_guard.release();
+    });
+  }
   ple_guard.release();
   CUDA_CHECK(cudaStreamSynchronize(s));
+  if (tp2 != nullptr) tp2->wait();
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   BatchStepResult r;
@@ -329,7 +394,7 @@ BatchStepResult BatchRunner::step(std::span<const BatchRow> rows) {
 }
 
 void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host_ple,
-                                 const std::function<void()>& ple_ready) {
+                                 bool sharded_greedy, const std::function<void()>& ple_ready) {
   Forward& fwd   = rt_.forward();
   Workspace& ws  = rt_.ws();
   const int32_t rows = B * W;
@@ -367,29 +432,43 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
   });
   if (!df_proj) fwd.dflash_context_proj(rows, s, /*batched=*/true);
   fwd.final_mixer(rt_.weights().mixer(), ws.X, rows, ws.mix, s, /*batched=*/true);
-  fwd.lm_head(ws.mix, rows, ws.logits, s, /*batched=*/true);
+  if (sharded_greedy) {
+    fwd.lm_head_local(ws.mix, rows, ws.logits_half, s, /*batched=*/true);
+    k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, rows,
+                                 dims::kLocalVocab, ws.logits_half, vscratch_->targets, s);
+    step_batch_greedy_verify_from_targets(vscratch_->targets, B, W, vin_dev_, vout_dev_, s);
+  } else {
+    fwd.lm_head(ws.mix, rows, ws.logits, s, /*batched=*/true);
 
-  // Acceptance: raw greedy entries by argmax, all others by 2.1's speculative acceptance.
-  step_batch_greedy_verify(ws.logits, dims::kVocab, B, W, vin_dev_, vout_dev_, vscratch_, s);
-  k::SpecAcceptBatchArgs a;
-  a.drafts           = &vin_dev_->drafts[0][0];
-  a.drafts_stride    = kStepMaxTokens;
-  a.extent           = vin_dev_->k;
-  a.in_length        = vin_dev_->length;
-  a.configs          = vin_dev_->configs;
-  a.dists            = vin_dev_->dists;
-  a.draft_kind       = vin_dev_->draft_kind;
-  a.skip             = vin_dev_->greedy;
-  a.positions        = vin_dev_->positions;
-  a.positions_stride = W;
-  a.licensed         = vout_dev_->out[0].licensed;
-  a.licensed_count   = &vout_dev_->out[0].licensed_count;
-  a.accepted         = &vout_dev_->out[0].accepted;
-  a.anchor           = &vout_dev_->out[0].anchor;
-  a.length           = &vout_dev_->out[0].length;
-  a.out_stride       = kStepOutStride;
-  k::speculative_accept_batched(ws.logits, B, W, dims::kVocab, a, ws.accept_ws, ws.accept_ws_bytes,
-                                s);
+    // Acceptance: raw greedy entries by argmax, all others by 2.1's speculative acceptance.
+    step_batch_greedy_verify(ws.logits, dims::kVocab, B, W, vin_dev_, vout_dev_, vscratch_, s);
+    k::SpecAcceptBatchArgs a;
+    a.drafts           = &vin_dev_->drafts[0][0];
+    a.drafts_stride    = kStepMaxTokens;
+    a.extent           = vin_dev_->k;
+    a.in_length        = vin_dev_->length;
+    a.configs          = vin_dev_->configs;
+    a.dists            = vin_dev_->dists;
+    a.draft_kind       = vin_dev_->draft_kind;
+    a.skip             = vin_dev_->greedy;
+    a.positions        = vin_dev_->positions;
+    a.positions_stride = W;
+    a.licensed         = vout_dev_->out[0].licensed;
+    a.licensed_count   = &vout_dev_->out[0].licensed_count;
+    a.accepted         = &vout_dev_->out[0].accepted;
+    a.anchor           = &vout_dev_->out[0].anchor;
+    a.length           = &vout_dev_->out[0].length;
+    a.out_stride       = kStepOutStride;
+    k::speculative_accept_batched(ws.logits, B, W, dims::kVocab, a, ws.accept_ws,
+                                  ws.accept_ws_bytes, s);
+  }
+  const bool dp_dflash = (W > 1) && batched_draft_ && (B >= 4) &&
+                         (rt_.tp2_worker() != nullptr) && rt_.tp2_worker()->has_dp_dflash();
+  if (W > 1 && rt_.tp2_worker() != nullptr) {
+    step_pack_batch_commits(vout_dev_, B, vscratch_->committed, s);
+    k::tp2_bcast_i32(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/81,
+                     dp_dflash ? (2 * B) : B, vscratch_->committed, nullptr, s);
+  }
   const int32_t* n_commit = &vout_dev_->out[0].licensed_count;
 
   if (df_bg) fwd.join_background(s);
@@ -410,7 +489,15 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
                         fold_s);
   }
   fwd.dflash_context_kv_write_all_batched(bio, n_commit, kStepOutStride, s);
-  enqueue_drafting(bio, B, W, batched_draft_, s);
+  if (dp_dflash) {
+    const int32_t B0 = B / 2;
+    BatchStepIo bio0 = bio;
+    bio0.B           = B0;
+    enqueue_drafting(bio0, B0, W, /*batched=*/true, s);
+    k::tp2_barrier(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/82, s);
+  } else {
+    enqueue_drafting(bio, B, W, batched_draft_, s);
+  }
   step_batch_draft_confidence(dists_local_, k::kDflashDraftSlots, vout_dev_, B, s);
   step_batch_scatter_dists(dists_local_, k::kDflashDraftSlots, vin_dev_, B, s);
   fwd.join_background(s);
@@ -459,13 +546,15 @@ void BatchRunner::enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W,
   }
 }
 
-DecodeGraphExecutable& BatchRunner::verify_graph(int32_t B, int32_t W, bool host_ple) {
-  auto& g = graphs_[host_ple ? 1u : 0u][std::size_t(B)][std::size_t(W)];
+DecodeGraphExecutable& BatchRunner::verify_graph(int32_t B, int32_t W, bool host_ple,
+                                                 bool sharded_greedy) {
+  auto& g = graphs_[std::size_t((host_ple ? 2 : 0) + (sharded_greedy ? 1 : 0))][std::size_t(B)]
+                   [std::size_t(W)];
   if (!g) {
     cudaStream_t s = rt_.stream();
     DecodeGraphDefinition def;
     // Nothing runs during capture: the host PLE flag is set after each launch instead.
-    def.capture(s, [&] { enqueue_verify(B, W, s, host_ple, {}); });
+    def.capture(s, [&] { enqueue_verify(B, W, s, host_ple, sharded_greedy, {}); });
     auto exec = std::make_unique<DecodeGraphExecutable>();
     exec->instantiate(def);
     exec->upload(s);
@@ -477,15 +566,51 @@ DecodeGraphExecutable& BatchRunner::verify_graph(int32_t B, int32_t W, bool host
 
 int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int> widths) {
   if (!dflash_ || !use_graphs_) return 0;
-  const bool host_ple = !rt_.ple_in_vram();
+  const bool host_ple       = !rt_.ple_in_vram();
+  const bool sharded_greedy = rt_.tp2_worker() != nullptr;
   std::size_t free_before = 0, free_after = 0, total = 0;
   CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
   CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
-  for (int32_t B = 2; B <= std::min(max_batch, kBatchMaxRows); ++B) {
+  const int32_t b_hi = std::min(max_batch, kBatchMaxRows);
+  auto* tp2          = rt_.tp2_worker();
+  for (int32_t B : {2, 4, 8, 12, 16, 20, 24, 28, b_hi}) {
+    if (B < 2 || B > b_hi) continue;
     const int32_t wmax = std::size_t(B) < widths.size() ? widths[std::size_t(B)] : 1;
-    if (wmax <= 1) continue;  // W(B) = 1: the engine runs plain batched steps (step())
-    for (int32_t W = 1; W <= std::min(wmax, kStepMaxTokens) && B * W <= kMaxVerifyRows; ++W) {
-      verify_graph(B, W, host_ple);
+    if (wmax <= 1) continue;
+    const int32_t W = std::min({wmax, kStepMaxTokens, kMaxVerifyRows / B});
+    if (W >= 1) {
+      verify_graph(B, W, host_ple, sharded_greedy);
+      if (tp2 != nullptr) {
+        Tp2BatchVerifyArgs wa{};
+        wa.B               = B;
+        wa.W               = W;
+        wa.use_graph       = true;
+        wa.async_ple       = host_ple;
+        wa.sharded_greedy  = sharded_greedy;
+        wa.dp_dflash       = (W > 1) && batched_draft_ && (B >= 4) && tp2->has_dp_dflash();
+        wa.vin_host_ptr    = vin_host_;
+        wa.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
+        wa.r0_supp_dev     = supp_dev_;
+        wa.r0_vout_dev     = vout_dev_;
+        wa.r0_dists_local  = dists_local_;
+        wa.r0_cfg_local    = cfg_local_;
+        tp2->warmup_batch_verify(wa);
+      }
+      if (W == kStepMaxTokens) {
+        prefill_graph(B, W, host_ple);
+        if (tp2 != nullptr) {
+          Tp2BatchVerifyArgs pa{};
+          pa.B               = B;
+          pa.W               = W;
+          pa.use_graph       = true;
+          pa.async_ple       = host_ple;
+          pa.sharded_greedy  = false;
+          pa.prefill_only    = true;
+          pa.vin_host_ptr    = vin_host_;
+          pa.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
+          tp2->warmup_batch_verify(pa);
+        }
+      }
     }
   }
   CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
@@ -513,6 +638,10 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
   cudaStream_t s = rt_.stream();
   std::memset(vin_host_, 0, sizeof(BatchVerifyInDev));
   io::NgramHistory hist[kBatchMaxRows];
+  Tp2BatchVerifyArgs ta{};
+  ta.B = B;
+  ta.W = W;
+  bool all_greedy = true;
   for (int32_t b = 0; b < B; ++b) {
     const BatchVerifyEntry& e = entries[std::size_t(b)];
     rt_.bind_slot(e.slot);
@@ -520,7 +649,10 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
     if (p0 + W + 1 > rt_.options().max_context) {
       throw std::length_error("batched verify exceeds the context capacity");
     }
-    rt_.state().ensure_capacity(std::min(rt_.state().capacity(), p0 + W));
+    const int32_t cap = std::min(rt_.state().capacity(), p0 + W);
+    rt_.state().ensure_capacity(cap);
+    ta.slots[b]        = e.slot;
+    ta.ensure_caps[b]  = cap;
     vin_host_->seqs[b] = k::BatchSeq{e.slot, p0, rt_.rope_delta(), e.k + 1};
     for (int32_t j = 0; j < W; ++j) {
       vin_host_->tokens[b * W + j]    = j == 0 ? e.anchor : (j <= e.k ? e.drafts[j - 1] : e.anchor);
@@ -537,6 +669,7 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
     vin_host_->draft_kind[b] = e.dflash_drafts && e.k > 0 && std::size_t(e.k) <= last.size() &&
                                std::equal(e.drafts, e.drafts + e.k, last.begin());
     vin_host_->greedy[b]  = steps_.raw_greedy(e.slot) ? 1 : 0;
+    all_greedy            = all_greedy && (vin_host_->greedy[b] != 0);
     vin_host_->configs[b] = steps_.sampling_config(e.slot);
     vin_host_->dists[b]   = steps_.next_draft_dists(e.slot);
     // The slot's out-of-vocabulary supplement as StepRunner::step would upload it (the anchor
@@ -556,12 +689,55 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
       supp_valid_[std::size_t(b)] = true;
     }
   }
-  vin_host_->B           = B;
+  static const bool pad_env = [] {
+    const char* v = std::getenv("QWENGINE_PAD_BATCH_GRAPHS");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  const bool use_vgraph = use_graphs_ && (W > 1);
+  const int32_t B_run =
+      (pad_env && use_vgraph && rt_.has_pad_slot() && B >= 2)
+          ? pad_verify_bucket(B, W, kBatchMaxRows)
+          : B;
+  if (B_run > B) {
+    const int32_t ps = rt_.pad_slot();
+    for (int32_t b = B; b < B_run; ++b) {
+      ta.slots[b]        = ps;
+      ta.ensure_caps[b]  = W;
+      vin_host_->seqs[b] = k::BatchSeq{ps, 0, 0, 1};
+      for (int32_t j = 0; j < W; ++j) {
+        vin_host_->tokens[b * W + j]    = 0;
+        vin_host_->positions[b * W + j] = j;
+      }
+      vin_host_->k[b]              = 0;
+      vin_host_->length[b]         = 0;
+      hist[b]                      = io::NgramHistory{dims::kEosToken, dims::kEosToken};
+      vin_host_->ple_history[b][0] = dims::kEosToken;
+      vin_host_->ple_history[b][1] = dims::kEosToken;
+      vin_host_->draft_seq[b]      = 0;
+      vin_host_->draft_kind[b]     = 0;
+      vin_host_->greedy[b]         = 1;
+      vin_host_->configs[b]        = steps_.sampling_config(entries[0].slot);
+      vin_host_->dists[b]          = nullptr;
+      if (supp_valid_[std::size_t(b)]) {
+        int32_t* stage = supp_host_ + std::size_t(b) * kSuppStride;
+        stage[0]       = 0;
+        step_copy(supp_dev_ + std::size_t(b) * kSuppStride,
+                  supp_mapped_ + std::size_t(b) * kSuppStride, 16, s);
+        supp_uploaded_[std::size_t(b)].clear();
+        supp_valid_[std::size_t(b)] = false;
+      }
+    }
+  }
+  ta.B                   = B_run;
+  vin_host_->B           = B_run;
   vin_host_->W           = W;
   const uint32_t ple_seq = ++ple_seq_;
   vin_host_->ple_seq     = ple_seq;
   const bool host_ple    = !rt_.ple_in_vram();
-  DecodeGraphExecutable* graph = use_graphs_ ? &verify_graph(B, W, host_ple) : nullptr;
+  auto* tp2                 = rt_.tp2_worker();
+  const bool sharded_greedy = (tp2 != nullptr) && all_greedy;
+  DecodeGraphExecutable* graph =
+      use_vgraph ? &verify_graph(B_run, W, host_ple, sharded_greedy) : nullptr;
 
   struct PleAsyncGuard {
     io::PleStore* store     = nullptr;
@@ -579,10 +755,23 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
 
   const auto t0 = std::chrono::steady_clock::now();
   if (host_ple) {
-    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B, rt_.ple_staging_host());
+    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host());
     ple_guard.started = true;
   } else {
-    rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B) * W * io::kNgramHeads);
+    rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_run) * W * io::kNgramHeads);
+  }
+  if (tp2 != nullptr) {
+    ta.use_graph       = (graph != nullptr);
+    ta.async_ple       = host_ple;
+    ta.sharded_greedy  = sharded_greedy;
+    ta.dp_dflash       = (W > 1) && batched_draft_ && (B_run >= 4) && tp2->has_dp_dflash();
+    ta.vin_host_ptr    = vin_host_;
+    ta.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
+    ta.r0_supp_dev     = supp_dev_;
+    ta.r0_vout_dev     = vout_dev_;
+    ta.r0_dists_local  = dists_local_;
+    ta.r0_cfg_local    = cfg_local_;
+    tp2->begin_batch_verify(ta);
   }
   double launch_secs = 0;
   if (graph != nullptr) {
@@ -592,7 +781,7 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
     (void)cudaStreamQuery(s);
     ple_guard.release();
   } else {
-    enqueue_verify(B, W, s, host_ple, [&] {
+    enqueue_verify(B_run, W, s, host_ple, sharded_greedy, [&] {
       (void)cudaStreamQuery(s);
       ple_guard.release();
     });
@@ -601,6 +790,7 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
   const double ple_secs =
       host_ple ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : 0.0;
   CUDA_CHECK(cudaStreamSynchronize(s));
+  if (tp2 != nullptr) tp2->wait();
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   BatchVerifyResult res;
@@ -647,6 +837,189 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
     steps_.set_last_drafts(e.slot, std::span<const int32_t>(r.mtp_drafts, std::size_t(S)));
   }
   return res;
+}
+
+void BatchRunner::enqueue_prefill_batch(int32_t B, int32_t W, cudaStream_t s, bool host_ple,
+                                        const std::function<void()>& after_layer0) {
+  Forward& fwd       = rt_.forward();
+  Workspace& ws      = rt_.ws();
+  const int32_t rows = B * W;
+  step_copy(vin_dev_, vin_mapped_, sizeof(BatchVerifyInDev), s);
+  BatchStepIo bio;
+  bio.seqs          = vin_dev_->seqs;
+  bio.row_positions = vin_dev_->positions;
+  bio.ple_history   = &vin_dev_->ple_history[0][0];
+  bio.views         = &views_;
+  bio.B             = B;
+  bio.W             = W;
+  StepIo io;
+  io.T         = rows;
+  io.tokens    = vin_dev_->tokens;
+  io.positions = vin_dev_->positions;
+  io.pass      = Pass::Verify;
+  io.batch     = &bio;
+  if (host_ple) {
+    io.ple_ready_flag   = vple_ready_mapped_;
+    io.ple_expected_seq = &vin_dev_->ple_seq;
+  }
+  fwd.embed(io, s);
+  bool df_proj           = false;
+  cudaStream_t df_bg     = nullptr;
+  fwd.all_layers(io, s, [&](int32_t l) {
+    if (l == 0 && after_layer0) after_layer0();
+    if (!df_proj && rt_.dflash_weights().tap_slot_for_layer(l) == k::kDflashNumTaps - 1) {
+      df_proj = true;
+      df_bg   = fwd.fork_background(s);
+      fwd.dflash_context_proj(rows, df_bg ? df_bg : s, /*batched=*/true);
+    }
+  });
+  if (!df_proj) fwd.dflash_context_proj(rows, s, /*batched=*/true);
+  if (df_bg) fwd.join_background(s);
+  const cudaStream_t bg     = fwd.fork_background(s);
+  const cudaStream_t fold_s = bg ? bg : s;
+  for (int32_t p = 0; p < views_.num_loop_passes(); ++p) {
+    k::gdn_pending_record_batched(views_.gdn(p), vin_dev_->seqs, B, vin_dev_->k, /*stride=*/1,
+                                  fold_s);
+  }
+  k::ple_fold_batched(views_.ple(), vin_dev_->seqs, ws.c_record, vin_dev_->k, /*stride=*/1, B, W,
+                      fold_s);
+  fwd.dflash_context_kv_write_all_batched(bio, vin_dev_->k, /*stride=*/1, s);
+  fwd.join_background(s);
+}
+
+DecodeGraphExecutable& BatchRunner::prefill_graph(int32_t B, int32_t W, bool host_ple) {
+  auto& g = prefill_graphs_[host_ple ? 1u : 0u][std::size_t(B)][std::size_t(W)];
+  if (!g) {
+    cudaStream_t s = rt_.stream();
+    DecodeGraphDefinition def;
+    def.capture(s, [&] { enqueue_prefill_batch(B, W, s, host_ple); });
+    auto exec = std::make_unique<DecodeGraphExecutable>();
+    exec->instantiate(def);
+    exec->upload(s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    g = std::move(exec);
+  }
+  return *g;
+}
+
+double BatchRunner::prefill_batch(std::span<const BatchPrefillEntry> entries, int32_t W) {
+  if (!dflash_) throw std::logic_error("BatchRunner::prefill_batch: needs DFlash2");
+  const auto B = static_cast<int32_t>(entries.size());
+  if (B < 1 || B > kBatchMaxRows || W < 2 || W > kStepMaxTokens || B * W > kMaxVerifyRows) {
+    throw std::invalid_argument("BatchRunner::prefill_batch: B or W out of range");
+  }
+  cudaStream_t s = rt_.stream();
+  io::NgramHistory hist[kBatchMaxRows];
+  Tp2BatchVerifyArgs ta;
+  ta.B            = B;
+  ta.W            = W;
+  ta.prefill_only = true;
+  for (int32_t b = 0; b < B; ++b) {
+    const BatchPrefillEntry& e = entries[std::size_t(b)];
+    rt_.bind_slot(e.slot);
+    const int32_t p0  = rt_.position();
+    const int32_t cap = std::min(rt_.state().capacity(), p0 + W);
+    rt_.state().ensure_capacity(cap);
+    ta.slots[b]        = e.slot;
+    ta.ensure_caps[b]  = cap;
+    vin_host_->seqs[b] = k::BatchSeq{e.slot, p0, rt_.rope_delta(), e.k};
+    for (int32_t j = 0; j < W; ++j) {
+      vin_host_->tokens[b * W + j]    = j < e.k ? e.tokens[j] : e.tokens[e.k - 1];
+      vin_host_->positions[b * W + j] = p0 + j;
+    }
+    vin_host_->k[b]              = e.k;
+    vin_host_->length[b]         = p0;
+    hist[b]                      = rt_.ngram_history();
+    vin_host_->ple_history[b][0] = hist[b].prev1;
+    vin_host_->ple_history[b][1] = hist[b].prev2;
+  }
+  static const bool pad_pf_env = [] {
+    const char* v = std::getenv("QWENGINE_PAD_BATCH_GRAPHS");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  const bool use_pgraph = use_graphs_ && (W == kStepMaxTokens);
+  const int32_t B_run =
+      (pad_pf_env && use_pgraph && rt_.has_pad_slot() && B >= 2)
+          ? pad_verify_bucket(B, W, kBatchMaxRows)
+          : B;
+  if (B_run > B) {
+    const int32_t ps = rt_.pad_slot();
+    for (int32_t b = B; b < B_run; ++b) {
+      ta.slots[b]        = ps;
+      ta.ensure_caps[b]  = W;
+      vin_host_->seqs[b] = k::BatchSeq{ps, 0, 0, 1};
+      for (int32_t j = 0; j < W; ++j) {
+        vin_host_->tokens[b * W + j]    = 0;
+        vin_host_->positions[b * W + j] = j;
+      }
+      vin_host_->k[b]              = 1;
+      vin_host_->length[b]         = 0;
+      hist[b]                      = io::NgramHistory{dims::kEosToken, dims::kEosToken};
+      vin_host_->ple_history[b][0] = dims::kEosToken;
+      vin_host_->ple_history[b][1] = dims::kEosToken;
+    }
+  }
+  ta.B                   = B_run;
+  vin_host_->B           = B_run;
+  vin_host_->W           = W;
+  const uint32_t ple_seq = ++ple_seq_;
+  vin_host_->ple_seq     = ple_seq;
+  const bool host_ple    = !rt_.ple_in_vram();
+  auto* tp2              = rt_.tp2_worker();
+  DecodeGraphExecutable* graph =
+      use_pgraph ? &prefill_graph(B_run, W, host_ple) : nullptr;
+
+  struct PleAsyncGuard {
+    io::PleStore* store     = nullptr;
+    volatile uint32_t* flag = nullptr;
+    uint32_t seq            = 0;
+    bool started            = false;
+    void release() {
+      if (started) store->gather_tokens_finish();
+      started = false;
+      std::atomic_thread_fence(std::memory_order_release);
+      *flag = seq;
+    }
+    ~PleAsyncGuard() { release(); }
+  } ple_guard{&rt_.ple_store(), vple_ready_host_, ple_seq, false};
+
+  const auto t0 = std::chrono::steady_clock::now();
+  if (host_ple) {
+    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host());
+    ple_guard.started = true;
+  } else {
+    rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_run) * W * io::kNgramHeads);
+  }
+  if (tp2 != nullptr) {
+    ta.use_graph       = (graph != nullptr);
+    ta.async_ple       = host_ple;
+    ta.sharded_greedy  = false;
+    ta.vin_host_ptr    = vin_host_;
+    ta.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
+    tp2->begin_batch_verify(ta);
+  }
+  if (graph != nullptr) {
+    graph->launch(s);
+    (void)cudaStreamQuery(s);
+    ple_guard.release();
+  } else {
+    enqueue_prefill_batch(B_run, W, s, host_ple, [&] {
+      (void)cudaStreamQuery(s);
+      ple_guard.release();
+    });
+  }
+  ple_guard.release();
+  CUDA_CHECK(cudaStreamSynchronize(s));
+  if (tp2 != nullptr) tp2->wait();
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+  for (int32_t b = 0; b < B; ++b) {
+    const BatchPrefillEntry& e = entries[std::size_t(b)];
+    rt_.bind_slot(e.slot);
+    rt_.commit(std::span<const int32_t>(e.tokens, std::size_t(e.k)));
+    rt_.note_dflash_tokens(std::span<const int32_t>(e.tokens, std::size_t(e.k)));
+  }
+  return secs;
 }
 
 double BatchRunner::time_drafting(int32_t B, int32_t W, int32_t iters, bool batched) {

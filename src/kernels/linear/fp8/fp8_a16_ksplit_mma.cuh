@@ -11,6 +11,7 @@
 // codes are widened exactly to BF16 MMA operands; the represented BF16 row multiplier is applied
 // once to the complete FP32 dot product. The public activation is never quantized.
 
+#include "kernels/common/hadamard.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -26,7 +27,7 @@
 namespace qwengine::kernels::detail {
 
 template <class Geometry, int ActiveTokens, class Schedule, class Output,
-          bool MaskedColumns = false, bool PairRows = false, bool Int8 = false>
+          bool MaskedColumns = false, bool PairRows = false, bool Int8 = false, bool H64 = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ksplit_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
@@ -91,6 +92,36 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
             Schedule::kActivationStage == Fp8A16KSplitActivationStage::PaddedZero;
         constexpr int kStageTokens = kPadded ? kTileTokens : ActiveTokens;
         constexpr int kItems       = kStageTokens * (kTileK / 8);
+        if constexpr (H64) {
+            static_assert(kTileK == 64);
+            static_assert((kItems % 32) == 0);
+            for (int item = lane; item < kItems; item += 32) {
+                const int token = item / 8;
+                const int k8    = item & 7;
+                const bool ok   = !MaskedColumns || token < live_columns;
+                float v[8]      = {};
+                if (ok) {
+                    const uint4 raw = load_vec<uint4>(
+                        x + static_cast<std::int64_t>(token) * kHidden + group_k0 + warp * 64 +
+                        k8 * 8);
+                    const float2 a0 = bf16x2_bits_to_float2(raw.x);
+                    const float2 a1 = bf16x2_bits_to_float2(raw.y);
+                    const float2 a2 = bf16x2_bits_to_float2(raw.z);
+                    const float2 a3 = bf16x2_bits_to_float2(raw.w);
+                    v[0] = a0.x; v[1] = a0.y; v[2] = a1.x; v[3] = a1.y;
+                    v[4] = a2.x; v[5] = a2.y; v[6] = a3.x; v[7] = a3.y;
+                }
+                h64_inplace<8>(v, lane);
+                auto p2 = [](float a, float b) -> std::uint32_t {
+                    const __nv_bfloat162 r = __floats2bfloat162_rn(a, b);
+                    return *reinterpret_cast<const std::uint32_t*>(&r);
+                };
+                auto* destination =
+                    &x_shared[warp][token * 64 + fp8_a16_shared_col_64(token, k8 * 8)];
+                store_vec(destination, make_uint4(p2(v[0], v[1]), p2(v[2], v[3]), p2(v[4], v[5]),
+                                                  p2(v[6], v[7])));
+            }
+        } else {
         for (int item = lane; item < kItems; item += 32) {
             const int token = item / (kTileK / 8);
             const int k8    = item - token * (kTileK / 8);
@@ -108,6 +139,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                         warp * kTileK + k8 * 8,
                     token < live_columns ? 16 : 0);
             }
+        }
         }
     };
 

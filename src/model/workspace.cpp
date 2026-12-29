@@ -206,8 +206,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   if (o.batch_rows > dims::kMaxStepTokens) {
     void* p = c.bytes(kernels::moe_grouped_workspace_bytes());
     if (base) w.moe_grouped = kernels::make_moe_grouped_workspace(p);
-    w.gr_down_ws = c.bytes(kernels::gr_down_ksplit_workspace_bytes(
-        std::min<int32_t>(o.batch_rows, kernels::kGrDownKSplitMaxTokens)));
+  }
+  {
+    const int32_t gr_ks_rows =
+        std::min<int32_t>(std::max<int32_t>(o.batch_rows, dims::kMaxStepTokens),
+                          kernels::kGrDownKSplitMaxTokens);
+    w.gr_down_ws = c.bytes(kernels::gr_down_ksplit_workspace_bytes(gr_ks_rows));
   }
 
   w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
@@ -219,6 +223,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.emb_n = c.take<__nv_bfloat16>(T * dims::kHidden);
 
   w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
+  if constexpr (dims::kTpSize > 1) {
+    w.logits_half = c.take<float>(std::size_t(o.logit_rows) * dims::kLocalVocab);
+  }
 
   if (o.has_dflash || o.has_dmtp) {
     const int32_t df_ctx = o.has_dmtp ? o.max_tokens : std::min(o.max_tokens, kernels::kDflashRingCapacity);
@@ -328,6 +335,7 @@ void WorkspaceBuffer::initialize(const Workspace& w, cudaStream_t stream) {
                             dims::kGrLowRankPadded * sizeof(__nv_bfloat16), stream));
   // gr_down_ksplit's tile counters (the first 256 bytes) must start at zero.
   if (w.gr_down_ws != nullptr) CUDA_CHECK(cudaMemsetAsync(w.gr_down_ws, 0, 256, stream));
+  if (w.moe_decode.router_done != nullptr) CUDA_CHECK(cudaMemsetAsync(w.moe_decode.router_done, 0, sizeof(uint32_t), stream));
 }
 
 WorkspaceBuffer::WorkspaceBuffer(const WorkspaceOptions& options) {

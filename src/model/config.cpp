@@ -106,8 +106,8 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     cfg.gdn_v_heads    = get<std::int32_t>(c, "linear_num_value_heads");
     cfg.gdn_head_dim   = get<std::int32_t>(c, "linear_key_head_dim");
     cfg.gdn_conv_width = get<std::int32_t>(c, "linear_conv_kernel_dim");
-    expect(cfg.gdn_qk_heads, kGdnQkHeads, "linear_num_key_heads");
-    expect(cfg.gdn_v_heads, kGdnValueHeads, "linear_num_value_heads");
+    expect(cfg.gdn_qk_heads, kFullGdnQkHeads, "linear_num_key_heads");
+    expect(cfg.gdn_v_heads, kFullGdnValueHeads, "linear_num_value_heads");
     expect(cfg.gdn_head_dim, kGdnHeadDim, "linear_key_head_dim");
     expect(get<std::int32_t>(c, "linear_value_head_dim"), kGdnHeadDim, "linear_value_head_dim");
     expect(cfg.gdn_conv_width, kGdnConvWidth, "linear_conv_kernel_dim");
@@ -117,8 +117,8 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     cfg.qsa_heads    = get<std::int32_t>(c, "num_attention_heads");
     cfg.qsa_kv_heads = get<std::int32_t>(c, "num_key_value_heads");
     cfg.qsa_head_dim = get<std::int32_t>(c, "head_dim");
-    expect(cfg.qsa_heads, kQsaHeads, "num_attention_heads");
-    expect(cfg.qsa_kv_heads, kQsaKvHeads, "num_key_value_heads");
+    expect(cfg.qsa_heads, kFullQsaHeads, "num_attention_heads");
+    expect(cfg.qsa_kv_heads, kFullQsaKvHeads, "num_key_value_heads");
     expect(cfg.qsa_head_dim, kQsaHeadDim, "head_dim");
     const json& rope = c.contains("rope_parameters") ? c.at("rope_parameters") : c;
     cfg.rope_theta   = get<float>(rope, "rope_theta");
@@ -147,8 +147,8 @@ ModelConfig ModelConfig::from_model_dir(const std::filesystem::path& model_dir) 
     expect(cfg.experts, kExperts, "num_experts");
     expect(cfg.top_k, kTopK, "num_experts_per_tok");
     if (!cfg.norm_topk_prob) fail("norm_topk_prob must be true");
-    expect(cfg.expert_inter, kExpertInter, "moe_intermediate_size");
-    expect(cfg.shared_inter, kSharedInter, "shared_expert_intermediate_size");
+    expect(cfg.expert_inter, kFullExpertInter, "moe_intermediate_size");
+    expect(cfg.shared_inter, kFullSharedInter, "shared_expert_intermediate_size");
 
     const auto ple_ids = get<std::vector<std::int32_t>>(c, "ple_layer_ids");
     if (ple_ids.size() != 1) fail("exactly one PLE layer is supported");

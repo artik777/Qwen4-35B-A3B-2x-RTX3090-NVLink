@@ -1,3 +1,4 @@
+#include <mutex>
 // NVFP4 GPU-resident MoE decode/verify kernels for Qwen4-35B-A3B.
 // Adapted from ingine:native/src/kernels/moe/moe.cu (Apache-2.0) for Qwen4-35B-A3B:
 //   H = 2048, I = 512, E = 256, TOPK = 8, MAXM = 8.
@@ -33,9 +34,9 @@ constexpr int TILE = 16;                    // weight rows per block
 constexpr int UP_WARPS = 4;                 // 4 warps x 4 strided pipelined 128-col chunks = H
 constexpr int UP_ITERS = (H / 128) / UP_WARPS;
 constexpr int DOWN_GROUPS = I / 128;        // 4 column groups of W2
-constexpr int DOWN_PAR = 4;                 // 4 experts in flight per round
+constexpr int DOWN_PAR = (I == 256) ? 8 : 4; // 8 experts in flight for TP2 (16 warps/CTA)
 
-static_assert(H == 2048 && I == 512 && E == 256 && TOPK == 8 && MAXM == 8);
+static_assert(H == 2048 && (I == 512 || I == 256) && E == 256 && TOPK == 8 && MAXM == 8);
 
 constexpr l2::Evict WEIGHT_L2 = l2::Evict::first;
 
@@ -174,34 +175,37 @@ __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
     // Stream one 32-bit code word (8 weights = 2 MMAs) at a time on Ampere/Ada to avoid keeping
     // 32 decoded BF16x2 registers live simultaneously alongside double-buffered Frag loads.
     const std::uint32_t s0_raw = f16x2_from_e4m3x2(f.r0.s);
-    const float2 s0f = __half22float2(*reinterpret_cast<const __half2*>(&s0_raw));
-    const __nv_bfloat162 s0_lo = __float2bfloat162_rn(s0f.x);
-    const __nv_bfloat162 s0_hi = __float2bfloat162_rn(s0f.y);
+    const std::uint32_t s0_lo_b = detail::prmt_b32(s0_raw, s0_raw, 0x1010u);
+    const std::uint32_t s0_hi_b = detail::prmt_b32(s0_raw, s0_raw, 0x3232u);
+    const __half2 s0_lo = *reinterpret_cast<const __half2*>(&s0_lo_b);
+    const __half2 s0_hi = *reinterpret_cast<const __half2*>(&s0_hi_b);
 
     const std::uint32_t s1_raw = f16x2_from_e4m3x2(f.r1.s);
-    const float2 s1f = __half22float2(*reinterpret_cast<const __half2*>(&s1_raw));
-    const __nv_bfloat162 s1_lo = __float2bfloat162_rn(s1f.x);
-    const __nv_bfloat162 s1_hi = __float2bfloat162_rn(s1f.y);
+    const std::uint32_t s1_lo_b = detail::prmt_b32(s1_raw, s1_raw, 0x1010u);
+    const std::uint32_t s1_hi_b = detail::prmt_b32(s1_raw, s1_raw, 0x3232u);
+    const __half2 s1_lo = *reinterpret_cast<const __half2*>(&s1_lo_b);
+    const __half2 s1_hi = *reinterpret_cast<const __half2*>(&s1_hi_b);
 
     const std::uint32_t w0[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
     const std::uint32_t w1[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
+    auto h2_to_bf16x2 = [](__half2 h) -> std::uint32_t {
+        const float2 fv = __half22float2(h);
+        const __nv_bfloat162 bv = __floats2bfloat162_rn(fv.x, fv.y);
+        return *reinterpret_cast<const std::uint32_t*>(&bv);
+    };
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
-        const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
+        const __half2 sc0 = w < 2 ? s0_lo : s0_hi;
+        const __half2 sc1 = w < 2 ? s1_lo : s1_hi;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            std::uint32_t a0, a1, b0, b1;
-            bf16x2_from_e2m1x2_pair_sw(half == 0 ? w0[w] : (w0[w] >> 16), a0, a1);
-            bf16x2_from_e2m1x2_pair_sw(half == 0 ? w1[w] : (w1[w] >> 16), b0, b1);
-            const __nv_bfloat162 ca0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a0), sc0);
-            const __nv_bfloat162 ca1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a1), sc0);
-            const __nv_bfloat162 cb0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b0), sc1);
-            const __nv_bfloat162 cb1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b1), sc1);
-            a0 = *reinterpret_cast<const std::uint32_t*>(&ca0);
-            a1 = *reinterpret_cast<const std::uint32_t*>(&ca1);
-            b0 = *reinterpret_cast<const std::uint32_t*>(&cb0);
-            b1 = *reinterpret_cast<const std::uint32_t*>(&cb1);
+            std::uint32_t ha0, ha1, hb0, hb1;
+            f16x2_from_e2m1x2_pair_sw(half == 0 ? w0[w] : (w0[w] >> 16), ha0, ha1);
+            f16x2_from_e2m1x2_pair_sw(half == 0 ? w1[w] : (w1[w] >> 16), hb0, hb1);
+            const std::uint32_t a0 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha0), sc0));
+            const std::uint32_t a1 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha1), sc0));
+            const std::uint32_t b0 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb0), sc1));
+            const std::uint32_t b1 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb1), sc1));
             const int idx = 2 * w + half;
             mma_bf16(d, a0, b0, a1, b1, f.x[2 * idx], f.x[2 * idx + 1]);
         }
@@ -297,9 +301,107 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
     }
 }
 
+// Fused BF16 Tensor Core router [257, 2048] + top-8 softmax routing for M in 1..8.
+// Grid: (17 row tiles of 16, 4 K-slices of 512) = 68 CTAs x 4 warps (128 threads).
+constexpr int kRouterRows    = dims::kRouterStride;       // 257
+constexpr int kRouterTiles   = (kRouterRows + 15) / 16;   // 17
+constexpr int kRouterKSlices = 4;
+constexpr int kRouterWarps   = 4;
+
+__global__ __launch_bounds__(kRouterWarps * 32, 4) void moe_router_and_route_decode_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, int M,
+    float* __restrict__ partials, std::uint32_t* __restrict__ done_counter,
+    float* __restrict__ router_logits, std::int32_t* __restrict__ idx, float* __restrict__ wts) {
+    __shared__ float red[kRouterWarps][32][4];
+    __shared__ int s_last;
+
+    const int tile   = static_cast<int>(blockIdx.x);
+    const int slice  = static_cast<int>(blockIdx.y);
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int g      = lane >> 2;  // 0..7
+    const int t      = lane & 3;   // 0..3
+
+    const int row0   = tile * 16 + g;
+    const int row1   = row0 + 8;
+    const int k_base = slice * 512 + warp * 128;
+
+    pdl_wait();
+    pdl_trigger();
+    const __nv_bfloat16* xp = pdl_coherent(x);
+
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    const __nv_bfloat16* w0p = (row0 < kRouterRows) ? (w + static_cast<std::size_t>(row0) * H + k_base) : nullptr;
+    const __nv_bfloat16* w1p = (row1 < kRouterRows) ? (w + static_cast<std::size_t>(row1) * H + k_base) : nullptr;
+    const __nv_bfloat16* xgp = (g < M) ? (xp + static_cast<std::size_t>(g) * H + k_base) : nullptr;
+
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int off = it * 32 + t * 8;
+        uint4 w0 = w0p ? *reinterpret_cast<const uint4*>(w0p + off) : make_uint4(0, 0, 0, 0);
+        uint4 w1 = w1p ? *reinterpret_cast<const uint4*>(w1p + off) : make_uint4(0, 0, 0, 0);
+        uint4 xv = xgp ? *reinterpret_cast<const uint4*>(xgp + off) : make_uint4(0, 0, 0, 0);
+        mma_bf16(d, w0.x, w1.x, w0.y, w1.y, xv.x, xv.y);
+        mma_bf16(d, w0.z, w1.z, w0.w, w1.w, xv.z, xv.w);
+    }
+
+#pragma unroll
+    for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
+    __syncthreads();
+
+    if (warp == 0) {
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ww = 0; ww < kRouterWarps; ++ww) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) s[v] += red[ww][lane][v];
+        }
+        const int n0 = 2 * t;
+        const int n1 = 2 * t + 1;
+        float* pslice = partials + static_cast<std::size_t>(slice) * MAXM * kRouterRows;
+        if (row0 < kRouterRows) {
+            if (n0 < M) pslice[n0 * kRouterRows + row0] = s[0];
+            if (n1 < M) pslice[n1 * kRouterRows + row0] = s[1];
+        }
+        if (row1 < kRouterRows) {
+            if (n0 < M) pslice[n0 * kRouterRows + row1] = s[2];
+            if (n1 < M) pslice[n1 * kRouterRows + row1] = s[3];
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const std::uint32_t prev = atomicAdd(done_counter, 1u);
+        s_last = (prev + 1u == static_cast<std::uint32_t>(kRouterTiles * kRouterKSlices)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    const int total = M * kRouterRows;
+    for (int i = static_cast<int>(threadIdx.x); i < total; i += kRouterWarps * 32) {
+        const float v = partials[0 * MAXM * kRouterRows + i] +
+                        partials[1 * MAXM * kRouterRows + i] +
+                        partials[2 * MAXM * kRouterRows + i] +
+                        partials[3 * MAXM * kRouterRows + i];
+        router_logits[i] = v;
+    }
+    __syncthreads();
+    for (int tok = warp; tok < M; tok += kRouterWarps) {
+        int sel_e   = 0;
+        float sel_w = 0.0f;
+        route_token_top8(router_logits + static_cast<std::size_t>(tok) * kRouterRows, lane, sel_e,
+                         sel_w);
+        if (lane < TOPK) {
+            idx[tok * TOPK + lane] = sel_e;
+            wts[tok * TOPK + lane] = sel_w;
+        }
+    }
+    if (threadIdx.x == 0) *done_counter = 0u;
+}
+
 // --------------------------------------------------------------------------------------- moe_up
 
-__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 8 : (UP_WARPS == 8 ? 4 : 2))
+__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 4 : (UP_WARPS == 8 ? 4 : 2))
 moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
@@ -408,7 +510,7 @@ __device__ __forceinline__ float pdl_load_settled_f32(const float* p) {
 }
 
 template <int MaxM, int DownPar = DOWN_PAR>
-__global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, 1)
+__global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, (I == 256) ? 2 : 1)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
                                const std::uint8_t* __restrict__ ws,
@@ -491,20 +593,23 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         // All kDownWarps participate equally: warp (p * 4 + j_warp) reduces component j_warp
         // (n = 2*t + (j_warp & 1), ch = g + ((j_warp >> 1) << 3)) for expert u = base + p.
         if (u < U) {
-            float sum = 0.f;
 #pragma unroll
-            for (int grp = 0; grp < DOWN_GROUPS; ++grp) {
-                sum += part[st][p * DOWN_GROUPS + grp][j_warp][lane];
-            }
-            sum *= wfactor[uexp[u]];
-            const int n = 2 * t + (j_warp & 1);
-            const int ch = g + ((j_warp >> 1) << 3);
-            if (n < MaxM) {
-                std::uint32_t km = std::uint32_t(umask[u] >> (8 * n)) & 0xffu;
-                while (km) {
-                    const int k = __ffs(km) - 1;
-                    km &= km - 1;
-                    ybuf[n][k][ch] = sum;
+            for (int v = j_warp; v < 4; v += DOWN_GROUPS) {
+                float sum = 0.f;
+#pragma unroll
+                for (int grp = 0; grp < DOWN_GROUPS; ++grp) {
+                    sum += part[st][p * DOWN_GROUPS + grp][v][lane];
+                }
+                sum *= wfactor[uexp[u]];
+                const int n = 2 * t + (v & 1);
+                const int ch = g + ((v >> 1) << 3);
+                if (n < MaxM) {
+                    std::uint32_t km = std::uint32_t(umask[u] >> (8 * n)) & 0xffu;
+                    while (km) {
+                        const int k = __ffs(km) - 1;
+                        km &= km - 1;
+                        ybuf[n][k][ch] = sum;
+                    }
                 }
             }
         }
@@ -524,16 +629,20 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         if (y_shared != nullptr) {
             acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
         }
-        const float* injp = inj + static_cast<std::size_t>(n) * 4;
-        const float i0 = ld_dep(injp + 0);
-        const float i1 = ld_dep(injp + 1);
-        const float i2 = ld_dep(injp + 2);
-        const float i3 = ld_dep(injp + 3);
-        float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
-        xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
-        xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
-        xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
-        xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+        if (inj == nullptr) {
+            pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+        } else {
+            const float* injp = inj + static_cast<std::size_t>(n) * 4;
+            const float i0 = ld_dep(injp + 0);
+            const float i1 = ld_dep(injp + 1);
+            const float i2 = ld_dep(injp + 2);
+            const float i3 = ld_dep(injp + 3);
+            float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+            xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
+            xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
+            xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
+            xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+        }
     }
 }
 
@@ -708,7 +817,7 @@ moe_up_grouped_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict
 // loop), then the same per-row combine over all T rows. ybuf (T x 8 slots x 16 channels) is
 // dynamic shared memory.
 template <int DownPar>
-__global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, 1)
+__global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, (I == 256) ? 2 : 1)
 moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __restrict__ wts,
                         const int* __restrict__ pairs, const int* __restrict__ items,
                         const int* __restrict__ n_items_ptr, const std::uint8_t* __restrict__ w,
@@ -779,16 +888,22 @@ moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __re
         for (int v = 0; v < 4; ++v) part[st][warp][v][lane] = d[v];
         __syncthreads();
         if (u < U) {
-            float sum = 0.f;
-#pragma unroll
-            for (int grp = 0; grp < DOWN_GROUPS; ++grp) {
-                sum += part[st][p * DOWN_GROUPS + grp][j_warp][lane];
-            }
             const int item = sitems[u];
-            sum *= wfactor[item_expert(item)];
-            const int n = 2 * t + (j_warp & 1);
-            const int ch = g + ((j_warp >> 1) << 3);
-            if (n < item_count(item)) ybuf[spairs[item_begin(item) + n] * kYbufStride + ch] = sum;
+            const float wf = wfactor[item_expert(item)];
+            const int ic   = item_count(item);
+            const int ib   = item_begin(item);
+#pragma unroll
+            for (int v = j_warp; v < 4; v += DOWN_GROUPS) {
+                float sum = 0.f;
+#pragma unroll
+                for (int grp = 0; grp < DOWN_GROUPS; ++grp) {
+                    sum += part[st][p * DOWN_GROUPS + grp][v][lane];
+                }
+                sum *= wf;
+                const int n = 2 * t + (v & 1);
+                const int ch = g + ((v >> 1) << 3);
+                if (n < ic) ybuf[spairs[ib + n] * kYbufStride + ch] = sum;
+            }
         }
         stage ^= 1;
     }
@@ -806,16 +921,20 @@ moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __re
         if (y_shared != nullptr) {
             acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
         }
-        const float* injp = inj + static_cast<std::size_t>(n) * 4;
-        const float i0 = ld_dep(injp + 0);
-        const float i1 = ld_dep(injp + 1);
-        const float i2 = ld_dep(injp + 2);
-        const float i3 = ld_dep(injp + 3);
-        float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
-        xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
-        xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
-        xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
-        xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+        if (inj == nullptr) {
+            pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+        } else {
+            const float* injp = inj + static_cast<std::size_t>(n) * 4;
+            const float i0 = ld_dep(injp + 0);
+            const float i1 = ld_dep(injp + 1);
+            const float i2 = ld_dep(injp + 2);
+            const float i3 = ld_dep(injp + 3);
+            float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+            xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
+            xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
+            xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
+            xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+        }
     }
 }
 
@@ -849,6 +968,8 @@ std::size_t moe_decode_workspace_bytes() {
     off = align_up<256>(off + sizeof(std::int32_t) * MAXM * TOPK);
     off = align_up<256>(off + sizeof(float) * MAXM * TOPK);
     off = align_up<256>(off + sizeof(__nv_bfloat16) * MAXM * TOPK * I);
+    off = align_up<256>(off + sizeof(float) * kRouterKSlices * MAXM * kRouterRows);
+    off = align_up<256>(off + sizeof(std::uint32_t));
     return off;
 }
 
@@ -861,7 +982,22 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base) {
     ws.wts = reinterpret_cast<float*>(p + off);
     off = align_up<256>(off + sizeof(float) * MAXM * TOPK);
     ws.act = reinterpret_cast<__nv_bfloat16*>(p + off);
+    off = align_up<256>(off + sizeof(__nv_bfloat16) * MAXM * TOPK * I);
+    ws.router_partials = reinterpret_cast<float*>(p + off);
+    off = align_up<256>(off + sizeof(float) * kRouterKSlices * MAXM * kRouterRows);
+    ws.router_done = reinterpret_cast<std::uint32_t*>(p + off);
     return ws;
+}
+
+void moe_router_and_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w,
+                                 std::int32_t M, float* router_logits,
+                                 const MoeDecodeWorkspace& ws, cudaStream_t stream) {
+    require(M >= 1 && M <= MAXM, "moe_router_and_route_decode: M must be in 1..8");
+    require(x && router_w && router_logits && ws.idx && ws.wts && ws.router_partials && ws.router_done,
+            "moe_router_and_route_decode: null pointer");
+    launch_pdl(moe_router_and_route_decode_kernel, dim3(kRouterTiles, kRouterKSlices),
+               kRouterWarps * 32, /*pdl=*/true, stream, x, router_w, int(M), ws.router_partials,
+               ws.router_done, router_logits, ws.idx, ws.wts);
 }
 
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
@@ -888,7 +1024,7 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream) {
     require(M >= 1 && M <= MAXM, "moe_down_combine_decode: M must be in 1..8");
-    require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
+    require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && X,
             "moe_down_combine_decode: null pointer");
     const bool use_par2 = !current_device_supports_cluster();
     auto launch = [&]<int MaxM>() {
@@ -966,13 +1102,17 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
                               const MoeGroupedWorkspace& ws, const float* y_shared,
                               const float* inj, float* X, bool pdl, cudaStream_t stream) {
     require(T >= 1 && T <= GMAX_T, "moe_down_combine_grouped: T must be in 1..64");
-    require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
+    require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && X,
             "moe_down_combine_grouped: null pointer");
     constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR>;
     const std::size_t smem = grouped_ybuf_bytes(T);
-    static const cudaError_t attr = cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T)));
-    CUDA_CHECK(attr);
+    static std::once_flag attr_once[16];
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    std::call_once(attr_once[cur_dev & 15], [&] {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T))));
+    });
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(H / TILE);
     cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);

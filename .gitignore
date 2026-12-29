@@ -10,3 +10,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 /.toolchain/
+build-sm86/
+build-tp2-sm86/
+results/*.log

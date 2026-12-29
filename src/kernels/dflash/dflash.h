@@ -238,7 +238,7 @@ void dflash_linear_nvfp4_b8(const __nv_bfloat16* x, const std::uint8_t* codes,
 // normalized rows (norm_start_row 1) rows e*7 .. e*7+6, its frontier frontier[e]; per-entry
 // inputs and outputs advance by the given stride per entry. Each entry's results are bit-identical
 // to the single-block launcher's on that entry's data.
-inline constexpr std::int32_t kDflashMaxBatchEntries = 8;
+inline constexpr std::int32_t kDflashMaxBatchEntries = 32;
 
 void dflash_embed_block_batched(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
                                 std::int32_t anchor_stride, std::int32_t mask_token_id,

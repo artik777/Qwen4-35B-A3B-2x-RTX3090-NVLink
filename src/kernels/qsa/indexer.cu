@@ -1579,9 +1579,10 @@ void indexer_score_topk_batched(const __nv_bfloat16* q_idx, const QsaSlotView* v
     auto* scores = static_cast<float*>(workspace);
     const int ld = score_ld(max_blocks);
     if (need_scores) {
-        // 2.1's decode-score grid per sequence (blockIdx.y = sequence).
-        const int total_tiles   = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
-        const int tiles_per_cta = std::max(2, (total_tiles + 339) / 340);
+        // Scale CTAs per sequence by B so batched steps don't launch thousands of dead CTAs.
+        const int total_tiles    = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
+        const int target_per_seq = std::max(1, 340 / std::max(1, B));
+        const int tiles_per_cta  = std::max(2, (total_tiles + target_per_seq - 1) / target_per_seq);
         const dim3 grid(static_cast<unsigned>((total_tiles + tiles_per_cta - 1) / tiles_per_cta),
                         static_cast<unsigned>(B));
         if (W <= 4) {

@@ -307,12 +307,30 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
             CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
             auto* codes  = fp8_base + it.code_off;
             auto* scales = reinterpret_cast<__nv_bfloat16*>(fp8_base + it.scale_off);
-            kernels::quantize_bf16_to_fp8_row(d_src, it.n, it.k, codes, scales, stream);
-            it.fp8_dst->codes  = codes;
-            it.fp8_dst->scales = scales;
-            it.fp8_dst->bf16   = dense_bf16 ? d_src : nullptr;
-            it.fp8_dst->n      = it.n;
-            it.fp8_dst->k      = it.k;
+            static const bool df_int8_cfg = [] {
+                const char* d = std::getenv("QWENGINE_DFLASH_INT8");
+                return d != nullptr && std::atoi(d) != 0;
+            }();
+            static const bool df_h64_cfg = [] {
+                const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            const bool use_int8 = df_int8_cfg && !dense_bf16 && ((it.n == 12288 && it.k == 2048) || (it.n == 2048 && (it.k == 6144 || it.k == 2048)) || (it.n == 2560 && it.k == 2048));
+            const bool use_h64  = use_int8 && df_h64_cfg;
+            if (use_h64) {
+                kernels::quantize_bf16_to_int8_h64_row(d_src, it.n, it.k, codes, scales, stream);
+            } else if (use_int8) {
+                kernels::quantize_bf16_to_int8_row(d_src, it.n, it.k, codes, scales, stream);
+            } else {
+                kernels::quantize_bf16_to_fp8_row(d_src, it.n, it.k, codes, scales, stream);
+            }
+            it.fp8_dst->codes   = codes;
+            it.fp8_dst->scales  = scales;
+            it.fp8_dst->bf16    = dense_bf16 ? d_src : nullptr;
+            it.fp8_dst->n       = it.n;
+            it.fp8_dst->k       = it.k;
+            it.fp8_dst->is_int8 = use_int8;
+            it.fp8_dst->is_h64  = use_h64;
         } else {
             auto* d_dst = reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off);
             CUDA_CHECK(cudaMemcpyAsync(d_dst, h_ptr, bytes, cudaMemcpyHostToDevice, stream));

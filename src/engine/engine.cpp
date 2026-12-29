@@ -118,9 +118,8 @@ void sync_stream(cudaStream_t stream) {
 // values of 5..8 at W = 4.
 std::array<int, model::kBatchMaxRows + 1> batch_verify_widths() {
     std::array<int, model::kBatchMaxRows + 1> w{};
-    w.fill(4);
+    w.fill(8);
     w[0] = w[1] = 1;  // not batched
-    w[7] = w[8] = 3;
     if (const char* env = std::getenv("QWENGINE_BATCH_W"); env != nullptr && env[0] != '\0') {
         std::string_view rest(env);
         while (!rest.empty()) {
@@ -882,7 +881,8 @@ void Engine::Impl::start_runtime() {
         }
         // Capture every slot's decode graphs now (warmup_graphs above covered slot 0), so a slot's
         // first request does not pay the capture (~90 ms) in its first decode steps.
-        for (std::int32_t i = 1; i < rt_->slot_count(); ++i) {
+        const std::int32_t eager_slots = std::min<std::int32_t>(rt_->slot_count(), 2);
+        for (std::int32_t i = 1; i < eager_slots; ++i) {
             rt_->bind_slot(i);
             runner_->bind_slot(i);
             runner_->warmup_graphs();
@@ -3224,11 +3224,98 @@ void Engine::Impl::run_concurrent() {
         const engine::TurnPick turn =
             engine::select_turn(turn_views, cursor, inter_start, inter_streak);
         const std::size_t step_idx = turn.index;
+        auto batch_prefill_round = [&]() -> bool {
+            if (!batch_verify_ || !batch_runner_ || rt_->options().mtp) return false;
+            std::vector<ActiveRequest*> pf_chunk;
+            std::vector<ActiveRequest*> pf_final;
+            for (const auto& a : active_list) {
+                if (a->retired || a->stalled || a->preempted || a->rq->cancelled.load()) continue;
+                if (a->phase != ActiveRequest::Phase::Prefill) continue;
+                if (a->has_vis_prefill || a->capture_prompt_disk) continue;
+                if (a->prefill_pos >= a->n) continue;
+                if (a->prefill_pos < a->n - 1) {
+                    if (pf_chunk.size() < max_batch_) pf_chunk.push_back(a.get());
+                } else {
+                    if (pf_final.size() < max_batch_) pf_final.push_back(a.get());
+                }
+            }
+            if (pf_chunk.size() >= 2) {
+                const int32_t B = static_cast<int32_t>(pf_chunk.size());
+                int32_t max_rem = 0;
+                for (ActiveRequest* ar : pf_chunk) {
+                    max_rem = std::max(max_rem, (ar->n - 1) - ar->prefill_pos);
+                }
+                const int32_t w_cap = std::min<int32_t>(model::kStepMaxTokens,
+                                                        model::BatchRunner::kMaxVerifyRows / B);
+                const int32_t W = std::clamp(max_rem, 2, std::max<int32_t>(2, w_cap));
+                std::vector<model::BatchPrefillEntry> entries(static_cast<std::size_t>(B));
+                for (int32_t b = 0; b < B; ++b) {
+                    ActiveRequest* ar = pf_chunk[std::size_t(b)];
+                    const int32_t k   = std::min(W, (ar->n - 1) - ar->prefill_pos);
+                    entries[std::size_t(b)] = model::BatchPrefillEntry{
+                        ar->slot, ar->rq->prompt.token_ids.data() + ar->prefill_pos, k};
+                }
+                const double dt = batch_runner_->prefill_batch(entries, W);
+                local_.prefill_seconds += dt;
+                for (int32_t b = 0; b < B; ++b) {
+                    ActiveRequest* ar = pf_chunk[std::size_t(b)];
+                    const int32_t k   = entries[std::size_t(b)].k;
+                    ar->prefill_pos += k;
+                    ar->result.timings.prefill_seconds += dt;
+                    local_.computed_prefill_tokens += std::uint64_t(k);
+                    ar->batch_round = round;
+                }
+                return true;
+            }
+            if (pf_final.size() >= 2) {
+                const int32_t B = static_cast<int32_t>(pf_final.size());
+                std::vector<model::BatchVerifyEntry> entries(static_cast<std::size_t>(B));
+                for (int32_t b = 0; b < B; ++b) {
+                    ActiveRequest* ar = pf_final[std::size_t(b)];
+                    entries[std::size_t(b)].slot          = ar->slot;
+                    entries[std::size_t(b)].anchor        = ar->rq->prompt.token_ids[std::size_t(ar->n - 1)];
+                    entries[std::size_t(b)].k             = 0;
+                    entries[std::size_t(b)].dflash_drafts = false;
+                }
+                const model::BatchVerifyResult br = batch_runner_->verify(entries, /*W=*/1);
+                const auto now                    = Clock::now();
+                local_.prefill_seconds += br.seconds;
+                for (int32_t b = 0; b < B; ++b) {
+                    ActiveRequest& ar = *pf_final[std::size_t(b)];
+                    auto& sc          = slot_ctx_[static_cast<std::size_t>(ar.slot)];
+                    const model::StepResult& step = br.results[b];
+                    ar.prefill_pos = ar.n;
+                    local_.computed_prefill_tokens += 1;
+                    ar.t_first = now;
+                    ar.result.timings.prefill_seconds += br.seconds;
+                    ar.result.timings.prompt_wall_seconds = seconds_between(ar.t_begin, ar.t_first);
+                    ar.result.timings.first_token_seconds =
+                        ar.rq->preparation.seconds + seconds_between(ar.rq->submitted, ar.t_first);
+                    ar.anchor = step.licensed[0];
+                    sc.seq.push_back(ar.anchor);
+                    std::copy(std::begin(step.mtp_drafts), std::end(step.mtp_drafts),
+                              ar.mtp_drafts.begin());
+                    std::copy(std::begin(step.mtp_conf), std::end(step.mtp_conf), ar.mtp_conf.begin());
+                    std::copy(std::begin(step.mtp_conf_expected), std::end(step.mtp_conf_expected),
+                              ar.mtp_conf_expected.begin());
+                    ar.mtp_available = step.mtp_count;
+                    ar.decision      = ar.feed(std::span<const TokenId>(&ar.anchor, 1));
+                    ar.t_decode      = now;
+                    ar.phase         = ActiveRequest::Phase::Decode;
+                    ar.batch_round   = round;
+                    if (ar.decision.finished()) {
+                        finish_active(ar);
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
         if (batching) {
             if (cursor == 0 && !round_open && !turn.jumped_interactive) {
                 ++round;
                 round_open = true;
-                if (batch_round()) inter_streak = 0;
+                if (batch_prefill_round() || batch_round()) inter_streak = 0;
                 continue;
             }
             if (!turn.jumped_interactive && step_idx < cursor) {

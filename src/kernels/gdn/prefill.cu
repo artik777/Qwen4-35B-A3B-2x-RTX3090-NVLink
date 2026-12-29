@@ -696,7 +696,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
 }
 
-std::once_flag g_scan_attr_once;
+std::once_flag g_scan_attr_once[16];
 
 } // namespace
 
@@ -729,7 +729,8 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
         ws.ekd   = static_cast<float*>(layout.ekd.bind(workspace, workspace_bytes));
         ws.dlast = static_cast<float*>(layout.dlast.bind(workspace, workspace_bytes));
 
-        std::call_once(g_scan_attr_once, [] {
+        int cur_dev = 0; (void)cudaGetDevice(&cur_dev);
+        std::call_once(g_scan_attr_once[cur_dev & 15], [] {
             if constexpr (ScanSmem::kTotalBytes > 48 * 1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(chunk_scan_kernel,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,

@@ -1,0 +1,22 @@
+[qwengine-bench] loading /home/artik/models/Qwen4-35B-A3B-NVIDIA-QAD-SM86-pi-unc
+[2026-12-29 05:51:43.347] [info] loaded Qwen4-35B-A3B in 1.77s (dense 0.52s, embed 0.08s, experts 1.16s): dense 1.54 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-29 05:51:43.586] [info] loaded DFlash2 (qwen4-dflash2-dari-d10-w7-onpolicy) in 0.19s: 498.9 MiB VRAM (fp8 255.2 + bf16 243.7, codebooks vram), taps=[19,23,27,31,35], block=8, window=2048, causal=true
+[2026-12-29 05:51:43.612] [info] Draft head: 32768 draft-vocabulary rows (64.0 MiB) + 512-token per-sequence supplement
+[2026-12-29 05:51:45.323] [info] loaded Qwen4-35B-A3B in 1.69s (dense 0.41s, embed 0.08s, experts 1.20s): dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-29 05:51:45.384] [info] [TP2 rank 1] ready on GPU 1: dense 1.31 GiB, NVFP4 experts 8.44 GiB
+[2026-12-29 05:51:45.417] [info] runtime ready in 4.5 s: dense 1.61 GiB, NVFP4 experts 8.44 GiB, state 0.13/0.13 GiB (vmm), workspace 0.87 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off, dflash2 0.49 GiB
+[qwengine-bench] coding chat repetition 0, turn 1
+[2026-12-29 05:51:45.621] [info] draft shaping: 1 per-slot entries from QWENGINE_DRAFT_SHAPE=0.6/0.9
+[qwengine-bench] coding chat repetition 0, turn 2
+[qwengine-bench] coding chat repetition 1, turn 1
+[qwengine-bench] coding chat repetition 1, turn 2
+[qwengine-bench] coding chat repetition 2, turn 1
+[qwengine-bench] coding chat repetition 2, turn 2
+[qwengine-bench] coding chat repetition 3, turn 1
+[qwengine-bench] coding chat repetition 3, turn 2
+qwengine-bench  gpu: NVIDIA GeForce RTX 3090  model: /home/artik/models/Qwen4-35B-A3B-NVIDIA-QAD-SM86-pi-unc
+spec: auto  kv: k8v8  dense: fp8  ctx: 8192  prefill-chunk: 4096  vram: 11.53 GiB  reps: 3 (+1 warmup)
+
+test                     prefill tok/s        decode tok/s   mtp a/r   lkp a/r    ple-rows
+coding-turn1          1887.33 ± 43.92    1037.41 ± 19.26      6.43      6.77       14576
+coding-turn2          7672.58 ± 97.66    751.22 ± 169.67      2.66      6.25       30704

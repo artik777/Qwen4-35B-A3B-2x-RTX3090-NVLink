@@ -91,12 +91,20 @@ struct LinearEpilogueParams {
     const float* gate_logit = nullptr;     // SharedScale: logit of token t at gate_logit[t * gate_stride]
     std::int32_t gate_stride = 0;
     const __nv_bfloat16* xn = nullptr;     // GrMix: BF16 [T][4 * n / 4] = [T][10240]
+    void* peer_out          = nullptr;     // Optional NVLink P2P dual-write (GrMix) or split-dest (StoreF32)
+    std::int32_t split_t    = 0;           // StoreF32 split-dest midpoint (T / 2)
+    std::int32_t split_rank = 0;           // StoreF32 split-dest rank (0 or 1)
+    std::int32_t token_off  = 0;           // StoreF32 slice offset when chunked
+    bool prequant_a8        = false;       // A8 codes/scales already populated in workspace
 };
 
 inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {
     return {LinearEpilogue::StoreBf16, out};
 }
-inline LinearEpilogueParams linear_store_f32(float* out) { return {LinearEpilogue::StoreF32, out}; }
+inline LinearEpilogueParams linear_store_f32(float* out, float* peer_out = nullptr,
+                                             std::int32_t split_t = 0, std::int32_t split_rank = 0) {
+    return {LinearEpilogue::StoreF32, out, nullptr, nullptr, 0, nullptr, peer_out, split_t, split_rank, 0};
+}
 inline LinearEpilogueParams linear_gr_write(float* x, const float* inj) {
     return {LinearEpilogue::GrWrite, x, inj};
 }
@@ -108,8 +116,9 @@ inline LinearEpilogueParams linear_shared_scale(float* y, const float* gate_logi
 inline LinearEpilogueParams linear_silu_quarter(__nv_bfloat16* r) {
     return {LinearEpilogue::SiluQuarter, r};
 }
-inline LinearEpilogueParams linear_gr_mix(__nv_bfloat16* mix, const __nv_bfloat16* xn) {
-    return {LinearEpilogue::GrMix, mix, nullptr, nullptr, 0, xn};
+inline LinearEpilogueParams linear_gr_mix(__nv_bfloat16* mix, const __nv_bfloat16* xn,
+                                          __nv_bfloat16* peer_mix = nullptr) {
+    return {LinearEpilogue::GrMix, mix, nullptr, nullptr, 0, xn, peer_mix};
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -133,6 +142,8 @@ bool linear_fp8_has_a8(std::int32_t n, std::int32_t k);
 // Device workspace bytes needed by linear_fp8 for any T in [1, max_tokens] on any path
 // (A8 activation codes [T][k] + per-token scales). Zero when no path needs workspace.
 std::size_t linear_fp8_workspace_bytes(std::int32_t n, std::int32_t k, std::int32_t max_tokens);
+bool linear_fp8_will_use_int8_a8(std::int32_t n, std::int32_t k, std::int32_t tokens,
+                                 Fp8LinearPath path = Fp8LinearPath::Auto);
 
 // out = epilogue(x [tokens][k] . W^T). workspace: device memory, 256-byte aligned, of at least
 // linear_fp8_workspace_bytes(n, k, tokens) bytes (may be null when that is zero).

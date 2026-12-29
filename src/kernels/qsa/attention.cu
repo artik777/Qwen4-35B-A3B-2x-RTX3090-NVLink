@@ -2052,7 +2052,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     }
 }
 
-std::once_flag g_attention_attributes_once;
+std::once_flag g_attention_attributes_once[16];
 
 template <QsaKvFormat Format>
 void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
@@ -2187,7 +2187,8 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, int32_t first_pos) {
     if (tokens <= 0) return;
-    std::call_once(g_attention_attributes_once, [] {
+    int cur_dev = 0; (void)cudaGetDevice(&cur_dev);
+    std::call_once(g_attention_attributes_once[cur_dev & 15], [] {
         const void* kernels[] = {
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true>),
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, false>),
@@ -2250,13 +2251,13 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
 // ============================================================================================
 namespace {
 
-template <QsaKvFormat Format>
+template <QsaKvFormat Format, bool Split>
 __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void qsa_attention_batched_kernel(
     const QsaSlotView* __restrict__ views, const BatchSeq* __restrict__ seqs, std::int32_t width,
-    const __nv_bfloat16* __restrict__ q, const std::int32_t* __restrict__ selected,
-    const std::int32_t* __restrict__ counts, std::int32_t splits, float* __restrict__ part_o,
-    float* __restrict__ part_ml) {
-    constexpr bool Split = true;
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+    std::int32_t splits, float* __restrict__ part_o, float* __restrict__ part_ml,
+    __nv_bfloat16* __restrict__ out) {
     using E      = Elem<Format>;
     using T      = typename E::type;
     using Layout = std::conditional_t<Format == QsaKvFormat::K8V8, SharedLayoutK8V8, SharedLayout>;
@@ -2269,6 +2270,7 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     T* sp_lo      = reinterpret_cast<T*>(smem + Layout::p_lo);
     int* spos     = reinterpret_cast<int*>(smem + Layout::pos);
     float* salpha = reinterpret_cast<float*>(smem + Layout::alpha);
+    float* sl     = reinterpret_cast<float*>(smem + Layout::l);
     float* skscale = reinterpret_cast<float*>(smem + Layout::kscale);
     float* svscale = reinterpret_cast<float*>(smem + Layout::vscale);
     float* su_cur  = reinterpret_cast<float*>(smem + Layout::u_cur);
@@ -2295,15 +2297,19 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     const BatchSeq seq      = pdl_coherent(seqs)[b];
     const std::int64_t unit = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits + split;
     if (seq.valid <= 0) {
-        // Padding row: split 0 publishes a zero partial of weight 1 and the other splits are
-        // empty, so 2.1's merge kernel writes exact zeros.
-        if (thread < qsa::kGroup) {
-            part_ml[(unit * qsa::kGroup + thread) * 2]     = split == 0 ? 0.0f : -INFINITY;
-            part_ml[(unit * qsa::kGroup + thread) * 2 + 1] = split == 0 ? 1.0f : 0.0f;
-        }
-        if (split == 0) {
-            float* dst = part_o + unit * qsa::kGroup * kD;
-            for (int i = thread; i < qsa::kGroup * kD; i += kThreads) dst[i] = 0.0f;
+        if constexpr (Split) {
+            if (thread < qsa::kGroup) {
+                part_ml[(unit * qsa::kGroup + thread) * 2]     = split == 0 ? 0.0f : -INFINITY;
+                part_ml[(unit * qsa::kGroup + thread) * 2 + 1] = split == 0 ? 1.0f : 0.0f;
+            }
+            if (split == 0) {
+                float* dst = part_o + unit * qsa::kGroup * kD;
+                for (int i = thread; i < qsa::kGroup * kD; i += kThreads) dst[i] = 0.0f;
+            }
+        } else {
+            __nv_bfloat16* dst =
+                out + (static_cast<std::int64_t>(token) * qsa::kHeads + kv_head * qsa::kGroup) * kD;
+            for (int i = thread; i < qsa::kGroup * kD; i += kThreads) dst[i] = __float2bfloat16_rn(0.0f);
         }
         return;
     }
@@ -2565,10 +2571,36 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
                 if (g + 8 < qsa::kGroup) store_vec(dst + (g + 8) * kD + dim, make_float2(o[nt][2], o[nt][3]));
             }
         }
+    } else {
+        if (ssub == 0 && srow < qsa::kGroup) sl[srow] = l_run;
+        __syncthreads();
+        float* so = reinterpret_cast<float*>(sk);
+        float inv0 = 1.0f / sl[g];
+        float inv1 = !kHalfGroup ? (1.0f / sl[g + 8]) : 0.0f;
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            const float u_final = *su_cur;
+            inv0 = u_final / sl[g];
+            if constexpr (!kHalfGroup) inv1 = u_final / sl[g + 8];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int dim = warp * 64 + nt * 8 + 2 * c;
+            store_vec(so + g * kOStride + dim, make_float2(o[nt][0] * inv0, o[nt][1] * inv0));
+            if constexpr (!kHalfGroup) {
+                store_vec(so + (g + 8) * kOStride + dim, make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
+            }
+        }
+        __syncthreads();
+        for (int row = warp; row < qsa::kGroup; row += kWarps) {
+            float values[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = so[row * kOStride + lane + 32 * r];
+            store_output_row<Format>(values, token, kv_head * qsa::kGroup + row, qkv, out, lane);
+        }
     }
 }
 
-std::once_flag g_attention_batched_attributes_once;
+std::once_flag g_attention_batched_attributes_once[16];
 
 template <QsaKvFormat Format>
 void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, int32_t W,
@@ -2578,12 +2610,20 @@ void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, i
     constexpr int kAttnSmem =
         Format == QsaKvFormat::K8V8 ? SharedLayoutK8V8::bytes : SharedLayout::bytes;
     const int32_t rows = B * W;
-    const dim3 grid(static_cast<unsigned>(rows), qsa::kKvHeads, static_cast<unsigned>(splits));
-    CUDA_CHECK(pdl_launch(qsa_attention_batched_kernel<Format>, grid, dim3(kThreads), kAttnSmem,
-                          stream, views, seqs, W, q, selected, counts, splits, part_o, part_ml));
-    CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format>, dim3(rows * qsa::kHeads),
-                          dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
-                          static_cast<const float*>(part_ml), splits, qkv, out));
+    if (splits == 1) {
+        const dim3 grid(static_cast<unsigned>(rows), qsa::kKvHeads, 1u);
+        CUDA_CHECK(pdl_launch(qsa_attention_batched_kernel<Format, false>, grid, dim3(kThreads),
+                              kAttnSmem, stream, views, seqs, W, q, qkv, selected, counts, 1,
+                              static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
+    } else {
+        const dim3 grid(static_cast<unsigned>(rows), qsa::kKvHeads, static_cast<unsigned>(splits));
+        CUDA_CHECK(pdl_launch(qsa_attention_batched_kernel<Format, true>, grid, dim3(kThreads),
+                              kAttnSmem, stream, views, seqs, W, q, qkv, selected, counts, splits,
+                              part_o, part_ml, out));
+        CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format>, dim3(rows * qsa::kHeads),
+                              dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
+                              static_cast<const float*>(part_ml), splits, qkv, out));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2591,9 +2631,10 @@ void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, i
 
 size_t qsa_attention_batched_workspace_bytes(int32_t B, int32_t W) {
     if (B < 1 || W < 1 || W > kMaxBatchWidth) return 0;
-    // part_o [B*W][2][splits][8][256] + part_ml [B*W][2][splits][8][2], FP32 (also for 1 split).
-    const std::size_t units = static_cast<std::size_t>(B) * W * qsa::kKvHeads *
-                              qsa_attention_splits(W) * qsa::kGroup;
+    const int32_t rows   = B * W;
+    const int32_t splits = (rows > kSplitTokenLimit) ? 1 : qsa_attention_splits(rows);
+    if (splits == 1) return 0;
+    const std::size_t units = static_cast<std::size_t>(rows) * qsa::kKvHeads * splits * qsa::kGroup;
     return units * (kD + 2) * sizeof(float);
 }
 
@@ -2606,22 +2647,27 @@ void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const B
         throw std::invalid_argument(
             "qsa_attention_batched: need views, seqs, 1 <= B <= 65535, 1 <= W <= kMaxBatchWidth");
     }
-    std::call_once(g_attention_batched_attributes_once, [] {
+    int cur_dev = 0; (void)cudaGetDevice(&cur_dev);
+    std::call_once(g_attention_batched_attributes_once[cur_dev & 15], [] {
         const void* kernels[] = {
-            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V4>),
-            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V8>),
-            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K4V4>),
-            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::BF16>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V4, true>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V8, true>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K4V4, true>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::BF16, true>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V4, false>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K8V8, false>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::K4V4, false>),
+            reinterpret_cast<const void*>(qsa_attention_batched_kernel<QsaKvFormat::BF16, false>),
         };
         for (const void* kernel : kernels) {
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             SharedLayout::bytes));
         }
     });
-    // The single-sequence split count for W tokens (> 1 on any GPU with >= 2*W SMs); the split
-    // path is used even if it is 1, which is then no longer bit-exact to 2.1's unsplit kernels.
-    const int32_t splits = qsa_attention_splits(W);
-    if (workspace == nullptr || workspace_bytes < qsa_attention_batched_workspace_bytes(B, W)) {
+    const int32_t rows   = B * W;
+    const int32_t splits = (rows > kSplitTokenLimit) ? 1 : qsa_attention_splits(rows);
+    const std::size_t need_ws = qsa_attention_batched_workspace_bytes(B, W);
+    if (need_ws > 0 && (workspace == nullptr || workspace_bytes < need_ws)) {
         throw std::invalid_argument("qsa_attention_batched: workspace too small");
     }
     const std::size_t units = static_cast<std::size_t>(B) * W * qsa::kKvHeads * splits * qsa::kGroup;

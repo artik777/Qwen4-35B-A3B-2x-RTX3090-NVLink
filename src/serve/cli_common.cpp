@@ -174,26 +174,26 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.max_branches = branches;
     } else if (arg == "--slots") {
         const std::uint32_t slots = parse_u32(value("--slots"), "slots");
-        if (slots < 1 || slots > 16) {
-            throw std::invalid_argument("--slots must be in [1,16]");
+        if (slots < 1 || slots > 32) {
+            throw std::invalid_argument("--slots must be in [1,32]");
         }
         options.sequence_slots = slots;
     } else if (arg == "--max-active") {
         const std::uint32_t ma = parse_u32(value("--max-active"), "max-active");
-        if (ma < 1 || ma > 16) {
-            throw std::invalid_argument("--max-active must be in [1,16]");
+        if (ma < 1 || ma > 32) {
+            throw std::invalid_argument("--max-active must be in [1,32]");
         }
         options.max_active = ma;
     } else if (arg == "--interactive-slots") {
         const std::uint32_t islots = parse_u32(value("--interactive-slots"), "interactive-slots");
-        if (islots > 16) {
-            throw std::invalid_argument("--interactive-slots must be in [0,16]");
+        if (islots > 32) {
+            throw std::invalid_argument("--interactive-slots must be in [0,32]");
         }
         options.interactive_slots = islots;
     } else if (arg == "--max-batch") {
         const std::uint32_t mb = parse_u32(value("--max-batch"), "max-batch");
-        if (mb < 1 || mb > 8) {
-            throw std::invalid_argument("--max-batch must be in [1,8]");
+        if (mb < 1 || mb > 32) {
+            throw std::invalid_argument("--max-batch must be in [1,32]");
         }
         options.max_batch = mb;
     } else if (arg == "--prefill-share") {
@@ -252,15 +252,15 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.read_threads < 1 || options.read_threads > 64) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
-    if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    // --snapshots 0 disables per-request snapshot copies for maximum C32 batch throughput.
     if (options.max_branches.has_value() && *options.max_branches > 256) {
         throw std::invalid_argument("--branches must be in [0,256]");
     }
-    if (options.sequence_slots < 1 || options.sequence_slots > 16) {
-        throw std::invalid_argument("--slots must be in [1,16]");
+    if (options.sequence_slots < 1 || options.sequence_slots > 32) {
+        throw std::invalid_argument("--slots must be in [1,32]");
     }
-    if (options.max_active < 1 || options.max_active > 16) {
-        throw std::invalid_argument("--max-active must be in [1,16]");
+    if (options.max_active < 1 || options.max_active > 32) {
+        throw std::invalid_argument("--max-active must be in [1,32]");
     }
     if (options.max_active > options.sequence_slots) {
         throw std::invalid_argument("--max-active cannot exceed --slots");
@@ -275,8 +275,8 @@ void validate_engine_options(const EngineOptions& options) {
                 "least one active slot");
         }
     }
-    if (options.max_batch < 1 || options.max_batch > 8) {
-        throw std::invalid_argument("--max-batch must be in [1,8]");
+    if (options.max_batch < 1 || options.max_batch > 32) {
+        throw std::invalid_argument("--max-batch must be in [1,32]");
     }
     if (options.max_batch > options.max_active) {
         throw std::invalid_argument(

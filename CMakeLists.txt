@@ -50,11 +50,13 @@ foreach(_qw_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
 endforeach()
 
 project(qwengine LANGUAGES C CXX CUDA)
+set(QWENGINE_TP_SIZE "1" CACHE STRING "Tensor parallel world size (1 or 2)")
 
 add_compile_definitions(
   QWENGINE_ENABLE_SM90_FEATURES=${_qw_enable_sm90}
   QWENGINE_HAS_PRE_SM90=${_qw_has_pre_sm90}
   QWENGINE_ENABLE_FP8_MMA=${_qw_enable_fp8_mma}
+  QWENGINE_TP_SIZE=${QWENGINE_TP_SIZE}
 )
 
 option(QWENGINE_BUILD_TESTS "Build qwengine tests" OFF)

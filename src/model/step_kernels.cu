@@ -721,6 +721,67 @@ void step_batch_greedy(const float* logits, int32_t vocab, int32_t B, const Batc
                                  out, scratch));
 }
 
+__global__ void greedy_accept_from_targets_kernel(
+    int32_t T, const StepInDev* __restrict__ in, StepOutDev* __restrict__ out,
+    StepScratch* __restrict__ scratch, kernels::GdnStepControl* __restrict__ gdn_control,
+    const kernels::SamplingConfig* __restrict__ config, int32_t do_mtp_transition) {
+  if (threadIdx.x != 0) return;
+  if (T == 1) {
+    const int32_t picked = out->target[0];
+    out->licensed[0] = picked;
+    out->licensed_count = 1;
+    out->accepted = 0;
+    out->anchor = picked;
+    out->length = in->length + 1;
+    if (config->token_counts != nullptr) atomicAdd(&config->token_counts[picked], 1);
+    if (do_mtp_transition) {
+      const int32_t p0 = in->positions[0];
+      scratch->alignment_ids[0] = picked;
+      scratch->bridge_pos = p0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + 1 + j;
+    }
+    return;
+  }
+  const int32_t k = T - 1;
+  int32_t extent = in->k;
+  if (extent < 0) extent = 0;
+  if (extent > k) extent = k;
+  int32_t a = 0;
+  while (a < extent && out->target[a] == in->drafts[a]) ++a;
+  const int32_t terminal = out->target[a];
+  for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
+  for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+  out->licensed[a] = terminal;
+  const int32_t produced = a + 1;
+  out->licensed_count = produced;
+  out->accepted = a;
+  out->anchor = terminal;
+  out->length = in->length + produced;
+  if (config->token_counts != nullptr) {
+    for (int32_t i = 0; i < produced; ++i) atomicAdd(&config->token_counts[out->licensed[i]], 1);
+  }
+  if (gdn_control != nullptr) gdn_control->commit = produced;
+  if (do_mtp_transition) {
+    const int32_t p0 = in->positions[0];
+    for (int32_t j = 0; j < T; ++j) {
+      scratch->alignment_ids[j] = j < a ? in->tokens[j + 1] : terminal;
+    }
+    scratch->bridge_pos = p0 + a;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) scratch->ar_positions[j] = p0 + a + 1 + j;
+  }
+}
+
+void step_greedy_accept_from_targets(int32_t T, const StepInDev* in, StepOutDev* out,
+                                     StepScratch* scratch, kernels::GdnStepControl* gdn_control,
+                                     const kernels::SamplingConfig* config, bool do_mtp_transition,
+                                     cudaStream_t s) {
+  greedy_accept_from_targets_kernel<<<1, 32, 0, s>>>(T, in, out, scratch, gdn_control, config,
+                                                     do_mtp_transition ? 1 : 0);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace qwengine::model
 
 namespace qwengine::model {
@@ -834,6 +895,76 @@ __global__ void batch_draft_confidence_kernel(const kernels::DraftDistribution* 
 }
 
 }  // namespace
+
+__global__ void batch_greedy_from_targets_kernel(const int32_t* __restrict__ targets, int32_t B,
+                                                 const BatchStepInDev* in, BatchStepOutDev* out) {
+  const int32_t b = int32_t(threadIdx.x);
+  if (b >= B) return;
+  const int32_t picked = targets[b];
+  out->tokens[b] = picked;
+  const kernels::SamplingConfig* config = in->configs[b];
+  if (config != nullptr && config->token_counts != nullptr) {
+    atomicAdd(&config->token_counts[picked], 1);
+  }
+}
+
+__global__ void batch_greedy_verify_from_targets_kernel(const int32_t* __restrict__ targets,
+                                                        int32_t B, int32_t W,
+                                                        const BatchVerifyInDev* in,
+                                                        BatchVerifyOutDev* out) {
+  const int32_t b = int32_t(threadIdx.x);
+  if (b >= B) return;
+  int32_t extent = in->k[b];
+  if (extent < 0) extent = 0;
+  if (extent > W - 1) extent = W - 1;
+  StepOutDev* o = &out->out[b];
+  for (int32_t j = 0; j <= extent; ++j) {
+    o->target[j] = targets[b * W + j];
+  }
+  const int32_t* drafts = in->drafts[b];
+  int32_t a = 0;
+  while (a < extent && o->target[a] == drafts[a]) ++a;
+  const int32_t terminal = o->target[a];
+  for (int32_t i = 0; i < W; ++i) o->licensed[i] = 0;
+  for (int32_t i = 0; i < a; ++i) o->licensed[i] = drafts[i];
+  o->licensed[a] = terminal;
+  const int32_t produced = a + 1;
+  o->licensed_count = produced;
+  o->accepted = a;
+  o->anchor = terminal;
+  o->length = in->length[b] + produced;
+  const kernels::SamplingConfig* config = in->configs[b];
+  if (config != nullptr && config->token_counts != nullptr) {
+    for (int32_t i = 0; i < produced; ++i) atomicAdd(&config->token_counts[o->licensed[i]], 1);
+  }
+}
+
+__global__ void pack_batch_commits_kernel(const BatchVerifyOutDev* out, int32_t B, int32_t* dst) {
+  const int32_t b = int32_t(threadIdx.x);
+  if (b < B) {
+    dst[b]     = out->out[b].licensed_count;
+    dst[B + b] = out->out[b].anchor;
+  }
+}
+
+void step_batch_greedy_from_targets(const int32_t* targets, int32_t B, const BatchStepInDev* in,
+                                    BatchStepOutDev* out, cudaStream_t s) {
+  batch_greedy_from_targets_kernel<<<1, 32, 0, s>>>(targets, B, in, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_batch_greedy_verify_from_targets(const int32_t* targets, int32_t B, int32_t W,
+                                           const BatchVerifyInDev* in, BatchVerifyOutDev* out,
+                                           cudaStream_t s) {
+  batch_greedy_verify_from_targets_kernel<<<1, 32, 0, s>>>(targets, B, W, in, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void step_pack_batch_commits(const BatchVerifyOutDev* out, int32_t B, int32_t* dst,
+                             cudaStream_t s) {
+  pack_batch_commits_kernel<<<1, 32, 0, s>>>(out, B, dst);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void step_batch_greedy_verify(const float* logits, int32_t vocab, int32_t B, int32_t W,
                               const BatchVerifyInDev* in, BatchVerifyOutDev* out,

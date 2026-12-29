@@ -2,6 +2,7 @@
 // Only the text 1-D rotation is kept; the frequency table is HF's float32 table (rope_freq.h).
 #pragma once
 
+#include "core/model_dims.h"
 #include "kernels/qsa/rope_freq.h"
 
 #include <cuda_runtime.h>
@@ -12,13 +13,13 @@ namespace qwengine::kernels {
 
 namespace qsa {
 
-inline constexpr int kHeads       = 16;
-inline constexpr int kKvHeads     = 2;
+inline constexpr int kHeads       = dims::kQsaHeads;
+inline constexpr int kKvHeads     = dims::kQsaKvHeads;
 inline constexpr int kGroup       = kHeads / kKvHeads;  // 8 query heads per KV head
 inline constexpr int kHeadDim     = 256;
-inline constexpr int kQkvLd       = 9216;
-inline constexpr int kKeyCol      = 8192;
-inline constexpr int kValueCol    = 8704;
+inline constexpr int kQkvLd       = dims::kQsaQkvRows;
+inline constexpr int kKeyCol      = dims::kQsaQProjRows;
+inline constexpr int kValueCol    = dims::kQsaQProjRows + dims::kQsaKvHeads * dims::kQsaHeadDim;
 inline constexpr int kOutLd       = kHeads * kHeadDim;  // 4096
 inline constexpr int kIdxHeads    = 4;
 inline constexpr int kIdxDim      = 128;
