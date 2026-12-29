@@ -29,6 +29,8 @@ struct Tp2RankComm {
     std::uint32_t* flags_self = nullptr;  // [kTp2MaxFlags] on self GPU
     std::uint32_t* flags_peer = nullptr;  // [kTp2MaxFlags] on peer GPU
     std::uint32_t* step_seq   = nullptr;  // [1] monotonic step counter on self GPU
+    std::uint64_t* argmax_keys_self = nullptr;  // [max_tokens] packed (ord_f32<<32 | ~idx) on self GPU
+    std::uint64_t* argmax_keys_peer = nullptr;  // [max_tokens] on peer GPU
     std::int32_t* bcast_self  = nullptr;  // [kTp2BcastWords] on self GPU
     std::int32_t* bcast_peer  = nullptr;  // [kTp2BcastWords] on peer GPU
     __nv_bfloat16* mix_self   = nullptr;  // ws.mix on self GPU (for SP-GR AllGather)
@@ -104,6 +106,13 @@ void tp2_bcast_i32(const Tp2RankComm& comm, int flag_idx, int n_words, const std
 void tp2_sharded_argmax_reduce(const Tp2RankComm& comm, int flag_idx, int T, int local_vocab,
                                const float* local_logits, std::int32_t* out_targets_r0,
                                cudaStream_t stream);
+
+// Zero packed argmax keys [0..T-1] before fused lm_head_local_argmax.
+void tp2_sharded_argmax_keys_init(const Tp2RankComm& comm, int T, cudaStream_t stream);
+
+// Exchange packed uint64 argmax keys across NVLink4 and write final vocab ids on rank 0.
+void tp2_sharded_argmax_keys_reduce(const Tp2RankComm& comm, int flag_idx, int T, int local_vocab,
+                                    std::int32_t* out_targets_r0, cudaStream_t stream);
 
 // Sequence-Parallel GR collectives (100% bit-exact, T even):
 // 1. AllGather ws.mix [T, 2048] BF16: each rank already wrote its T/2 half into mix_self[t_off..].

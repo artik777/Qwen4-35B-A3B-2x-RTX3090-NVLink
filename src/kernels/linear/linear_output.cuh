@@ -69,6 +69,7 @@ struct OutF32 {
     std::int32_t split_t    = 0;
     std::int32_t split_rank = 0;
     std::int32_t token_off  = 0;
+    std::uint64_t* argmax_keys = nullptr;
 
     __device__ __forceinline__ float* dst_ptr(std::int32_t row, std::int32_t token) const {
         if (peer_data != nullptr) {
@@ -480,7 +481,7 @@ struct EpilogueTraits<LinearEpilogue::StoreF32> {
     static constexpr bool kPair   = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t rows) {
         return {static_cast<float*>(p.out), rows, static_cast<float*>(p.peer_out), p.split_t,
-                p.split_rank, p.token_off};
+                p.split_rank, p.token_off, p.argmax_keys};
     }
 };
 template <>

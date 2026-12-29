@@ -33,6 +33,9 @@ inline LinearEpilogueParams offset_epilogue_tokens(const LinearEpilogueParams& p
         } else {
             r.out = static_cast<float*>(p.out) + t * n;
         }
+        if (p.argmax_keys != nullptr) {
+            r.argmax_keys = p.argmax_keys + t;
+        }
         break;
     case LinearEpilogue::GrWrite:
         r.out = static_cast<float*>(p.out) + t * 4 * n;

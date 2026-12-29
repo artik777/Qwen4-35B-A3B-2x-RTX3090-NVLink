@@ -211,7 +211,8 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
 // Gated output norm. core BF16 [T][6144]; z = qkvz + 10240 with row stride z_ld (16384);
 // w F32 [128] (plain weight); out BF16 [T][6144] (may not alias core).
 void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
-                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream);
+                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
+                  bool apply_h64 = false);
 
 // ---------------------------------------------------------------------------------------------
 // Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows

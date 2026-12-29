@@ -95,7 +95,15 @@ __device__ __forceinline__ int swz(int row, int chunk) {
 int moe_tile_rows(int T) {
     if (T <= 32) return 8;
     if (T <= 64) return 16;
-    if (T <= 256) return 32;
+    if (T <= 256) {
+        static const int tm_batch = [] {
+            const char* v = std::getenv("QWENGINE_MOE_TM_BATCH");
+            if (!v) return 16;
+            const int x = std::atoi(v);
+            return (x == 8 || x == 16 || x == 32 || x == 64) ? x : 16;
+        }();
+        return tm_batch;
+    }
     if (T >= 1536 && !current_device_supports_nvfp4_mma()) return 128;
     return 64;
 }

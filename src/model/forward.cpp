@@ -287,6 +287,15 @@ void Forward::lm_head_local(const __nv_bfloat16* mix, int32_t rows, float* local
     dense(mix, rows, ctx_.weights->lm_head(), k::linear_store_f32(local_out), s);
 }
 
+void Forward::lm_head_local_argmax(const __nv_bfloat16* mix, int32_t rows,
+                                   std::uint64_t* argmax_keys, cudaStream_t s, bool batched) {
+    if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head_local_argmax: too many rows");
+    const BatchedDenseScope batched_scope(batched_dense_, batched);
+    auto ep        = k::linear_store_f32(ctx_.ws->logits_half);
+    ep.argmax_keys = argmax_keys;
+    dense(mix, rows, ctx_.weights->lm_head(), ep, s);
+}
+
 void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
                       bool batched) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head: too many rows");
@@ -419,8 +428,11 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
                                 &fg);
         break;
     }
+    const bool fuse_gdn_h64 =
+        w.out.is_int8 && w.out.is_h64 && !ctx_.dense_bf16 && !proj_in_hook_ &&
+        !k::linear_fp8_will_use_int8_a8(w.out.n, w.out.k, T, ctx_.fp8_path);
     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
-                    ws.normed, T, s);
+                    ws.normed, T, s, fuse_gdn_h64);
     if (proj_in_hook_ && io.pass == Pass::Prefill) {
         check(cudaStreamSynchronize(s), "proj_in_hook gdn");
         proj_in_hook_(l, 0, ws.normed, dims::kGdnValueDim, T);
@@ -431,7 +443,9 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         check(cudaMemsetAsync(ws.X_mtp, 0,
                               std::size_t(T) * dims::kStreamHidden * sizeof(float), s),
               "gdn ablate zero");
-        dense(ws.normed, T, w.out, k::linear_gr_write(ws.X_mtp, ws.inj), s);
+        auto ep = k::linear_gr_write(ws.X_mtp, ws.inj);
+        ep.pre_h64 = fuse_gdn_h64;
+        dense(ws.normed, T, w.out, ep, s);
         step_ablate_delta_add(
             ws.X, ws.X_mtp, ctx_.ablation->dir_attn + std::size_t(l) * dims::kHidden,
             ctx_.ablation->w_attn + l, T, s,
@@ -441,18 +455,22 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         if (ctx_.tp2 != nullptr) {
             const int ar_idx = 2 * l;
             const GrWeights& mgr = ctx_.weights->layer(l).mlp_gr;
+            auto ep = k::linear_store_f32(ctx_.tp2->partial_buf(ar_idx));
+            ep.pre_h64 = fuse_gdn_h64;
             if (sp_gr_) {
-                dense(ws.normed, T, w.out, k::linear_store_f32(ctx_.tp2->partial_buf(ar_idx)), s);
+                dense(ws.normed, T, w.out, ep, s);
                 float* X_half =
                     ws.X + std::size_t(ctx_.tp2->rank * (T >> 1)) * dims::kStreamHidden;
                 rs_gr_write_norm_prequant(ar_idx, T, ws.inj, X_half, mgr, s);
             } else {
-                dense(ws.normed, T, w.out, k::linear_store_f32(ctx_.tp2->partial_buf(ar_idx)), s);
+                dense(ws.normed, T, w.out, ep, s);
                 k::tp2_allreduce_gr_write_norm(*ctx_.tp2, ar_idx, T, ws.inj, ws.X,
                                                mgr.hc_norm.data, mgr.inject.data, ws.Xn, ws.inj, s);
             }
         } else {
-            dense(ws.normed, T, w.out, k::linear_gr_write(ws.X, ws.inj), s);
+            auto ep = k::linear_gr_write(ws.X, ws.inj);
+            ep.pre_h64 = fuse_gdn_h64;
+            dense(ws.normed, T, w.out, ep, s);
         }
     }
 }

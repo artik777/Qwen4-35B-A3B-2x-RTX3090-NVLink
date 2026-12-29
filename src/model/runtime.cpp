@@ -757,6 +757,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         rope_delta_ = vision->rope_delta;
     }
     std::size_t done = 0;
+    bool ple_ready   = false;
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
@@ -769,7 +770,17 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         if (skip_swa && (dflash_weights_.loaded() || dmtp_weights_.loaded())) {
             swa_gap_end_ = position_ + T;
         }
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa, vision);
+        const int32_t* next_ple_tok = nullptr;
+        int32_t next_ple_T          = 0;
+        if (!last && tp2_worker_ != nullptr && !ple_in_vram() && hooks == nullptr) {
+            const std::size_t next_done = done + std::size_t(T);
+            next_ple_T = int32_t(
+                std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - next_done));
+            next_ple_tok = tokens.data() + next_done;
+        }
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa, vision, ple_ready,
+                      next_ple_tok, next_ple_T);
+        ple_ready = (next_ple_tok != nullptr);
         done += std::size_t(T);
     }
     if (vision != nullptr && has_mrope_arrays(vision) && position_ == vision->prompt_len &&
@@ -783,7 +794,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                                  const PrefillHooks* hooks, bool skip_swa,
-                                 const VisionPrefillInput* vision) {
+                                 const VisionPrefillInput* vision, bool ple_pregathered,
+                                 const int32_t* next_ple_tokens, int32_t next_ple_T) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
     if (p0 > 0) {
@@ -800,12 +812,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         }
     }
 
-    const bool async_pipe = (tp2_worker_ == nullptr) && (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
-    const int32_t slot    = async_pipe ? stage_slot_ : 0;
+    const bool async_pipe   = (tp2_worker_ == nullptr) && (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
+    const bool tp2_ple_pipe = (tp2_worker_ != nullptr) && !ple_in_vram() && (hooks == nullptr);
+    const int32_t slot      = (async_pipe || tp2_ple_pipe) ? stage_slot_ : 0;
     if (async_pipe) {
         stage_slot_ ^= 1;
         CUDA_CHECK(cudaEventSynchronize(stage_done_[slot]));
     } else {
+        if (tp2_ple_pipe && next_ple_tokens != nullptr) stage_slot_ ^= 1;
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
@@ -822,7 +836,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         std::atomic_thread_fence(std::memory_order_release);
         ple_store_->gather_tokens_begin(tokens, T, history_,
                                         static_cast<uint8_t*>(ple_buf_[slot].data()));
-    } else {
+    } else if (!ple_pregathered) {
         ple_store_->gather_tokens(tokens, T, history_, static_cast<uint8_t*>(ple_buf_[slot].data()));
     }
 
@@ -998,6 +1012,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         if (dmtp_weights_.loaded()) {
             forward_->dmtp_context_materialize(T, nullptr, nullptr, p0, stream_);
         }
+    }
+    if (tp2_ple_pipe && next_ple_tokens != nullptr && next_ple_T > 0) {
+        const int32_t eos_pre =
+            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+        const io::NgramHistory next_hist = history_.advanced(tokens, T, eos_pre);
+        // Overlap next chunk 7.6ms host PLE gather into ple_buf_[slot ^ 1] behind current chunk GPU layers.
+        ple_store_->gather_tokens(next_ple_tokens, next_ple_T, next_hist,
+                                  static_cast<uint8_t*>(ple_buf_[slot ^ 1].data()));
     }
     if (!async_pipe) CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (tp2_worker_) tp2_worker_->wait();

@@ -206,6 +206,8 @@ public:
                  bool batched = false);
     void lm_head_local(const __nv_bfloat16* mix, int32_t rows, float* local_out, cudaStream_t s,
                        bool batched = false);
+    void lm_head_local_argmax(const __nv_bfloat16* mix, int32_t rows, std::uint64_t* argmax_keys,
+                              cudaStream_t s, bool batched = false);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);

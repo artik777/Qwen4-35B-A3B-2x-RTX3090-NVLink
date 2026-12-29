@@ -238,6 +238,11 @@ void launch_fp8_a16_narrow(const Fp8Call& call) {
     if (call.tokens > kFp8A16MaxVerifyTokens && call.tokens <= 64) {
         return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile32K128, Int8>(call);
     }
+    if constexpr (Geometry::kOutputRows >= 2048) {
+        if (call.tokens > 64 && call.tokens <= 256) {
+            return launch_fp8_a16_gemm<Geometry, Kind, Fp8A16GemmTile64, Int8>(call);
+        }
+    }
     launch_fp8_a16_any<Geometry, Kind, Small, Fp8A16GemmTile32, Fp8A16GemmTile128, 256, Int8>(call);
 }
 

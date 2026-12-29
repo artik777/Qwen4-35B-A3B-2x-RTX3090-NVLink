@@ -96,6 +96,8 @@ struct LinearEpilogueParams {
     std::int32_t split_rank = 0;           // StoreF32 split-dest rank (0 or 1)
     std::int32_t token_off  = 0;           // StoreF32 slice offset when chunked
     bool prequant_a8        = false;       // A8 codes/scales already populated in workspace
+    bool pre_h64            = false;       // BF16 input x already H64-rotated by producer kernel
+    std::uint64_t* argmax_keys = nullptr;  // Optional StoreF32 fused block-argmax keys [tokens]
 };
 
 inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {

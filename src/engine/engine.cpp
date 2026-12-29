@@ -3314,8 +3314,13 @@ void Engine::Impl::run_concurrent() {
         if (batching) {
             if (cursor == 0 && !round_open && !turn.jumped_interactive) {
                 ++round;
+                if (batch_prefill_round()) {
+                    inter_streak = 0;
+                    if (any_decoding) round_open = true;
+                    continue;
+                }
                 round_open = true;
-                if (batch_prefill_round() || batch_round()) inter_streak = 0;
+                if (batch_round()) inter_streak = 0;
                 continue;
             }
             if (!turn.jumped_interactive && step_idx < cursor) {

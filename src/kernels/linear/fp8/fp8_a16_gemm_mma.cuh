@@ -411,6 +411,37 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
     }
     __syncthreads();
 
+    if constexpr (std::is_same_v<Output, OutF32>) {
+        if (output.argmax_keys != nullptr) {
+            for (int token_local = tid; token_local < BN; token_local += THREADS) {
+                const int token = token_begin + token_local;
+                if (!FullTokens && token >= tokens) continue;
+                const float* src = staged + token_local * kStride;
+                float best_v     = -INFINITY;
+                int best_r       = 0;
+#pragma unroll
+                for (int r = 0; r < kStoredRows; ++r) {
+                    const float v = src[r];
+                    if (v > best_v) {
+                        best_v = v;
+                        best_r = r;
+                    }
+                }
+                if (best_v == 0.0f) best_v = 0.0f;
+                const std::uint32_t bits = __float_as_uint(best_v);
+                const std::uint32_t ord  = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                const std::uint64_t key =
+                    (static_cast<std::uint64_t>(ord) << 32) |
+                    static_cast<std::uint64_t>(0xffffffffu - static_cast<std::uint32_t>(row_begin + best_r));
+                auto* dst = reinterpret_cast<unsigned long long*>(output.argmax_keys + token);
+                if (key > *reinterpret_cast<const volatile unsigned long long*>(dst)) {
+                    atomicMax(dst, static_cast<unsigned long long>(key));
+                }
+            }
+            return;
+        }
+    }
+
     constexpr int vectors_per_token = kStoredRows / 8;
 #pragma unroll 1
     for (int task = tid; task < BN * vectors_per_token; task += THREADS) {

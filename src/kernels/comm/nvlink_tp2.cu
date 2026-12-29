@@ -383,6 +383,8 @@ Tp2Comm::Tp2Comm(int dev0, int dev1, int max_tokens) : max_tokens_(max_tokens) {
         CUDA_CHECK(cudaMemset(ranks_[r].flags_self, 0, kTp2MaxFlags * sizeof(std::uint32_t)));
         CUDA_CHECK(cudaMalloc(&ranks_[r].step_seq, sizeof(std::uint32_t)));
         CUDA_CHECK(cudaMemset(ranks_[r].step_seq, 0, sizeof(std::uint32_t)));
+        CUDA_CHECK(cudaMalloc(&ranks_[r].argmax_keys_self, std::size_t(max_tokens) * sizeof(std::uint64_t)));
+        CUDA_CHECK(cudaMemset(ranks_[r].argmax_keys_self, 0, std::size_t(max_tokens) * sizeof(std::uint64_t)));
         CUDA_CHECK(cudaMalloc(&ranks_[r].bcast_self, kTp2BcastWords * sizeof(std::int32_t)));
         CUDA_CHECK(cudaMemset(ranks_[r].bcast_self, 0, kTp2BcastWords * sizeof(std::int32_t)));
     }
@@ -390,6 +392,7 @@ Tp2Comm::Tp2Comm(int dev0, int dev1, int max_tokens) : max_tokens_(max_tokens) {
         for (int s = 0; s < kTp2RingSlots; ++s) ranks_[r].ar_peer[s] = ranks_[1 - r].ar_self[s];
         ranks_[r].flags_peer = ranks_[1 - r].flags_self;
         ranks_[r].bcast_peer = ranks_[1 - r].bcast_self;
+        ranks_[r].argmax_keys_peer = ranks_[1 - r].argmax_keys_self;
     }
     CUDA_CHECK(cudaSetDevice(orig_dev));
 }
@@ -402,6 +405,7 @@ Tp2Comm::~Tp2Comm() {
         for (int s = 0; s < kTp2RingSlots; ++s) cudaFree(ranks_[r].ar_self[s]);
         cudaFree(ranks_[r].flags_self);
         cudaFree(ranks_[r].step_seq);
+        cudaFree(ranks_[r].argmax_keys_self);
         cudaFree(ranks_[r].bcast_self);
     }
     cudaSetDevice(orig_dev);
@@ -639,6 +643,37 @@ __global__ __launch_bounds__(256) void tp2_copy_u4_p2p_kernel(
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x; i < n_u4;
          i += stride) {
         dst[i] = src[i];
+    }
+}
+
+__global__ __launch_bounds__(256) void tp2_zero_u64_kernel(std::uint64_t* __restrict__ dst, int T) {
+    for (int i = static_cast<int>(threadIdx.x); i < T; i += 256) dst[i] = 0ull;
+}
+
+__global__ __launch_bounds__(256) void tp2_sharded_argmax_keys_reduce_kernel(
+    const std::uint64_t* __restrict__ keys_self, const std::uint64_t* __restrict__ keys_peer,
+    int T, int local_vocab, int rank, std::uint32_t* __restrict__ flags_self,
+    std::uint32_t* __restrict__ flags_peer, const std::uint32_t* __restrict__ step_seq,
+    int flag_idx, std::int32_t* __restrict__ out_targets_r0) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const std::uint32_t seq = *step_seq;
+        st_release_sys_u32(flags_peer + flag_idx, seq);
+        while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
+        }
+    }
+    __syncthreads();
+    if (rank == 0 && out_targets_r0 != nullptr) {
+        for (int t = static_cast<int>(threadIdx.x); t < T; t += 256) {
+            std::uint64_t k0 = 0, k1 = 0;
+            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(k0) : "l"(keys_self + t) : "memory");
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(k1) : "l"(keys_peer + t) : "memory");
+            const std::uint32_t v0 = static_cast<std::uint32_t>(k0 >> 32);
+            const std::uint32_t v1 = static_cast<std::uint32_t>(k1 >> 32);
+            const std::int32_t i0  = static_cast<std::int32_t>(0xffffffffu - static_cast<std::uint32_t>(k0));
+            const std::int32_t i1  = static_cast<std::int32_t>(0xffffffffu - static_cast<std::uint32_t>(k1));
+            out_targets_r0[t]      = (v1 > v0) ? (local_vocab + i1) : i0;
+        }
     }
 }
 
@@ -885,7 +920,7 @@ void tp2_allgather_mix_bf16(const Tp2RankComm& comm, int flag_idx, int T, cudaSt
     const std::size_t n_u4   = static_cast<std::size_t>(T_half) * (kH / 8);
     const auto* src          = reinterpret_cast<const uint4*>(comm.mix_self + static_cast<std::size_t>(t_off) * kH);
     auto* dst                = reinterpret_cast<uint4*>(comm.mix_peer + static_cast<std::size_t>(t_off) * kH);
-    const unsigned blocks    = static_cast<unsigned>(std::min<std::size_t>(256, (n_u4 + 255) / 256));
+    const unsigned blocks = static_cast<unsigned>(std::min<std::size_t>(256, (n_u4 + 255) / 256));
     tp2_copy_u4_p2p_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_u4);
     CUDA_CHECK(cudaGetLastError());
     tp2_barrier(comm, flag_idx, stream);
@@ -954,6 +989,19 @@ void tp2_allgather_x_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStrea
     tp2_copy_u4_p2p_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_u4);
     CUDA_CHECK(cudaGetLastError());
     tp2_barrier(comm, flag_idx, stream);
+}
+
+void tp2_sharded_argmax_keys_init(const Tp2RankComm& comm, int T, cudaStream_t stream) {
+    tp2_zero_u64_kernel<<<1, 256, 0, stream>>>(comm.argmax_keys_self, T);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp2_sharded_argmax_keys_reduce(const Tp2RankComm& comm, int flag_idx, int T, int local_vocab,
+                                    std::int32_t* out_targets_r0, cudaStream_t stream) {
+    tp2_sharded_argmax_keys_reduce_kernel<<<1, 256, 0, stream>>>(
+        comm.argmax_keys_self, comm.argmax_keys_peer, T, local_vocab, comm.rank, comm.flags_self,
+        comm.flags_peer, comm.step_seq, flag_idx, out_targets_r0);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace qwengine::kernels

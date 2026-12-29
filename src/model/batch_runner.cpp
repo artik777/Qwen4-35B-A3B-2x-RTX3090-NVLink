@@ -433,9 +433,17 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
   if (!df_proj) fwd.dflash_context_proj(rows, s, /*batched=*/true);
   fwd.final_mixer(rt_.weights().mixer(), ws.X, rows, ws.mix, s, /*batched=*/true);
   if (sharded_greedy) {
-    fwd.lm_head_local(ws.mix, rows, ws.logits_half, s, /*batched=*/true);
-    k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, rows,
-                                 dims::kLocalVocab, ws.logits_half, vscratch_->targets, s);
+    const auto& comm = rt_.tp2_worker()->rank0_comm();
+    if (rows >= 42 && rows <= 256 && !rt_.options().dense_bf16) {
+      k::tp2_sharded_argmax_keys_init(comm, rows, s);
+      fwd.lm_head_local_argmax(ws.mix, rows, comm.argmax_keys_self, s, /*batched=*/true);
+      k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,
+                                        vscratch_->targets, s);
+    } else {
+      fwd.lm_head_local(ws.mix, rows, ws.logits_half, s, /*batched=*/true);
+      k::tp2_sharded_argmax_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,
+                                   ws.logits_half, vscratch_->targets, s);
+    }
     step_batch_greedy_verify_from_targets(vscratch_->targets, B, W, vin_dev_, vout_dev_, s);
   } else {
     fwd.lm_head(ws.mix, rows, ws.logits, s, /*batched=*/true);
@@ -596,20 +604,20 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
         wa.r0_cfg_local    = cfg_local_;
         tp2->warmup_batch_verify(wa);
       }
-      if (W == kStepMaxTokens) {
-        prefill_graph(B, W, host_ple);
-        if (tp2 != nullptr) {
-          Tp2BatchVerifyArgs pa{};
-          pa.B               = B;
-          pa.W               = W;
-          pa.use_graph       = true;
-          pa.async_ple       = host_ple;
-          pa.sharded_greedy  = false;
-          pa.prefill_only    = true;
-          pa.vin_host_ptr    = vin_host_;
-          pa.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
-          tp2->warmup_batch_verify(pa);
-        }
+    }
+    if (B * kStepMaxTokens <= kMaxVerifyRows) {
+      prefill_graph(B, kStepMaxTokens, host_ple);
+      if (tp2 != nullptr) {
+        Tp2BatchVerifyArgs pa{};
+        pa.B               = B;
+        pa.W               = kStepMaxTokens;
+        pa.use_graph       = true;
+        pa.async_ple       = host_ple;
+        pa.sharded_greedy  = false;
+        pa.prefill_only    = true;
+        pa.vin_host_ptr    = vin_host_;
+        pa.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
+        tp2->warmup_batch_verify(pa);
       }
     }
   }

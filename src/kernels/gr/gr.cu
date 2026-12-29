@@ -952,6 +952,7 @@ __device__ __forceinline__ std::uint32_t s8x2_to_bf16x2_hi(std::uint32_t bits32)
 }
 
 __device__ __forceinline__ void h64_u4_pair(uint4& x0, uint4& x1, int lane) {
+    // Fully scalar-unrolled exact 23-bit FP32 H64 (4 lanes x 16 elements = 64, STACK:0!).
     auto u2f = [](std::uint32_t w) -> float2 {
         __nv_bfloat162 b;
         *reinterpret_cast<std::uint32_t*>(&b) = w;
@@ -963,11 +964,40 @@ __device__ __forceinline__ void h64_u4_pair(uint4& x0, uint4& x1, int lane) {
     };
     const float2 p0 = u2f(x0.x), p1 = u2f(x0.y), p2 = u2f(x0.z), p3 = u2f(x0.w);
     const float2 p4 = u2f(x1.x), p5 = u2f(x1.y), p6 = u2f(x1.z), p7 = u2f(x1.w);
-    float v[16]     = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                       p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
-    h64_inplace<16>(v, lane);
-    x0 = make_uint4(f2u(v[0], v[1]), f2u(v[2], v[3]), f2u(v[4], v[5]), f2u(v[6], v[7]));
-    x1 = make_uint4(f2u(v[8], v[9]), f2u(v[10], v[11]), f2u(v[12], v[13]), f2u(v[14], v[15]));
+    // Stage 0 (stride 1)
+    float v0 = p0.x + p0.y, v1 = p0.x - p0.y;
+    float v2 = p1.x + p1.y, v3 = p1.x - p1.y;
+    float v4 = p2.x + p2.y, v5 = p2.x - p2.y;
+    float v6 = p3.x + p3.y, v7 = p3.x - p3.y;
+    float v8 = p4.x + p4.y, v9 = p4.x - p4.y;
+    float v10 = p5.x + p5.y, v11 = p5.x - p5.y;
+    float v12 = p6.x + p6.y, v13 = p6.x - p6.y;
+    float v14 = p7.x + p7.y, v15 = p7.x - p7.y;
+    auto bfly = [](float& a, float& b) { float t = a; a = t + b; b = t - b; };
+    // Stage 1 (stride 2)
+    bfly(v0, v2); bfly(v1, v3); bfly(v4, v6); bfly(v5, v7);
+    bfly(v8, v10); bfly(v9, v11); bfly(v12, v14); bfly(v13, v15);
+    // Stage 2 (stride 4)
+    bfly(v0, v4); bfly(v1, v5); bfly(v2, v6); bfly(v3, v7);
+    bfly(v8, v12); bfly(v9, v13); bfly(v10, v14); bfly(v11, v15);
+    // Stage 3 (stride 8)
+    bfly(v0, v8); bfly(v1, v9); bfly(v2, v10); bfly(v3, v11);
+    bfly(v4, v12); bfly(v5, v13); bfly(v6, v14); bfly(v7, v15);
+    // Stages 4 & 5 (inter-lane XOR 1 and XOR 2)
+    auto sh = [](float& v, int off, bool hi) {
+        const float o = __shfl_xor_sync(0xffffffffu, v, off);
+        v = hi ? (o - v) : (v + o);
+    };
+    const bool h1 = (lane & 1) != 0;
+    sh(v0,1,h1); sh(v1,1,h1); sh(v2,1,h1); sh(v3,1,h1); sh(v4,1,h1); sh(v5,1,h1); sh(v6,1,h1); sh(v7,1,h1);
+    sh(v8,1,h1); sh(v9,1,h1); sh(v10,1,h1); sh(v11,1,h1); sh(v12,1,h1); sh(v13,1,h1); sh(v14,1,h1); sh(v15,1,h1);
+    const bool h2 = (lane & 2) != 0;
+    sh(v0,2,h2); sh(v1,2,h2); sh(v2,2,h2); sh(v3,2,h2); sh(v4,2,h2); sh(v5,2,h2); sh(v6,2,h2); sh(v7,2,h2);
+    sh(v8,2,h2); sh(v9,2,h2); sh(v10,2,h2); sh(v11,2,h2); sh(v12,2,h2); sh(v13,2,h2); sh(v14,2,h2); sh(v15,2,h2);
+    x0 = make_uint4(f2u(v0*0.125f, v1*0.125f), f2u(v2*0.125f, v3*0.125f),
+                    f2u(v4*0.125f, v5*0.125f), f2u(v6*0.125f, v7*0.125f));
+    x1 = make_uint4(f2u(v8*0.125f, v9*0.125f), f2u(v10*0.125f, v11*0.125f),
+                    f2u(v12*0.125f, v13*0.125f), f2u(v14*0.125f, v15*0.125f));
 }
 
 __device__ __forceinline__ std::uint32_t e4m3x2_to_bf16x2(std::uint32_t bits16) {

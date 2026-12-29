@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "kernels/common/bf16_vector.cuh"
+#include "kernels/common/hadamard.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
@@ -32,7 +33,7 @@ constexpr int kPrefillNormWarps = 8;
 
 // One warp per (token, value head); each lane owns 4 consecutive dims. Programmatic dependent
 // (pdl.cuh): the weight loads before pdl_wait(), core and z after it.
-template <int NormWarps>
+template <int NormWarps, bool ApplyH64 = false>
 __global__ void __launch_bounds__(NormWarps * kWarpSize)
     gdn_out_norm_kernel(const __nv_bfloat16* __restrict__ core, const __nv_bfloat16* __restrict__ z,
                         std::int64_t z_ld, const float* __restrict__ w,
@@ -76,9 +77,18 @@ __global__ void __launch_bounds__(NormWarps * kWarpSize)
         const float n = __bfloat162float(__float2bfloat16_rn(c * inv));
         return n * wd * sigmoid(zv);
     };
+    float v[4] = {gated(c01.x, weight.x, z01.x), gated(c01.y, weight.y, z01.y),
+                  gated(c23.x, weight.z, z23.x), gated(c23.y, weight.w, z23.y)};
+    if constexpr (ApplyH64) {
+        v[0] = __bfloat162float(__float2bfloat16_rn(v[0]));
+        v[1] = __bfloat162float(__float2bfloat16_rn(v[1]));
+        v[2] = __bfloat162float(__float2bfloat16_rn(v[2]));
+        v[3] = __bfloat162float(__float2bfloat16_rn(v[3]));
+        h64_inplace<4>(v, lane);
+    }
     Bf16x4Pack result;
-    result.pair[0] = __floats2bfloat162_rn(gated(c01.x, weight.x, z01.x), gated(c01.y, weight.y, z01.y));
-    result.pair[1] = __floats2bfloat162_rn(gated(c23.x, weight.z, z23.x), gated(c23.y, weight.w, z23.y));
+    result.pair[0] = __floats2bfloat162_rn(v[0], v[1]);
+    result.pair[1] = __floats2bfloat162_rn(v[2], v[3]);
     store_vec(out + core_offset, result);
 }
 
@@ -98,7 +108,8 @@ void gdn_gating(const float* ab, const float* A_log, const float* dt_bias, float
 }
 
 void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
-                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream) {
+                  const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
+                  bool apply_h64) {
     constexpr const char* kOp = "gdn_out_norm";
     require(aligned(core, 8) && aligned(z, 8) && aligned(w, 16) && aligned(out, 8), kOp,
             "invalid tensor pointer");
@@ -106,11 +117,18 @@ void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_
     require(tokens >= 1, kOp, "tokens must be positive");
     const std::int64_t rows = static_cast<std::int64_t>(tokens) * gdn_dims::kValueHeads;
     if (tokens <= 16) {
-        CUDA_CHECK(pdl_launch(gdn_out_norm_kernel<kDecodeNormWarps>,
+        auto* fn = apply_h64 ? gdn_out_norm_kernel<kDecodeNormWarps, true>
+                             : gdn_out_norm_kernel<kDecodeNormWarps, false>;
+        CUDA_CHECK(pdl_launch(fn,
                               dim3(static_cast<unsigned>((rows + kDecodeNormWarps - 1) / kDecodeNormWarps)),
                               dim3(kDecodeNormWarps * kWarpSize), 0, stream, core, z, std::int64_t(z_ld), w, out, rows));
+    } else if (apply_h64) {
+        gdn_out_norm_kernel<kPrefillNormWarps, true><<<
+            static_cast<unsigned>((rows + kPrefillNormWarps - 1) / kPrefillNormWarps),
+            kPrefillNormWarps * kWarpSize, 0, stream>>>(core, z, std::int64_t(z_ld), w, out, rows);
+        CUDA_CHECK(cudaGetLastError());
     } else {
-        gdn_out_norm_kernel<kPrefillNormWarps><<<
+        gdn_out_norm_kernel<kPrefillNormWarps, false><<<
             static_cast<unsigned>((rows + kPrefillNormWarps - 1) / kPrefillNormWarps),
             kPrefillNormWarps * kWarpSize, 0, stream>>>(core, z, std::int64_t(z_ld), w, out, rows);
         CUDA_CHECK(cudaGetLastError());

@@ -180,16 +180,19 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
                     throw std::invalid_argument("linear_fp8: shape has no INT8 H64 A8 path");
                 call.a8 = detail::fp8_a8_workspace(workspace, workspace_bytes, tokens, weight.k);
                 shape.a8_int8_h64(call);
-            } else if (shape.a16_int8_h64 != nullptr && tokens <= [] {
-                           static const int max_t = [] {
-                               const char* v = std::getenv("QWENGINE_H64_INREG_MAX_T");
-                               return v ? std::atoi(v) : 1;
-                           }();
-                           return max_t;
-                       }()) {
+            } else if (epilogue.pre_h64) {
+                shape.a16_int8(call);
+            } else if (shape.a16_int8_h64 != nullptr &&
+                       ((weight.k == 256 && tokens <= 8) || tokens <= [] {
+                            static const int max_t = [] {
+                                const char* v = std::getenv("QWENGINE_H64_INREG_MAX_T");
+                                return v ? std::atoi(v) : 0;
+                            }();
+                            return max_t;
+                        }())) {
                 shape.a16_int8_h64(call);
             } else {
-                // 5 <= T < 256 (above INREG_MAX_T, or forced A16 at large T): rotate x into scratch in chunks, then run a16_int8.
+                // Above INREG_MAX_T, or forced A16 at large T: rotate x into scratch in chunks, then run a16_int8.
                 const std::size_t row_bytes = static_cast<std::size_t>(weight.k) * sizeof(__nv_bfloat16);
                 const std::int32_t max_chunk =
                     workspace != nullptr ? static_cast<std::int32_t>(workspace_bytes / row_bytes) : 0;

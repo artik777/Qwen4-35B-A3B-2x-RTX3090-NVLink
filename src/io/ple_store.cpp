@@ -356,6 +356,10 @@ void PleStore::release_host_mappings() {
 
 void PleStore::start_background_prewarm(bool allow_partial) {
     if (mappings_.empty() || prewarm_thread_.joinable()) return;
+    if (all_mappings_resident()) {
+        mappings_resident_.store(true, std::memory_order_relaxed);
+        return;
+    }
     int force = -1;
     if (const char* env = std::getenv("QWENGINE_PLE_PREWARM")) {
         if (std::strcmp(env, "0") == 0) force = 0;
@@ -685,7 +689,7 @@ void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n) {
         job_ids_     = async_ids_;
         job_staging_ = staging;
         job_total_   = n;
-        job_chunk_   = 8;
+        job_chunk_   = std::max<std::size_t>(8, n / std::max<std::size_t>(1, workers_.size() * 4));
         job_advise_next_.store(0, std::memory_order_relaxed);
         job_next_.store(0, std::memory_order_relaxed);
         job_done_.store(0, std::memory_order_relaxed);
