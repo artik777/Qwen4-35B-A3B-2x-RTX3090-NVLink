@@ -62,3 +62,9 @@ Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
 - Added SM86 FP16-accumulate NVFP4 grouped/tiled MoE kernels (moe_grouped_up/down_f16acc_kernel
   and wgemm_f16acc_tm128_kernel) and unified INT8_H64 SM86 decode kernels (fp8_a16_ksplit_mma,
   gr_down_ksplit, gr_up_mma_sm86) for lossless NVIDIA ModelOpt QAD + Wave-7 on-policy DFlash-2.
+
+- Added two-stage INT4-g128 + exact GPU FP8 top-32 rescore LM head (src/kernels/head/lm_head_q4.{h,cu},
+  tests/test_head4r.cu) with 1-barrier warp-level top-4 screening. INT4-g128 MMA-aligned nibble
+  dequantization, B-fragment activation packing (xpack), and two-stage head4r screening concept
+  adapted from bpx03/QEngine (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus,
+  MIT License.

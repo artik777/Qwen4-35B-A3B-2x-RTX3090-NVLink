@@ -218,6 +218,9 @@ public:
                        bool batched = false);
     void lm_head_local_argmax(const __nv_bfloat16* mix, int32_t rows, std::uint64_t* argmax_keys,
                               cudaStream_t s, bool batched = false);
+    [[nodiscard]] bool lm_head_q4_active(int32_t rows) const noexcept;
+    void lm_head_local_head4r(const __nv_bfloat16* mix, int32_t rows, std::uint64_t* argmax_keys,
+                              cudaStream_t s);
     void draft_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s);
     void mtp_layer(const float* x_src, const StepIo& io, cudaStream_t s);
     void mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s);

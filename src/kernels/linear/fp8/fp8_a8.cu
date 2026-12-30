@@ -88,12 +88,19 @@ constexpr int kInt8BlocksPerCta = 32;  // 32 quarter-warps (8 lanes/64-elem bloc
 constexpr int kInt8QuantThreads = kInt8BlocksPerCta * 8;
 
 __device__ __forceinline__ std::uint32_t pack_s8x4(float a, float b, float c, float d, float inv) {
-    auto enc = [inv](float v) -> std::uint32_t {
-        int q = __float2int_rn(v * inv);
-        q = q > 127 ? 127 : (q < -127 ? -127 : q);
-        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+    auto to_u = [inv](float v) -> std::uint32_t {
+        const float q = fminf(127.0f, fmaxf(-127.0f, v * inv));
+        return __float_as_uint(q + 12582912.0f);
     };
-    return enc(a) | (enc(b) << 8) | (enc(c) << 16) | (enc(d) << 24);
+    const std::uint32_t u0 = to_u(a);
+    const std::uint32_t u1 = to_u(b);
+    const std::uint32_t u2 = to_u(c);
+    const std::uint32_t u3 = to_u(d);
+    std::uint32_t p01, p23, out;
+    asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(p01) : "r"(u0), "r"(u1));
+    asm("prmt.b32 %0, %1, %2, 0x0040;" : "=r"(p23) : "r"(u2), "r"(u3));
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(out) : "r"(p01), "r"(p23));
+    return out;
 }
 
 __global__ __launch_bounds__(kInt8QuantThreads) void int8_a8_quantize_block64_kernel(
@@ -322,12 +329,13 @@ __global__ __launch_bounds__(Threads) void int8_a8_quantize_h64_token_kernel(
     if (tid == 0) scales[tok] = scale;
 }
 
-__global__ __launch_bounds__(256) void h64_bf16_kernel(
+template <int BlocksPerCta>
+__global__ __launch_bounds__(BlocksPerCta * 8) void h64_bf16_kernel(
     const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ dst,
     std::int32_t tokens, std::int32_t k_blocks) {
     pdl_trigger();
     const std::int64_t blk_id =
-        static_cast<std::int64_t>(blockIdx.x) * 32 + (threadIdx.x >> 3);
+        static_cast<std::int64_t>(blockIdx.x) * BlocksPerCta + (threadIdx.x >> 3);
     const std::int64_t total = static_cast<std::int64_t>(tokens) * k_blocks;
     if (blk_id >= total) return;
     const int lane          = static_cast<int>(threadIdx.x) & 31;
@@ -421,8 +429,15 @@ void launch_h64_bf16(const __nv_bfloat16* x, __nv_bfloat16* dst, std::int32_t to
     if ((input_rows % 64) != 0) throw std::invalid_argument("h64_bf16: K must be divisible by 64");
     const std::int32_t k_blocks = input_rows / 64;
     const std::int64_t total    = static_cast<std::int64_t>(tokens) * k_blocks;
-    const unsigned grid         = static_cast<unsigned>((total + 31) / 32);
-    CUDA_CHECK(pdl_launch(h64_bf16_kernel, dim3(grid), dim3(256), 0, stream, x, dst, tokens, k_blocks));
+    if (total <= 512) {
+        const unsigned grid = static_cast<unsigned>((total + 3) / 4);
+        CUDA_CHECK(pdl_launch(h64_bf16_kernel<4>, dim3(grid), dim3(32), 0, stream, x, dst, tokens,
+                              k_blocks));
+    } else {
+        const unsigned grid = static_cast<unsigned>((total + 31) / 32);
+        CUDA_CHECK(pdl_launch(h64_bf16_kernel<32>, dim3(grid), dim3(256), 0, stream, x, dst, tokens,
+                              k_blocks));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -451,9 +451,16 @@ void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, 
     }
     forward_->final_mixer(weights_.mixer(), ws.X, T, ws.mix, stream_);
     if (sharded_greedy) {
-        forward_->lm_head_local(ws.mix, T, ws.logits_half, stream_);
-        kernels::tp2_sharded_argmax_reduce(comm_->rank(1), /*flag_idx=*/80, T, dims::kLocalVocab,
-                                           ws.logits_half, nullptr, stream_);
+        const auto& comm = comm_->rank(1);
+        if (forward_->lm_head_q4_active(T)) {
+            forward_->lm_head_local_head4r(ws.mix, T, comm.argmax_keys_self, stream_);
+            kernels::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, T, dims::kLocalVocab,
+                                                    nullptr, stream_);
+        } else {
+            forward_->lm_head_local(ws.mix, T, ws.logits_half, stream_);
+            kernels::tp2_sharded_argmax_reduce(comm, /*flag_idx=*/80, T, dims::kLocalVocab,
+                                               ws.logits_half, nullptr, stream_);
+        }
     } else {
         forward_->lm_head(ws.mix, T, ws.logits, stream_);
     }
@@ -651,9 +658,16 @@ void Tp2Worker::enqueue_batch_step_r1(int32_t B, bool async_ple, bool sharded_gr
     forward_->all_layers(io, stream_);
     forward_->final_mixer(weights_.mixer(), ws.X, B, ws.mix, stream_, /*batched=*/true);
     if (sharded_greedy) {
-        forward_->lm_head_local(ws.mix, B, ws.logits_half, stream_, /*batched=*/true);
-        kernels::tp2_sharded_argmax_reduce(comm_->rank(1), /*flag_idx=*/80, B, dims::kLocalVocab,
-                                           ws.logits_half, nullptr, stream_);
+        const auto& comm = comm_->rank(1);
+        if (forward_->lm_head_q4_active(B)) {
+            forward_->lm_head_local_head4r(ws.mix, B, comm.argmax_keys_self, stream_);
+            kernels::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, B, dims::kLocalVocab,
+                                                    nullptr, stream_);
+        } else {
+            forward_->lm_head_local(ws.mix, B, ws.logits_half, stream_, /*batched=*/true);
+            kernels::tp2_sharded_argmax_reduce(comm, /*flag_idx=*/80, B, dims::kLocalVocab,
+                                               ws.logits_half, nullptr, stream_);
+        }
     } else {
         forward_->lm_head(ws.mix, B, ws.logits, stream_, /*batched=*/true);
     }
@@ -765,7 +779,11 @@ void Tp2Worker::enqueue_batch_verify_r1(int32_t B, int32_t W, bool async_ple, bo
     forward_->final_mixer(weights_.mixer(), ws.X, rows, ws.mix, stream_, /*batched=*/true);
     if (sharded_greedy) {
         const auto& comm = comm_->rank(1);
-        if (rows >= 17 && rows <= 256 && (weights_.lm_head().bf16 == nullptr)) {
+        if (forward_->lm_head_q4_active(rows)) {
+            forward_->lm_head_local_head4r(ws.mix, rows, comm.argmax_keys_self, stream_);
+            kernels::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,
+                                                    nullptr, stream_);
+        } else if (rows >= 17 && rows <= 256 && (weights_.lm_head().bf16 == nullptr)) {
             kernels::tp2_sharded_argmax_keys_init(comm, rows, stream_);
             forward_->lm_head_local_argmax(ws.mix, rows, comm.argmax_keys_self, stream_, /*batched=*/true);
             kernels::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,

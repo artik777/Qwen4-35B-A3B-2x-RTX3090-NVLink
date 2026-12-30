@@ -117,3 +117,13 @@ target_link_libraries(test_nvlink_tp2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME nvlink_tp2 COMMAND test_nvlink_tp2)
+
+add_executable(test_head4r test_head4r.cu)
+qwengine_cuda_target(test_head4r)
+qwengine_internal_includes(test_head4r)
+target_link_libraries(test_head4r PRIVATE
+  qwengine_kernels_head
+  qwengine_kernels_linear
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME head4r COMMAND test_head4r)

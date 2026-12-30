@@ -248,9 +248,16 @@ void BatchRunner::enqueue(int32_t B, cudaStream_t s, bool host_ple, bool sharded
   if (dflash_ && !df_proj) fwd.dflash_context_proj(B, s, /*batched=*/true);
   fwd.final_mixer(rt_.weights().mixer(), ws.X, B, ws.mix, s, /*batched=*/true);
   if (sharded_greedy) {
-    fwd.lm_head_local(ws.mix, B, ws.logits_half, s, /*batched=*/true);
-    k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, B,
-                                 dims::kLocalVocab, ws.logits_half, scratch_->targets, s);
+    const auto& comm = rt_.tp2_worker()->rank0_comm();
+    if (fwd.lm_head_q4_active(B)) {
+      fwd.lm_head_local_head4r(ws.mix, B, comm.argmax_keys_self, s);
+      k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, B, dims::kLocalVocab,
+                                        scratch_->targets, s);
+    } else {
+      fwd.lm_head_local(ws.mix, B, ws.logits_half, s, /*batched=*/true);
+      k::tp2_sharded_argmax_reduce(comm, /*flag_idx=*/80, B, dims::kLocalVocab,
+                                   ws.logits_half, scratch_->targets, s);
+    }
     step_batch_greedy_from_targets(scratch_->targets, B, in_dev_, out_dev_, s);
   } else {
     fwd.lm_head(ws.mix, B, ws.logits, s, /*batched=*/true);
@@ -434,7 +441,11 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
   fwd.final_mixer(rt_.weights().mixer(), ws.X, rows, ws.mix, s, /*batched=*/true);
   if (sharded_greedy) {
     const auto& comm = rt_.tp2_worker()->rank0_comm();
-    if (rows >= 17 && rows <= 256 && !rt_.options().dense_bf16) {
+    if (fwd.lm_head_q4_active(rows)) {
+      fwd.lm_head_local_head4r(ws.mix, rows, comm.argmax_keys_self, s);
+      k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,
+                                        vscratch_->targets, s);
+    } else if (rows >= 17 && rows <= 256 && !rt_.options().dense_bf16) {
       k::tp2_sharded_argmax_keys_init(comm, rows, s);
       fwd.lm_head_local_argmax(ws.mix, rows, comm.argmax_keys_self, s, /*batched=*/true);
       k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,

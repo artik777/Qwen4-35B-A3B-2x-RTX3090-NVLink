@@ -12,6 +12,10 @@ Every file adapted from upstream retains its original provenance header and lice
 - **[`satellitedown/cinference`](https://github.com/satellitedown/cinference)** (Apache-2.0) — FP8/INT8 GEMV, K-split, and MMA linear schedules.
 - **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** (Apache-2.0) — upstream lineage of Cinference.
 
+## Additional Algorithmic & Kernel Credits (MIT License)
+
+- **[`bpx03/QEngine`](https://github.com/bpx03/QEngine)** (Copyright (c) 2026 Krzysztof Jagus, MIT License) — INT4-g128 MMA-aligned nibble dequantization (`dequant_w4`), B-fragment activation packing (`xpack`), and two-stage `head4r` LM-head screening concept adapted for GPU-VRAM exact FP8 top-32 rescoring in `src/kernels/head/lm_head_q4.{h,cu}` (1-barrier warp-level top-4 screen, zero full-vocab logits writeout).
+
 ## Models, Quantization & Speculative Drafter
 
 - **Base Model Architecture:** Qwen4-35B-A3B (40 layers: 30 Gated DeltaNet + 10 Qwen Sparse Attention, 4 gated-residual streams, 256 NVFP4 routed experts + 1 shared expert, 19.07 GiB FP8/INT4 PLE n-gram table).

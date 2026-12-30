@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/head/lm_head_q4.h"
 
 // Device-resident weights of Qwen4-35B-A3B loaded directly from a Hugging Face safetensors
 // directory (RadixArk/Qwen4-35B-A3B-NVFP4):
@@ -150,6 +151,7 @@ public:
     [[nodiscard]] const Fp8Weight& lm_head() const noexcept { return lm_head_; }
     [[nodiscard]] const Fp8Weight& lm_head_int8() const noexcept { return lm_head_int8_; }
     [[nodiscard]] const Fp8Weight& lm_head_full() const noexcept { return lm_head_full_.codes ? lm_head_full_ : lm_head_; }
+    [[nodiscard]] const kernels::LmHeadQ4Weight& lm_head_q4() const noexcept { return lm_head_q4_; }
     [[nodiscard]] const MixerWeights& mixer() const noexcept { return mixer_; }
     [[nodiscard]] const PleWeights& ple() const noexcept { return ple_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
@@ -171,7 +173,7 @@ public:
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
-        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes;
+        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes + lm_head_q4_buf_.bytes;
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
@@ -186,6 +188,8 @@ private:
     Fp8Weight lm_head_;
     Fp8Weight lm_head_int8_;
     Fp8Weight lm_head_full_;
+    DeviceBuffer lm_head_q4_buf_;
+    kernels::LmHeadQ4Weight lm_head_q4_;
     MixerWeights mixer_;
     PleWeights ple_;
     MtpWeights mtp_;

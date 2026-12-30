@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/head/lm_head_q4.h"
 
 // Activation buffers and kernel scratch for one forward invocation of up to `max_tokens` tokens
 // (the prefill chunk; decode/verify graphs use the leading rows of the same buffers). GDN and QSA
@@ -97,6 +98,9 @@ struct Workspace {
   // Head.
   float* logits = nullptr;
   float* logits_half = nullptr;  // [logit_rows][248320]
+  uint4* head4_xpack = nullptr;  // 128 KiB B-fragment activation pack
+  float* head4_cand_v = nullptr; // [kHead4MaxTokens][kHead4CandPerTok]
+  int32_t* head4_cand_i = nullptr;
 
   // DFlash2 (only populated when options.has_dflash is true).
   int32_t dflash_max_ctx_rows = 0;        // min(max_tokens, kDflashRingCapacity)

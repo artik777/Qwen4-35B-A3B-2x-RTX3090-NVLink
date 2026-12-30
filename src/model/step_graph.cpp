@@ -782,9 +782,16 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tre
     const bool sharded_greedy =
         (dims::kTpSize > 1) && (rt_.tp2_worker() != nullptr) && raw_greedy_ && !logit_diagnostics_;
     if (sharded_greedy) {
-        fwd.lm_head_local(ws.mix, T, ws.logits_half, s);
-        k::tp2_sharded_argmax_reduce(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/80, T,
-                                     dims::kLocalVocab, ws.logits_half, out_dev_->target, s);
+        const auto& comm = rt_.tp2_worker()->rank0_comm();
+        if (fwd.lm_head_q4_active(T)) {
+            fwd.lm_head_local_head4r(ws.mix, T, comm.argmax_keys_self, s);
+            k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, T, dims::kLocalVocab,
+                                              out_dev_->target, s);
+        } else {
+            fwd.lm_head_local(ws.mix, T, ws.logits_half, s);
+            k::tp2_sharded_argmax_reduce(comm, /*flag_idx=*/80, T, dims::kLocalVocab,
+                                         ws.logits_half, out_dev_->target, s);
+        }
     } else {
         fwd.lm_head(ws.mix, T, ws.logits, s);
         if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);

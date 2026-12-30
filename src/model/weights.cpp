@@ -710,6 +710,24 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
         CUDA_CHECK(cudaEventRecord(stage_done[slot], stream));
     }
+    // Wave 36B: Build GPU INT4-g128 MMA screen copy of local lm_head shard (~125 MiB, ~1.3 ms).
+    {
+        static const bool head4r_cfg = [] {
+            const char* v = std::getenv("QWENGINE_HEAD4R");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (head4r_cfg && !options.dense_bf16 && w.lm_head_.codes != nullptr &&
+            !w.lm_head_.is_int8 && (w.lm_head_.n & 15) == 0 && w.lm_head_.k == 2048) {
+            const std::size_t q_bytes = (kernels::lm_head_q4_q_bytes(w.lm_head_.n, w.lm_head_.k) + 255u) & ~std::size_t(255u);
+            const std::size_t total_b = kernels::lm_head_q4_bytes(w.lm_head_.n, w.lm_head_.k);
+            w.lm_head_q4_buf_ = DeviceBuffer(total_b);
+            auto* q_ptr = static_cast<uint4*>(w.lm_head_q4_buf_.p);
+            auto* s_ptr = reinterpret_cast<__nv_bfloat16*>(static_cast<std::uint8_t*>(w.lm_head_q4_buf_.p) + q_bytes);
+            kernels::quantize_fp8_to_lm_head_q4(w.lm_head_.codes, w.lm_head_.scales,
+                                                w.lm_head_.n, w.lm_head_.k, q_ptr, s_ptr, stream);
+            w.lm_head_q4_ = kernels::LmHeadQ4Weight{q_ptr, s_ptr, w.lm_head_.n, w.lm_head_.k};
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const auto t_p1_end = std::chrono::steady_clock::now();

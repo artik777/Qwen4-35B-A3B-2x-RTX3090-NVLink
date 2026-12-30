@@ -230,6 +230,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
   if constexpr (dims::kTpSize > 1) {
     w.logits_half = c.take<float>(std::size_t(o.logit_rows) * dims::kLocalVocab);
+    w.head4_xpack = c.take<uint4>(kernels::kHead4XPackBytes / sizeof(uint4));
+    w.head4_cand_v = c.take<float>(std::size_t(kernels::kHead4MaxTokens) * kernels::kHead4CandPerTok);
+    w.head4_cand_i = c.take<int32_t>(std::size_t(kernels::kHead4MaxTokens) * kernels::kHead4CandPerTok);
   }
 
   if (o.has_dflash || o.has_dmtp) {

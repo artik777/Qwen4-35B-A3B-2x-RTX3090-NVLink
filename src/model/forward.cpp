@@ -7,6 +7,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/head/lm_head_q4.h"
 #include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/loop/loop_ops.h"
 #include "kernels/mtp/mtp.h"
@@ -360,6 +361,26 @@ void Forward::lm_head_local_argmax(const __nv_bfloat16* mix, int32_t rows,
     dense(mix, rows, lh, ep, s);
 }
 
+bool Forward::lm_head_q4_active(int32_t rows) const noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWENGINE_HEAD4R");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return enabled && !ctx_.dense_bf16 &&
+           ctx_.weights->lm_head_q4().q != nullptr &&
+           ctx_.ws->head4_xpack != nullptr &&
+           rows >= 1 && rows < 64;
+}
+
+void Forward::lm_head_local_head4r(const __nv_bfloat16* mix, int32_t rows,
+                                   std::uint64_t* argmax_keys, cudaStream_t s) {
+    const auto& q4 = ctx_.weights->lm_head_q4();
+    const auto& lw = ctx_.weights->lm_head();
+    k::lm_head_q4_screen_rescore_argmax(q4, lw.codes, lw.scales, mix, rows,
+                                        ctx_.ws->head4_xpack, ctx_.ws->head4_cand_v,
+                                        ctx_.ws->head4_cand_i, argmax_keys, s);
+}
+
 void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cudaStream_t s,
                       bool batched) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head: too many rows");
@@ -564,7 +585,7 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
             } else {
                 dense(ws.normed, T, w.out, ep, s);
                 const bool def_inj = defer_inj_enabled() && !current_device_supports_cluster() &&
-                                     T >= 2 && T <= 16 && gr_down_ksplit_ok(T, mgr.down);
+                                     T >= 2 && T <= 64 && gr_down_ksplit_ok(T, mgr.down);
                 k::tp2_allreduce_gr_write_norm(*ctx_.tp2, ar_idx, T, ws.inj, ws.X,
                                                mgr.hc_norm.data,
                                                def_inj ? nullptr : mgr.inject.data,
@@ -737,7 +758,7 @@ void Forward::qsa_output(const QsaWeights& w, int32_t layer_idx, float* X, const
             } else {
                 dense(ws.attn, T, w.o, ep, s);
                 const bool def_inj = defer_inj_enabled() && !current_device_supports_cluster() &&
-                                     T >= 2 && T <= 16 && gr_down_ksplit_ok(T, mgr.down);
+                                     T >= 2 && T <= 64 && gr_down_ksplit_ok(T, mgr.down);
                 k::tp2_allreduce_gr_write_norm(*ctx_.tp2, ar_idx, T, ws.inj, X,
                                                mgr.hc_norm.data,
                                                def_inj ? nullptr : mgr.inject.data,
@@ -909,7 +930,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                                             ctx_.tp2->partial_buf(ar_idx), /*pdl=*/!ablate_mlp, s);
                 if (next_attn_gr != nullptr && !ablate_mlp) {
                 const bool def_inj = defer_inj_enabled() && !current_device_supports_cluster() &&
-                                     T >= 2 && T <= 16 && gr_down_ksplit_ok(T, (*next_attn_gr).down);
+                                     T >= 2 && T <= 64 && gr_down_ksplit_ok(T, (*next_attn_gr).down);
                 k::tp2_allreduce_gr_write_norm(*ctx_.tp2, ar_idx, T, ws.inj, target_X,
                                                (*next_attn_gr).hc_norm.data,
                                                def_inj ? nullptr : (*next_attn_gr).inject.data,
@@ -972,7 +993,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                 const int ar_idx = 2 * l + 1;
                 if (next_attn_gr != nullptr && !ablate_mlp) {
                 const bool def_inj = defer_inj_enabled() && !current_device_supports_cluster() &&
-                                     T >= 2 && T <= 16 && gr_down_ksplit_ok(T, (*next_attn_gr).down);
+                                     T >= 2 && T <= 64 && gr_down_ksplit_ok(T, (*next_attn_gr).down);
                 k::tp2_allreduce_gr_write_norm(*ctx_.tp2, ar_idx, T, ws.inj, target_X,
                                                (*next_attn_gr).hc_norm.data,
                                                def_inj ? nullptr : (*next_attn_gr).inject.data,

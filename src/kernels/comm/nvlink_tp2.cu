@@ -155,6 +155,7 @@ tp2_fused_ar_gr_write_kernel(const __nv_bfloat16* __restrict__ ar_self, const __
 // next block RMSNorm(X, next_hc_norm) -> Xn (BF16 [T, 8192]) + optional next_inj = dot(Xn, next_inject).
 // 1 CTA per token (256 threads = 8 warps), each thread holds all 4 streams x 8 channels = 32 floats
 // in registers -> ZERO re-read of X from VRAM!
+template <bool HasInject>
 __global__ void __launch_bounds__(256)
 tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
                                   const __nv_bfloat16* __restrict__ ar_peer,
@@ -195,7 +196,7 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
         n0_s[s]         = *reinterpret_cast<const float4*>(np);
         n1_s[s]         = *reinterpret_cast<const float4*>(np + 4);
     }
-    if (next_inject != nullptr && next_inj_out != nullptr) {
+    if constexpr (HasInject) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
 #pragma unroll
@@ -276,7 +277,7 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
         }
         *reinterpret_cast<uint4*>(xnb + s * kH) = *reinterpret_cast<const uint4*>(bv);
 
-        if (next_inject != nullptr && next_inj_out != nullptr) {
+        if constexpr (HasInject) {
 #pragma unroll
             for (int r = 0; r < kStreams; ++r) {
                 const uint4 iw = *reinterpret_cast<const uint4*>(
@@ -290,7 +291,7 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
         }
     }
 
-    if (next_inject != nullptr && next_inj_out != nullptr) {
+    if constexpr (HasInject) {
         const float inj_red = warp_sum4(inj_acc[0], inj_acc[1], inj_acc[2], inj_acc[3], lane);
         if ((lane & 7) == 0) s_inj[lane >> 3][warp] = inj_red;
         __syncthreads();
@@ -831,9 +832,15 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
-    tp2_fused_ar_gr_write_norm_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
-        comm.ar_self[slot], comm.ar_peer[slot], comm.flags_self, comm.flags_peer, comm.step_seq,
-        ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out, single_launch);
+    if (next_inject != nullptr && next_inj_out != nullptr) {
+        tp2_fused_ar_gr_write_norm_kernel<true><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            comm.ar_self[slot], comm.ar_peer[slot], comm.flags_self, comm.flags_peer, comm.step_seq,
+            ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out, single_launch);
+    } else {
+        tp2_fused_ar_gr_write_norm_kernel<false><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            comm.ar_self[slot], comm.ar_peer[slot], comm.flags_self, comm.flags_peer, comm.step_seq,
+            ar_idx, inj, X, next_hc_norm, nullptr, Xn, nullptr, single_launch);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

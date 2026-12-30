@@ -1,5 +1,6 @@
 add_library(qwengine_kernels_head STATIC
   argmax.cu
+  lm_head_q4.cu
   embed_gather.cu
   mtp_round.cu
   sampling.cu
