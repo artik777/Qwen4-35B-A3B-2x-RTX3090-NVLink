@@ -227,6 +227,18 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
                  std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                  cudaStream_t stream);
 
+// Fused prefill (Conv1D+SiLU + gating + WY32 chunked recurrence + trailing conv_state update)
+// directly from qkvz and ab, eliminating standalone gdn_conv_prefill, gdn_gating, and conv_out
+// HBM traffic for all leading full 32-token chunks. Falls back to conv+gating+direct only for
+// the <32-token tail (using scratch conv_out/g/beta only when tokens % 32 != 0).
+void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w,
+                       const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_state_out,
+                       const float* ab, const float* A_log, const float* dt_bias,
+                       const float* state_in, float* state_out, __nv_bfloat16* core,
+                       std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
+                       __nv_bfloat16* tail_conv_out, float* tail_g, float* tail_beta,
+                       cudaStream_t stream);
+
 // ---------------------------------------------------------------------------------------------
 // Gated output norm. core BF16 [T][6144]; z = qkvz + 10240 with row stride z_ld (16384);
 // w F32 [128] (plain weight); out BF16 [T][6144] (may not alias core).

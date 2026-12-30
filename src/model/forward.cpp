@@ -463,8 +463,19 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     const k::GdnFusedGate fg{ws.ab, w.A_log.data, w.dt_bias.data};
     switch (io.pass) {
     case Pass::Prefill: {
-        // Overlap w.ab + gdn_gating on aux_stream with gdn_conv_prefill on main stream;
-        // gdn_conv_prefill does not touch ws.linear_ws, ws.ab, ws.g, or ws.beta.
+        static const bool gdn_fused_pf = [] {
+            const char* v = std::getenv("QWENGINE_GDN_FUSED_PREFILL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (gdn_fused_pf && T >= 32) {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            k::gdn_prefill_fused(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
+                                 st.gdn_conv(gi, loop_pass), ws.ab, w.A_log.data, w.dt_bias.data,
+                                 st.gdn_recurrent(gi, loop_pass), st.gdn_recurrent(gi, loop_pass),
+                                 ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, ws.conv_out, ws.g,
+                                 ws.beta, s);
+            break;
+        }
         const cudaStream_t pf_aux = (T > 64) ? fork_aux_stream(s) : nullptr;
         if (pf_aux) {
             dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), pf_aux);
@@ -1244,22 +1255,34 @@ void Forward::all_layers_cp2(const StepIo& io, const Cp2RunContext& cp, cudaStre
 
     auto run_gdn_half = [&](const GdnWeights& w, ModelState& st, int32_t gi, __nv_bfloat16* out_bf16) {
         dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
-        const cudaStream_t pf_aux = (T > 64) ? fork_aux_stream(s) : nullptr;
-        if (pf_aux) {
-            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), pf_aux);
-            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, pf_aux);
-        } else {
+        static const bool gdn_fused_cp2 = [] {
+            const char* v = std::getenv("QWENGINE_GDN_FUSED_PREFILL");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (gdn_fused_cp2 && T >= 32) {
             dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
-        }
-        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, 0),
-                            st.gdn_conv(gi, 0), ws.conv_out, T, s);
-        if (pf_aux) {
-            join_aux(s);
+            k::gdn_prefill_fused(ws.qkvz, w.conv.data, st.gdn_conv(gi, 0), st.gdn_conv(gi, 0),
+                                 ws.ab, w.A_log.data, w.dt_bias.data, st.gdn_recurrent(gi, 0),
+                                 st.gdn_recurrent(gi, 0), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes,
+                                 ws.conv_out, ws.g, ws.beta, s);
         } else {
-            k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+            const cudaStream_t pf_aux = (T > 64) ? fork_aux_stream(s) : nullptr;
+            if (pf_aux) {
+                dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), pf_aux);
+                k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, pf_aux);
+            } else {
+                dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            }
+            k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, 0),
+                                st.gdn_conv(gi, 0), ws.conv_out, T, s);
+            if (pf_aux) {
+                join_aux(s);
+            } else {
+                k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
+            }
+            k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, 0),
+                           st.gdn_recurrent(gi, 0), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
         }
-        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, 0),
-                       st.gdn_recurrent(gi, 0), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
         const bool will_a8 =
             w.out.is_int8 && w.out.is_h64 && !ctx_.dense_bf16 &&
             k::linear_fp8_will_use_int8_a8(w.out.n, w.out.k, T, ctx_.fp8_path);

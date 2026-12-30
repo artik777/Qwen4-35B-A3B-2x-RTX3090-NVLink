@@ -172,3 +172,15 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 |---|---|---|
 | **Wave 38A 2-Pass Blind DFlash-2 Cascade (`QWENGINE_DFLASH_CHAIN_TAU = 0.25..0.55`)** | Chaining `block=8` DFlash-2 without target taps for `d1..d7` accepted zero net extra tokens while increasing step latency, regressing C1 Code (`650 → 483–520`) and Structured (`694 → 514–531`) | Left default `0` (off) |
 | **Lowering `QWENGINE_INT8_A8_MIN_T` from `96 → 64`** | Regressed C32-Code (`3,068 → 2,615 tok/s`) and C32-Prose (`1,899 → 1,848`) | Kept `96` default |
+
+## v2.8.0 Waves (Wave 39A + Reverted Direct-P2P 8K)
+
+| Wave | Optimization | Measured Result (`250 W/card`, 2× RTX 3090 NVLink) | Verification |
+|---|---|---|---|
+| **Wave 39A (`gdn/prefill.cu`, `gdn/gdn.h`, `forward.cpp`, `qwengine_profile.cpp`)** | Fused-Conv1D+SiLU + Fused-Gating **WY32 (`kBT=32`) + `kVTile=16` (`128 CTAs` @ `27.6 KiB` SMEM = `3 CTAs/SM` saturating all 82 SMs on TP=2 RTX 3090!) + 512-token L2-resident macro-stripes** (`gdn_prefill_fused`), eliminating standalone `gdn_conv_prefill`, `gdn_gating`, and `1.0–2.0 GB` `conv_out` HBM round-trip across BOTH TP2 and CP2 prefill (`STACK:0 LOCAL:0` on all 7 GDN kernels!) | **Warm TP2 4K:** **`18,496.6 tok/s`** (`221.45 ms`, **`-9.00 ms` / `+723 tok/s`** vs v2.7); **`qwengine-bench` AUTO-CP2 (`chunk=8192`):** `pp4096` **`16,991`**, `pp8192` **`16,123`**, **`pp16384` `16,661 tok/s`** (`+444` vs v2.6 / `+1,421` vs v2.5 TP2!), **`pp28672` `16,314 tok/s`** (`+375` vs v2.6 / `+1,443` vs v2.5 TP2!); **5-Pillar Live HTTP (`results/bench_5pillar_v28.json`):** **C1 Prose `369.2`** (NEW HIGH, peak `392.2`), **C32-Code `3,336.6`** (NEW HIGH, peak `3,419.0`), **C32-Struct `3,186.3`** (NEW HIGH, peak `3,313.3`), **C32-Prose `2,227.4`** (NEW HIGH, `+10.4%` vs v2.6!), **C32-Mixed `2,200.7`** (`+7.4%` vs v2.6!) | All 5 CUDA unit tests PASS + `gdn_prefill_fused` parity (`T=32..512`, `max_cstate_diff=0`, `max_core_diff=6.1e-5`); **HTTP CP2 16K (`1.096s`) & 30K (`2.019s`) Dual-Needle PASS**; **Official HumanEval-164 C=8 `153/164` (`17.6s` fastest!), C=1 `151/164` (`33.7s` fastest!)**, Smoke PASS |
+
+### v2.8.0 Negative / Reverted Results
+
+| Experiment | Observed Result | Decision |
+|---|---|---|
+| **Extending `QWENGINE_DIRECT_P2P_MAX_T` from `512 → 8192` on `pp4096`** | Regressed warm TP2 `pp4096` from `221.45 ms (18,497 tok/s)` → `224.31 ms (18,261 tok/s)` (`+2.86 ms`) due to uncoalesced P2P write contention at 4K rows | Reverted to `T <= 512` |
