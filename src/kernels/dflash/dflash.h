@@ -45,8 +45,11 @@ inline constexpr std::int32_t kDflashTopkTiles       = 64;
 inline constexpr std::int32_t kDflashMaxSupplement   = 512;
 
 // Workspace bytes for split-K sliding-window attention partials (FP32 [B][16][32][132]).
-[[nodiscard]] constexpr std::size_t dflash_attn_workspace_bytes() noexcept {
-    return std::size_t(kDflashBlockSize) * kDflashQHeads * kDflashAttnSplits *
+inline constexpr std::int32_t kDflashMaxBlockSize = 16;
+
+[[nodiscard]] constexpr std::size_t dflash_attn_workspace_bytes(
+    std::int32_t max_b = kDflashBlockSize) noexcept {
+    return std::size_t(max_b) * kDflashQHeads * kDflashAttnSplits *
            kDflashAttnSplitStride * sizeof(float);
 }
 
@@ -87,7 +90,8 @@ void dflash_context_kv_write_all(const __nv_bfloat16* kv_raw_all,
                                  const DFlashKvWriteAllTargets& targets,
                                  const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                                  std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
-                                 float eps, cudaStream_t stream);
+                                 float eps, cudaStream_t stream,
+                                 const std::int8_t* win_nodes = nullptr);
 
 // Batched (multi-sequence) context ring write; see kernels/common/batch.h. `views[s]` holds slot
 // s's rings (ModelState::dflash_k_ring / dflash_v_ring of each drafter layer), indexed by
@@ -120,6 +124,14 @@ void dflash_embed_block(const __nv_bfloat16* embed_table, const std::int32_t* an
                         const std::int32_t* pos0_dev, const std::int32_t* add_count_dev,
                         std::int32_t* frontier_out, cudaStream_t stream);
 
+// Chained Pass-2 prefix embed: row 0 = *anchor_dev, rows 1..prefix_len-1 = prefix_drafts_dev[t-1],
+// rows prefix_len..B-1 = mask_token_id. Preserves existing *frontier_dev from Pass-1.
+void dflash_embed_prefix_block(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
+                               const std::int32_t* prefix_drafts_dev, std::int32_t prefix_len,
+                               std::int32_t mask_token_id, const __nv_bfloat16* ln0_w,
+                               std::int32_t B, float eps, __nv_bfloat16* x_out,
+                               __nv_bfloat16* norm0_out, cudaStream_t stream);
+
 // Side-0 dynamic grouped 2-tap convolution (group size 16, B <= 8):
 //   x: BF16 [B][2048], proj_out: BF16 [B][512] ([side=2][tap=2][G=128]),
 //   base_kernel: BF16 [2][2][2048], y_out: BF16 [B][2048].
@@ -135,7 +147,8 @@ void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfl
                                     const __nv_bfloat16* base_kernel,
                                     __nv_bfloat16* residual_inout, const __nv_bfloat16* norm_w,
                                     std::int32_t B, std::int32_t norm_start_row, float eps,
-                                    __nv_bfloat16* norm_out, cudaStream_t stream);
+                                    __nv_bfloat16* norm_out, cudaStream_t stream,
+                                    std::int32_t norm_end_row = -1);
 
 // Block Q/K per-head plain RMSNorm + NeoX 1D RoPE (theta=1e7) at positions `*frontier_dev + t`
 // and V split from fused `qkv` BF16 [B][2560] -> q [B][16][128], k [B][2][128], v [B][2][128].
@@ -256,13 +269,32 @@ void dflash_conv_finish_add_rmsnorm_batched(const __nv_bfloat16* sub_out,
                                             __nv_bfloat16* residual_inout,
                                             const __nv_bfloat16* norm_w, std::int32_t nb,
                                             std::int32_t norm_start_row, float eps,
-                                            __nv_bfloat16* norm_out, cudaStream_t stream);
+                                            __nv_bfloat16* norm_out, cudaStream_t stream,
+                                            std::int32_t norm_end_row = kDflashBlockSize);
 void dflash_qk_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                                  const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                                  std::int32_t nb, float eps, __nv_bfloat16* q_out,
                                  __nv_bfloat16* k_out, __nv_bfloat16* v_out, cudaStream_t stream);
 // Entry e reads the rings of views[seqs[e].slot] (layer `layer`); split_ws holds nb *
 // dflash_attn_workspace_bytes().
+// Tree-4 Stage-2 batched embed: nb blocks of 8 rows [anchor, branch_ids[b], M*6],
+// replicating *frontier_in into frontier_out[0..nb-1].
+void dflash_embed_tree4_block(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
+                              const std::int32_t* branch_ids_dev, std::int32_t mask_token_id,
+                              const __nv_bfloat16* ln0_w, std::int32_t nb, float eps,
+                              __nv_bfloat16* x_out, __nv_bfloat16* norm0_out,
+                              const std::int32_t* frontier_in, std::int32_t* frontier_out,
+                              cudaStream_t stream);
+
+// Batched SWA attention for nb blocks sharing a single context KV ring (Tree-4 Stage-2).
+void dflash_swa_attention_shared_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
+                                         const __nv_bfloat16* v_block, const __nv_bfloat16* k_ring,
+                                         const __nv_bfloat16* v_ring,
+                                         const std::int32_t* frontier_dev, std::int32_t nb,
+                                         std::int32_t sliding_window, std::int32_t ring_cap,
+                                         bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
+                                         cudaStream_t stream);
+
 void dflash_swa_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
                                   const __nv_bfloat16* v_block, const DflashSlotView* views,
                                   const BatchSeq* seqs, std::int32_t layer,
@@ -301,13 +333,15 @@ void dflash_score_supplement_fp8_batched(const __nv_bfloat16* x, std::int32_t nb
                                          const std::int32_t* supp_ids,
                                          const std::int32_t* supp_count_dev,
                                          std::int32_t supp_stride, float* supp_logits,
-                                         cudaStream_t stream);
+                                         cudaStream_t stream,
+                                         std::int32_t slots = kDflashDraftSlots);
 // Stage 2 over nb * 7 rows (stage 1 is row-local: dflash_topk16_stage1 with rows = nb * 7).
 void dflash_topk16_stage2_batched(const unsigned long long* tile_ws, std::int32_t nb,
                                   const std::int32_t* id_map, float* out_vals,
                                   std::int32_t* out_ids, const float* supp_logits,
                                   const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
-                                  std::int32_t supp_stride, cudaStream_t stream);
+                                  std::int32_t supp_stride, cudaStream_t stream,
+                                  std::int32_t slots = kDflashDraftSlots);
 // dflash_select_candidates (slots = 7, config_per_step) per entry: config / seq / frontier
 // [nb], dists [nb][7].
 void dflash_select_candidates_batched(const float* topk_vals, const std::int32_t* topk_ids,
@@ -317,6 +351,8 @@ void dflash_select_candidates_batched(const float* topk_vals, const std::int32_t
                                       const std::uint32_t* seq_dev, const SamplingConfig* config,
                                       std::int32_t nb, std::int32_t* drafts_out,
                                       std::int32_t drafts_stride, DraftDistribution* dists_out,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream,
+                                      std::int32_t slots = kDflashDraftSlots,
+                                      std::int32_t dists_stride = kDflashDraftSlots);
 
 }  // namespace qwengine::kernels

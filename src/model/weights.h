@@ -148,6 +148,7 @@ public:
 
     [[nodiscard]] const LayerWeights& layer(int i) const { return layers_.at(std::size_t(i)); }
     [[nodiscard]] const Fp8Weight& lm_head() const noexcept { return lm_head_; }
+    [[nodiscard]] const Fp8Weight& lm_head_int8() const noexcept { return lm_head_int8_; }
     [[nodiscard]] const Fp8Weight& lm_head_full() const noexcept { return lm_head_full_.codes ? lm_head_full_ : lm_head_; }
     [[nodiscard]] const MixerWeights& mixer() const noexcept { return mixer_; }
     [[nodiscard]] const PleWeights& ple() const noexcept { return ple_; }
@@ -183,6 +184,7 @@ private:
     HostRegion embed_;
     std::array<LayerWeights, dims::kLayers> layers_{};
     Fp8Weight lm_head_;
+    Fp8Weight lm_head_int8_;
     Fp8Weight lm_head_full_;
     MixerWeights mixer_;
     PleWeights ple_;

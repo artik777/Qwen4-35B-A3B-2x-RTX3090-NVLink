@@ -82,7 +82,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
             return row0 + r;
         }
     };
-    const int live_columns = MaskedColumns ? columns : ActiveTokens;
+    const int tok0         = static_cast<int>(blockIdx.y) * ActiveTokens;
+    const __nv_bfloat16* x_tile = x + static_cast<std::int64_t>(tok0) * kHidden;
+    const int live_columns = MaskedColumns ? min(ActiveTokens, columns - tok0) : ActiveTokens;
+    if (live_columns <= 0) return;
 
     const auto stage_activation = [&](int stage, int group_k0) {
         auto& x_shared = shared.staging.activations[stage];
@@ -102,7 +105,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 float v[8]      = {};
                 if (ok) {
                     const uint4 raw = load_vec<uint4>(
-                        x + static_cast<std::int64_t>(token) * kHidden + group_k0 + warp * 64 +
+                        x_tile + static_cast<std::int64_t>(token) * kHidden + group_k0 + warp * 64 +
                         k8 * 8);
                     const float2 a0 = bf16x2_bits_to_float2(raw.x);
                     const float2 a1 = bf16x2_bits_to_float2(raw.y);
@@ -129,13 +132,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 &x_shared[warp][token * kTileK + fp8_a16_shared_col_64(token, k8 * 8)];
             if constexpr (!MaskedColumns && (!kPadded || ActiveTokens == kTileTokens)) {
                 cp_async<16, kActivationCache>(destination,
-                                               x + static_cast<std::int64_t>(token) * kHidden +
+                                               x_tile + static_cast<std::int64_t>(token) * kHidden +
                                                    group_k0 + warp * kTileK + k8 * 8);
             } else {
                 const int source_token = token < live_columns ? token : 0;
                 cp_async_zfill<16, kActivationCache>(
                     destination,
-                    x + static_cast<std::int64_t>(source_token) * kHidden + group_k0 +
+                    x_tile + static_cast<std::int64_t>(source_token) * kHidden + group_k0 +
                         warp * kTileK + k8 * 8,
                     token < live_columns ? 16 : 0);
             }
@@ -372,20 +375,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
                 tile[(token0 + 1) * kRowsPerCta + gid + 8] = sum.w * bottom_scale;
             } else if constexpr (PairRows) {
                 if (token0 < live_columns) {
-                    output.store_pair(srow0 + gid, token0, sum.x * top_scale, sum.z * bottom_scale);
+                    output.store_pair(srow0 + gid, tok0 + token0, sum.x * top_scale, sum.z * bottom_scale);
                 }
                 if (token0 + 1 < live_columns) {
-                    output.store_pair(srow0 + gid, token0 + 1, sum.y * top_scale,
+                    output.store_pair(srow0 + gid, tok0 + token0 + 1, sum.y * top_scale,
                                       sum.w * bottom_scale);
                 }
             } else {
                 if (token0 < live_columns) {
-                    output.store(row0 + gid, token0, sum.x * top_scale);
-                    output.store(row0 + gid + 8, token0, sum.z * bottom_scale);
+                    output.store(row0 + gid, tok0 + token0, sum.x * top_scale);
+                    output.store(row0 + gid + 8, tok0 + token0, sum.z * bottom_scale);
                 }
                 if (token0 + 1 < live_columns) {
-                    output.store(row0 + gid, token0 + 1, sum.y * top_scale);
-                    output.store(row0 + gid + 8, token0 + 1, sum.w * bottom_scale);
+                    output.store(row0 + gid, tok0 + token0 + 1, sum.y * top_scale);
+                    output.store(row0 + gid + 8, tok0 + token0 + 1, sum.w * bottom_scale);
                 }
             }
         }
@@ -401,14 +404,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
         for (int i = 0; i < kPerThread; ++i) {
             const int e = tid + i * Schedule::kThreads;
             if (e < kTileElems && e / kRowsPerCta < live_columns) {
-                preloaded[i] = output.preload(row0 + e % kRowsPerCta, e / kRowsPerCta);
+                preloaded[i] = output.preload(row0 + e % kRowsPerCta, tok0 + e / kRowsPerCta);
             }
         }
 #pragma unroll
         for (int i = 0; i < kPerThread; ++i) {
             const int e = tid + i * Schedule::kThreads;
             if (e < kTileElems && e / kRowsPerCta < live_columns) {
-                output.store(row0 + e % kRowsPerCta, e / kRowsPerCta, tile[e], preloaded[i]);
+                output.store(row0 + e % kRowsPerCta, tok0 + e / kRowsPerCta, tile[e], preloaded[i]);
             }
         }
     }

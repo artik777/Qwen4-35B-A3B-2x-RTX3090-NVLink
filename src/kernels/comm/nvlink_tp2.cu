@@ -28,12 +28,30 @@ __device__ __forceinline__ std::uint32_t ld_acquire_sys_u32(const std::uint32_t*
     return val;
 }
 
-__device__ __forceinline__ float4 ld_nc_f4(const float* p) {
-    float4 v;
-    asm volatile("ld.global.nc.v4.f32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+__device__ __forceinline__ uint4 ld_nc_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
+}
+
+__device__ __forceinline__ uint4 ld_cg_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void unpack_bf16x8(uint4 v, float out[8]) {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
 }
 
 __global__ void tp2_begin_step_kernel(std::uint32_t* __restrict__ step_seq) {
@@ -57,7 +75,7 @@ __global__ void tp2_barrier_kernel(std::uint32_t* __restrict__ flags_self,
 // Grid = T CTAs (for T <= 32, all CTAs co-resident on 82-SM RTX 3090 -> zero deadlock).
 // Each CTA has 256 threads, each thread handles 8 channels (2 x float4 = 2048 total).
 __global__ void __launch_bounds__(256)
-tp2_fused_ar_gr_write_kernel(const float* __restrict__ ar_self, const float* __restrict__ ar_peer,
+tp2_fused_ar_gr_write_kernel(const __nv_bfloat16* __restrict__ ar_self, const __nv_bfloat16* __restrict__ ar_peer,
                              std::uint32_t* __restrict__ flags_self,
                              std::uint32_t* __restrict__ flags_peer,
                              const std::uint32_t* __restrict__ step_seq, int flag_idx,
@@ -81,15 +99,14 @@ tp2_fused_ar_gr_write_kernel(const float* __restrict__ ar_self, const float* __r
     const int tid = static_cast<int>(threadIdx.x);
     const int d0  = tid * 8;
 
-    const float* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
-    const float* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
-    const float4 a0 = *reinterpret_cast<const float4*>(ps);
-    const float4 a1 = *reinterpret_cast<const float4*>(ps + 4);
-    const float4 b0 = ld_nc_f4(pp);
-    const float4 b1 = ld_nc_f4(pp + 4);
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const __nv_bfloat16* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
+    float a[8], b[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(ps), a);
+    unpack_bf16x8(ld_nc_u4(pp), b);
 
-    const float y0 = a0.x + b0.x, y1 = a0.y + b0.y, y2 = a0.z + b0.z, y3 = a0.w + b0.w;
-    const float y4 = a1.x + b1.x, y5 = a1.y + b1.y, y6 = a1.z + b1.z, y7 = a1.w + b1.w;
+    const float y0 = a[0] + b[0], y1 = a[1] + b[1], y2 = a[2] + b[2], y3 = a[3] + b[3];
+    const float y4 = a[4] + b[4], y5 = a[5] + b[5], y6 = a[6] + b[6], y7 = a[7] + b[7];
 
     const float4 iv = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
@@ -118,8 +135,8 @@ tp2_fused_ar_gr_write_kernel(const float* __restrict__ ar_self, const float* __r
 // 1 CTA per token (256 threads = 8 warps), each thread holds all 4 streams x 8 channels = 32 floats
 // in registers -> ZERO re-read of X from VRAM!
 __global__ void __launch_bounds__(256)
-tp2_fused_ar_gr_write_norm_kernel(const float* __restrict__ ar_self,
-                                  const float* __restrict__ ar_peer,
+tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
+                                  const __nv_bfloat16* __restrict__ ar_peer,
                                   std::uint32_t* __restrict__ flags_self,
                                   std::uint32_t* __restrict__ flags_peer,
                                   const std::uint32_t* __restrict__ step_seq, int flag_idx,
@@ -142,9 +159,8 @@ tp2_fused_ar_gr_write_norm_kernel(const float* __restrict__ ar_self,
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
-    const float* ps   = ar_self + static_cast<std::size_t>(t) * kH + d0;
-    const float4 a0   = *reinterpret_cast<const float4*>(ps);
-    const float4 a1   = *reinterpret_cast<const float4*>(ps + 4);
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
     const float4 iv   = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
     float* xb         = X + static_cast<std::size_t>(t) * kWidth + d0;
@@ -166,12 +182,13 @@ tp2_fused_ar_gr_write_norm_kernel(const float* __restrict__ ar_self,
         __syncthreads();
     }
 
-    const float* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
-    const float4 b0 = ld_nc_f4(pp);
-    const float4 b1 = ld_nc_f4(pp + 4);
+    const __nv_bfloat16* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
+    float a[8], b[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(ld_nc_u4(pp), b);
 
-    const float y[8] = {a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w,
-                        a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w};
+    const float y[8] = {a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3],
+                        a[4] + b[4], a[5] + b[5], a[6] + b[6], a[7] + b[7]};
 
     float xv[4][8];
 #pragma unroll
@@ -257,7 +274,7 @@ tp2_fused_ar_gr_write_norm_kernel(const float* __restrict__ ar_self,
 }
 
 __global__ void __launch_bounds__(256)
-tp2_allreduce_f32_kernel(const float* __restrict__ ar_self, const float* __restrict__ ar_peer,
+tp2_allreduce_f32_kernel(const __nv_bfloat16* __restrict__ ar_self, const __nv_bfloat16* __restrict__ ar_peer,
                          std::uint32_t* __restrict__ flags_self,
                          std::uint32_t* __restrict__ flags_peer,
                          const std::uint32_t* __restrict__ step_seq, int flag_idx,
@@ -277,15 +294,14 @@ tp2_allreduce_f32_kernel(const float* __restrict__ ar_self, const float* __restr
     }
     const int t   = static_cast<int>(blockIdx.x);
     const int d0  = static_cast<int>(threadIdx.x) * 8;
-    const float* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
-    const float* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
-    const float4 a0 = *reinterpret_cast<const float4*>(ps);
-    const float4 a1 = *reinterpret_cast<const float4*>(ps + 4);
-    const float4 b0 = ld_nc_f4(pp);
-    const float4 b1 = ld_nc_f4(pp + 4);
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const __nv_bfloat16* pp = ar_peer + static_cast<std::size_t>(t) * kH + d0;
+    float a[8], b[8];
+    unpack_bf16x8(*reinterpret_cast<const uint4*>(ps), a);
+    unpack_bf16x8(ld_nc_u4(pp), b);
     float* dp = dst + static_cast<std::size_t>(t) * kH + d0;
-    *reinterpret_cast<float4*>(dp)     = make_float4(a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w);
-    *reinterpret_cast<float4*>(dp + 4) = make_float4(a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w);
+    *reinterpret_cast<float4*>(dp)     = make_float4(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]);
+    *reinterpret_cast<float4*>(dp + 4) = make_float4(a[4] + b[4], a[5] + b[5], a[6] + b[6], a[7] + b[7]);
 }
 
 __global__ void tp2_scatter_logits_half_kernel(const float* __restrict__ src,
@@ -374,7 +390,7 @@ Tp2Comm::Tp2Comm(int dev0, int dev1, int max_tokens) : max_tokens_(max_tokens) {
         ranks_[r].device      = devs[r];
         ranks_[r].peer_device = devs[1 - r];
         ranks_[r].max_tokens  = max_tokens;
-        const std::size_t ar_bytes = std::size_t(max_tokens) * kH * sizeof(float);
+        const std::size_t ar_bytes = std::size_t(max_tokens) * kH * sizeof(__nv_bfloat16);
         for (int s = 0; s < kTp2RingSlots; ++s) {
             CUDA_CHECK(cudaMalloc(&ranks_[r].ar_self[s], ar_bytes));
             CUDA_CHECK(cudaMemset(ranks_[r].ar_self[s], 0, ar_bytes));
@@ -678,7 +694,7 @@ __global__ __launch_bounds__(256) void tp2_sharded_argmax_keys_reduce_kernel(
 }
 
 __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
-    const float* __restrict__ ar_self, const float* __restrict__ ar_peer,
+    const __nv_bfloat16* __restrict__ ar_self, const __nv_bfloat16* __restrict__ ar_peer,
     std::uint32_t* __restrict__ flags_self, std::uint32_t* __restrict__ flags_peer,
     const std::uint32_t* __restrict__ step_seq, int flag_idx, int t_off,
     const float* __restrict__ inj_half, float* __restrict__ X_half, bool do_barrier) {
@@ -692,9 +708,8 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
-    const float* ps   = ar_self + static_cast<std::size_t>(ts) * kH + d0;
-    const float4 a0   = *reinterpret_cast<const float4*>(ps);
-    const float4 a1   = *reinterpret_cast<const float4*>(ps + 4);
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(ts) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
     const float4 iv   = *reinterpret_cast<const float4*>(inj_half + static_cast<std::size_t>(b) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
     float* xb         = X_half + static_cast<std::size_t>(b) * kWidth + d0;
@@ -709,11 +724,12 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
         __syncthreads();
     }
 
-    const float* pp = ar_peer + static_cast<std::size_t>(ts) * kH + d0;
-    const float4 b0 = ld_nc_f4(pp);
-    const float4 b1 = ld_nc_f4(pp + 4);
-    const float y[8] = {a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w,
-                        a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w};
+    const __nv_bfloat16* pp = ar_peer + static_cast<std::size_t>(ts) * kH + d0;
+    float a[8], b_v[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(ld_cg_u4(pp), b_v);
+    const float y[8] = {a[0] + b_v[0], a[1] + b_v[1], a[2] + b_v[2], a[3] + b_v[3],
+                        a[4] + b_v[4], a[5] + b_v[5], a[6] + b_v[6], a[7] + b_v[7]};
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
         float* xp = xb + s * kH;
@@ -739,7 +755,7 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_tp2(float a, float b, float c
 
 template <bool EmitA8>
 __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
-    const float* __restrict__ ar_self, const float* __restrict__ ar_peer,
+    const __nv_bfloat16* __restrict__ ar_self, const __nv_bfloat16* __restrict__ ar_peer,
     std::uint32_t* __restrict__ flags_self, std::uint32_t* __restrict__ flags_peer,
     const std::uint32_t* __restrict__ step_seq, int flag_idx, int t_off,
     const float* __restrict__ inj_half, float* __restrict__ X_half,
@@ -763,9 +779,8 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
-    const float* ps   = ar_self + static_cast<std::size_t>(ts) * kH + d0;
-    const float4 a0   = *reinterpret_cast<const float4*>(ps);
-    const float4 a1   = *reinterpret_cast<const float4*>(ps + 4);
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(ts) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
     const float4 iv   = *reinterpret_cast<const float4*>(inj_half + static_cast<std::size_t>(b) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
     float* xb         = X_half + static_cast<std::size_t>(b) * kWidth + d0;
@@ -787,11 +802,12 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
         __syncthreads();
     }
 
-    const float* pp = ar_peer + static_cast<std::size_t>(ts) * kH + d0;
-    const float4 b0 = ld_nc_f4(pp);
-    const float4 b1 = ld_nc_f4(pp + 4);
-    const float y[8] = {a0.x + b0.x, a0.y + b0.y, a0.z + b0.z, a0.w + b0.w,
-                        a1.x + b1.x, a1.y + b1.y, a1.z + b1.z, a1.w + b1.w};
+    const __nv_bfloat16* pp = ar_peer + static_cast<std::size_t>(ts) * kH + d0;
+    float a[8], b_v[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(ld_cg_u4(pp), b_v);
+    const float y[8] = {a[0] + b_v[0], a[1] + b_v[1], a[2] + b_v[2], a[3] + b_v[3],
+                        a[4] + b_v[4], a[5] + b_v[5], a[6] + b_v[6], a[7] + b_v[7]};
 
     float xv[4][8];
 #pragma unroll
@@ -939,10 +955,10 @@ void tp2_reduce_scatter_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
-    const float* a_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>(t_off) * kH)
-                                          : comm.ar_self[slot];
-    const float* b_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>((1 - comm.rank) * T_half) * kH)
-                                          : comm.ar_peer[slot];
+    const __nv_bfloat16* a_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>(t_off) * kH)
+                                                  : comm.ar_self[slot];
+    const __nv_bfloat16* b_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>((1 - comm.rank) * T_half) * kH)
+                                                  : comm.ar_peer[slot];
     const int eff_off  = local_peer_inbox ? 0 : t_off;
     if (a8_codes != nullptr && a8_scales != nullptr) {
         tp2_rs_gr_write_norm_kernel<true><<<static_cast<unsigned>(T_half), 256, 0, stream>>>(
@@ -968,10 +984,10 @@ void tp2_reduce_scatter_gr_write(const Tp2RankComm& comm, int ar_idx, int T,
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
-    const float* a_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>(t_off) * kH)
-                                          : comm.ar_self[slot];
-    const float* b_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>((1 - comm.rank) * T_half) * kH)
-                                          : comm.ar_peer[slot];
+    const __nv_bfloat16* a_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>(t_off) * kH)
+                                                  : comm.ar_self[slot];
+    const __nv_bfloat16* b_ptr = local_peer_inbox ? (comm.ar_self[slot] + static_cast<std::size_t>((1 - comm.rank) * T_half) * kH)
+                                                  : comm.ar_peer[slot];
     const int eff_off  = local_peer_inbox ? 0 : t_off;
     tp2_rs_gr_write_kernel<<<static_cast<unsigned>(T_half), 256, 0, stream>>>(
         a_ptr, b_ptr, comm.flags_self, comm.flags_peer, comm.step_seq,
@@ -988,6 +1004,19 @@ void tp2_allgather_x_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStrea
     const unsigned blocks  = static_cast<unsigned>(std::min<std::size_t>(256, (n_u4 + 255) / 256));
     tp2_copy_u4_p2p_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_u4);
     CUDA_CHECK(cudaGetLastError());
+    tp2_barrier(comm, flag_idx, stream);
+}
+
+void tp2_gather_x_last_row_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStream_t stream) {
+    if (comm.rank == 1) {
+        const std::size_t n_u4 = kWidth / 4;  // 2048 uint4 = 32 KB (one row)
+        const std::size_t off  = static_cast<std::size_t>(T - 1) * kWidth;
+        const auto* src        = reinterpret_cast<const uint4*>(comm.x_self + off);
+        auto* dst              = reinterpret_cast<uint4*>(comm.x_peer + off);
+        const unsigned blocks  = static_cast<unsigned>((n_u4 + 255) / 256);
+        tp2_copy_u4_p2p_kernel<<<blocks, 256, 0, stream>>>(src, dst, n_u4);
+        CUDA_CHECK(cudaGetLastError());
+    }
     tp2_barrier(comm, flag_idx, stream);
 }
 

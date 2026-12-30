@@ -257,7 +257,14 @@ SpecDecision SpeculationController::decide_batched(int kcap, int mtp_drafts_avai
       }
     }
   }
-  if ((dflash_mode || mode_ == SpeculationMode::DFlash) && best.source == SpecSource::Mtp) {
+  // In batched verify rounds the GPU always pays for the full B * W verify grid, so
+  // trimming an individual sequence below kcap replaces real drafts with dummy anchor padding
+  // for zero latency savings. Keep full kcap drafts unless QWENGINE_BATCH_SPEC_CONF=1.
+  static const bool batch_trim = [] {
+    const char* e = std::getenv("QWENGINE_BATCH_SPEC_CONF");
+    return e != nullptr && std::atoi(e) != 0;
+  }();
+  if (batch_trim && (dflash_mode || mode_ == SpeculationMode::DFlash) && best.source == SpecSource::Mtp) {
     best.k = trim_dflash_width_rule(best.k, mtp_conf, mtp_conf_expected);
     if (best.k == 0) best = {SpecSource::None, 0, 1.0 / step_latency(1)};
     else best.value = value(SpecSource::Mtp, best.k);

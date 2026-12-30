@@ -37,6 +37,15 @@ __device__ __forceinline__ uint2 load_relaxed_sys_u2(const void* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 load_relaxed_sys_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.relaxed.sys.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p)
+                 : "memory");
+    return v;
+}
+
 __device__ __forceinline__ std::uint32_t load_relaxed_sys_u32(const void* p) {
     std::uint32_t v;
     asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
@@ -64,6 +73,16 @@ __device__ __forceinline__ void wait_ple_ready(const std::uint32_t* ready_flag,
         }
     }
     __syncthreads();
+}
+
+__global__ void ple_wait_ready_kernel(const std::uint32_t* ready_flag,
+                                      const std::uint32_t* expected_seq) {
+    if (threadIdx.x == 0) {
+        const std::uint32_t want = *expected_seq;
+        while (static_cast<std::int32_t>(load_acquire_sys_u32(ready_flag) - want) < 0) {
+            __nanosleep(256);
+        }
+    }
 }
 
 inline constexpr int kInt4RowBytes      = 72;
@@ -105,37 +124,35 @@ __launch_bounds__(kDequantThreads) __global__
         *reinterpret_cast<const uint4*>(out);
 }
 
-// One CTA per token: 256 threads x 8 FP8 elements = 2048 BF16 outputs.
-__launch_bounds__(kDequantThreads) __global__
-    void ple_dequant_fp8_kernel(const std::uint8_t* rows, float scale, __nv_bfloat16* E,
-                                const std::uint32_t* ready_flag,
-                                const std::uint32_t* expected_seq) {
-    const bool async_wait = (ready_flag != nullptr && expected_seq != nullptr);
-    if (async_wait) {
-        pdl_wait();
-        wait_ple_ready(ready_flag, expected_seq);
-        pdl_trigger();
-    } else {
-        pdl_trigger();
-    }
+// One CTA per token: 128 threads x 16 FP8 elements (16B vectorized PCIe loads) = 2048 BF16 outputs.
+__launch_bounds__(128) __global__
+    void ple_dequant_fp8_kernel(const std::uint8_t* rows, float scale, __nv_bfloat16* E) {
+    pdl_trigger();
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const std::uint8_t* src = rows + static_cast<std::int64_t>(t) * kTokenRawBytes + tid * 8;
-    const uint2 q           = load_relaxed_sys_u2(src);
-    if (!async_wait) pdl_wait();
+    const std::uint8_t* src = rows + static_cast<std::int64_t>(t) * kTokenRawBytes + tid * 16;
+    const uint4 q           = load_relaxed_sys_u4(src);
+    pdl_wait();
 
-    const std::uint32_t words[2] = {q.x, q.y};
-    __align__(16) __nv_bfloat16 out[8];
+    const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    __align__(16) __nv_bfloat16 out0[8];
+    __align__(16) __nv_bfloat16 out1[8];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const float4 f = float4_from_e4m3x4(words[i]);
-        out[4 * i + 0] = __float2bfloat16_rn(f.x * scale);
-        out[4 * i + 1] = __float2bfloat16_rn(f.y * scale);
-        out[4 * i + 2] = __float2bfloat16_rn(f.z * scale);
-        out[4 * i + 3] = __float2bfloat16_rn(f.w * scale);
+        const float4 f0 = float4_from_e4m3x4(words[i]);
+        out0[4 * i + 0] = __float2bfloat16_rn(f0.x * scale);
+        out0[4 * i + 1] = __float2bfloat16_rn(f0.y * scale);
+        out0[4 * i + 2] = __float2bfloat16_rn(f0.z * scale);
+        out0[4 * i + 3] = __float2bfloat16_rn(f0.w * scale);
+        const float4 f1 = float4_from_e4m3x4(words[i + 2]);
+        out1[4 * i + 0] = __float2bfloat16_rn(f1.x * scale);
+        out1[4 * i + 1] = __float2bfloat16_rn(f1.y * scale);
+        out1[4 * i + 2] = __float2bfloat16_rn(f1.z * scale);
+        out1[4 * i + 3] = __float2bfloat16_rn(f1.w * scale);
     }
-    *reinterpret_cast<uint4*>(E + static_cast<std::int64_t>(t) * kHidden + tid * 8) =
-        *reinterpret_cast<const uint4*>(out);
+    auto* dst = E + static_cast<std::int64_t>(t) * kHidden + tid * 16;
+    *reinterpret_cast<uint4*>(dst)     = *reinterpret_cast<const uint4*>(out0);
+    *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(out1);
 }
 
 // One CTA per token: 256 threads = 16 heads x 16 threads/head (each thread loads 8 FP8 bytes =
@@ -143,11 +160,12 @@ __launch_bounds__(kDequantThreads) __global__
 __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel(
     PleDeviceTable table, const std::int32_t* __restrict__ tokens,
     const std::int32_t* __restrict__ history_dev, std::int32_t prev1_host, std::int32_t prev2_host,
-    __nv_bfloat16* __restrict__ E) {
+    const std::int8_t* __restrict__ tree_parent, __nv_bfloat16* __restrict__ E) {
     pdl_wait();
     pdl_trigger();
     tokens = pdl_coherent(tokens);
     if (history_dev != nullptr) { history_dev = pdl_coherent(history_dev); }
+    if (tree_parent != nullptr) { tree_parent = pdl_coherent(tree_parent); }
 
     const int t    = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
@@ -157,9 +175,15 @@ __launch_bounds__(kDequantThreads) __global__ void ple_gather_dequant_fp8_kernel
     const std::int32_t p1 = history_dev != nullptr ? history_dev[0] : prev1_host;
     const std::int32_t p2 = history_dev != nullptr ? history_dev[1] : prev2_host;
 
-    const std::int32_t x0     = tokens[t];
-    const std::int32_t h1     = (t == 0) ? p1 : tokens[t - 1];
-    const std::int32_t h2_raw = (t == 0) ? p2 : (t == 1 ? p1 : tokens[t - 2]);
+    const std::int32_t x0 = tokens[t];
+    int p1_idx = t - 1;
+    int p2_idx = t - 2;
+    if (tree_parent != nullptr) {
+        p1_idx = (t == 0) ? -1 : static_cast<int>(tree_parent[t]);
+        p2_idx = (p1_idx <= 0) ? (p1_idx - 1) : static_cast<int>(tree_parent[p1_idx]);
+    }
+    const std::int32_t h1     = (p1_idx < 0) ? p1 : tokens[p1_idx];
+    const std::int32_t h2_raw = (p1_idx < 0) ? p2 : (p2_idx < 0 ? p1 : tokens[p2_idx]);
     const std::int32_t h2     = (h1 == table.eos) ? table.eos : h2_raw;
 
     const std::int64_t mixed2 = (static_cast<std::int64_t>(x0) * table.multipliers[0]) ^
@@ -318,12 +342,18 @@ template <bool Streaming>
 __launch_bounds__(kConvThreads) __global__
     void ple_conv_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
                          const __nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-                         const float* gate_sig, std::int32_t T) {
+                         const float* gate_sig, std::int32_t T,
+                         const std::int8_t* __restrict__ tree_parent,
+                         const std::int8_t* __restrict__ tree_depth) {
     pdl_wait();
     pdl_trigger();
     V        = pdl_coherent(V);
     c_record = pdl_coherent(c_record);
     gate_sig = pdl_coherent(gate_sig);
+    if (tree_parent != nullptr) {
+        tree_parent = pdl_coherent(tree_parent);
+        tree_depth  = pdl_coherent(tree_depth);
+    }
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<std::int64_t>(T) * kConvQuadsPerTok) { return; }
     const int t    = static_cast<int>(idx / kConvQuadsPerTok);
@@ -341,13 +371,30 @@ __launch_bounds__(kConvThreads) __global__
     bf16x4_to_float(v_raw, v);
 
     float taps[dims::kPleConvTaps][4];
+    if (tree_parent == nullptr) {
 #pragma unroll
-    for (int j = 0; j < dims::kPleConvTaps; ++j) {
-        const int p              = t - kPleConvState + j * dims::kPleConvDilation;
-        const __nv_bfloat16* src = p >= 0
-                                       ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
-                                       : conv_state + (kPleConvState + p) * kStreamHidden;
-        bf16x4_to_float(*reinterpret_cast<const uint2*>(src + ch0), taps[j]);
+        for (int j = 0; j < dims::kPleConvTaps; ++j) {
+            const int p              = t - kPleConvState + j * dims::kPleConvDilation;
+            const __nv_bfloat16* src = p >= 0
+                                           ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
+                                           : conv_state + (kPleConvState + p) * kStreamHidden;
+            bf16x4_to_float(*reinterpret_cast<const uint2*>(src + ch0), taps[j]);
+        }
+    } else {
+        const int d = static_cast<int>(tree_depth[t]);
+#pragma unroll
+        for (int j = 0; j < dims::kPleConvTaps; ++j) {
+            const int lag = kPleConvState - j * dims::kPleConvDilation;  // 9, 6, 3, 0
+            const __nv_bfloat16* src;
+            if (d >= lag) {
+                int u = t;
+                for (int step = 0; step < lag; ++step) u = static_cast<int>(tree_parent[u]);
+                src = c_record + static_cast<std::int64_t>(u) * kStreamHidden;
+            } else {
+                src = conv_state + (kPleConvState + d - lag) * kStreamHidden;
+            }
+            bf16x4_to_float(*reinterpret_cast<const uint2*>(src + ch0), taps[j]);
+        }
     }
 
     float* x_ptr = X + static_cast<std::int64_t>(t) * kStreamHidden + ch0;
@@ -384,11 +431,13 @@ __launch_bounds__(kConvThreads) __global__
 template <bool kDeviceCount>
 __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
                                 const std::int32_t* n_commit, std::int32_t n_scalar,
-                                std::int32_t max_commit) {
+                                std::int32_t max_commit,
+                                const std::int8_t* __restrict__ win_nodes) {
     pdl_wait();
     pdl_trigger();
     c_record = pdl_coherent(c_record);
     if constexpr (kDeviceCount) n_commit = pdl_coherent(n_commit);
+    if (win_nodes != nullptr) win_nodes = pdl_coherent(win_nodes);
     const int chunk = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (chunk >= kChunksPerToken) { return; }
     int n = kDeviceCount ? *n_commit : n_scalar;
@@ -397,13 +446,16 @@ __global__ void ple_fold_kernel(__nv_bfloat16* conv_state, const __nv_bfloat16* 
     const int ch0 = chunk * 8;
 #pragma unroll
     for (int i = 0; i < kPleConvState; ++i) {
-        const int j     = n + i;
-        const uint4 val = j < kPleConvState
-                              ? *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0)
-                              : *reinterpret_cast<const uint4*>(
-                                    c_record + static_cast<std::int64_t>(j - kPleConvState) *
-                                                   kStreamHidden +
-                                    ch0);
+        const int j = n + i;
+        uint4 val;
+        if (j < kPleConvState) {
+            val = *reinterpret_cast<const uint4*>(conv_state + j * kStreamHidden + ch0);
+        } else {
+            const int src_col = win_nodes != nullptr ? static_cast<int>(win_nodes[j - kPleConvState])
+                                                     : (j - kPleConvState);
+            val = *reinterpret_cast<const uint4*>(
+                c_record + static_cast<std::int64_t>(src_col) * kStreamHidden + ch0);
+        }
         *reinterpret_cast<uint4*>(conv_state + i * kStreamHidden + ch0) = val;
     }
 }
@@ -420,9 +472,12 @@ void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, _
         reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
         throw std::invalid_argument("ple_dequant: rows and E must be 16-byte aligned");
     }
+    if (ready_flag != nullptr && expected_seq != nullptr) {
+        ple_wait_ready_kernel<<<1, 1, 0, stream>>>(ready_flag, expected_seq);
+        CUDA_CHECK(cudaGetLastError());
+    }
     CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
-                          dim3(kDequantThreads), 0, stream, rows, weight_scale, E, ready_flag,
-                          expected_seq));
+                          dim3(128), 0, stream, rows, weight_scale, E));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -442,7 +497,8 @@ void ple_dequant_int4(const std::uint8_t* rows, std::int32_t T, float weight_sca
 
 void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
                         const std::int32_t* history_dev, std::int32_t prev1_host,
-                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream) {
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream,
+                        const std::int8_t* tree_parent) {
     if (T == 0) { return; }
     if (table.data == nullptr || tokens == nullptr || E == nullptr) {
         throw std::invalid_argument("ple_gather_dequant: null table, tokens, or E");
@@ -453,7 +509,7 @@ void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens,
     }
     CUDA_CHECK(pdl_launch(ple_gather_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
                           dim3(kDequantThreads), 0, stream, table, tokens, history_dev, prev1_host,
-                          prev2_host, E));
+                          prev2_host, tree_parent, E));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -464,7 +520,8 @@ std::size_t ple_mix_workspace_bytes(std::int32_t T) {
 void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
-             cudaStream_t stream) {
+             cudaStream_t stream, const std::int8_t* tree_parent,
+             const std::int8_t* tree_depth) {
     if (T == 0) { return; }
     if (T < 0 || T > 65535) { throw std::invalid_argument("ple_mix: T must be in [0, 65535]"); }
     if (!commit_state && T > dims::kMaxStepTokens) {
@@ -481,25 +538,30 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
     const dim3 conv_grid(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads)));
     if (T > 16) {
         CUDA_CHECK(pdl_launch(ple_conv_kernel<true>, conv_grid, dim3(kConvThreads), 0, stream, X, V,
-                              w.conv_weight, conv_state, c_record, gate_sig, T));
+                              w.conv_weight, conv_state, c_record, gate_sig, T,
+                              static_cast<const std::int8_t*>(nullptr),
+                              static_cast<const std::int8_t*>(nullptr)));
     } else {
         CUDA_CHECK(pdl_launch(ple_conv_kernel<false>, conv_grid, dim3(kConvThreads), 0, stream, X, V,
-                              w.conv_weight, conv_state, c_record, gate_sig, T));
+                              w.conv_weight, conv_state, c_record, gate_sig, T, tree_parent,
+                              tree_depth));
     }
     CUDA_CHECK(cudaGetLastError());
     if (commit_state) {
         CUDA_CHECK(pdl_launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                               dim3(kFoldThreads), 0, stream, conv_state, c_record,
-                              static_cast<const std::int32_t*>(nullptr), T, T));
+                              static_cast<const std::int32_t*>(nullptr), T, T,
+                              static_cast<const std::int8_t*>(nullptr)));
         CUDA_CHECK(cudaGetLastError());
     }
 }
 
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream) {
+              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
+              const std::int8_t* win_nodes) {
     CUDA_CHECK(pdl_launch(ple_fold_kernel<true>, dim3(div_up(kChunksPerToken, kFoldThreads)),
                           dim3(kFoldThreads), 0, stream, conv_state, c_record, n_commit, 0,
-                          max_commit));
+                          max_commit, win_nodes));
     CUDA_CHECK(cudaGetLastError());
 }
 

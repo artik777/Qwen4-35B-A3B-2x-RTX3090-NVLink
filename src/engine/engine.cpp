@@ -61,7 +61,7 @@ std::uint64_t ns_between(Clock::time_point a, Clock::time_point b) {
 }
 
 constexpr int kMaxLookupDrafts  = engine::SpeculationController::kMaxLookupDrafts;
-constexpr int kMaxPositionStats = kMaxLookupDrafts;
+constexpr int kMaxPositionStats = model::kStepMaxTokens - 1;
 
 struct Event {
     enum class Kind : std::uint8_t { Start, Progress, Timing, Delta } kind = Kind::Delta;
@@ -137,7 +137,7 @@ std::array<int, model::kBatchMaxRows + 1> batch_verify_widths() {
     }
     for (int b = 2; b <= model::kBatchMaxRows; ++b) {
         w[std::size_t(b)] = std::clamp(w[std::size_t(b)], 1,
-                                       std::min<int>(model::kStepMaxTokens,
+                                       std::min<int>(kernels::kMaxBatchWidth,
                                                      model::BatchRunner::kMaxVerifyRows / b));
     }
     return w;
@@ -571,6 +571,8 @@ private:
     // round of B requests (anchor + up to W - 1 drafts each); 1 = plain batched decode.
     bool batch_verify_ = false;
     std::array<int, model::kBatchMaxRows + 1> batch_width_{};
+    float batch_tok_ema_ = 3.6f;
+    bool batch_w_low_    = false;
     std::unique_ptr<engine::SpeculationController> controller_;
     using VisionSpan = engine::VisionSpan;
     struct SlotContext {
@@ -1536,20 +1538,21 @@ void Engine::Impl::process(RequestState& rq) {
                 publish(session.commit_preview());
                 break;
             }
-            const int kmax = std::max(
-                0, std::min({kMaxLookupDrafts, static_cast<int>(model_remaining) - 1,
+            const int kmax_step = std::max(
+                0, std::min({model::kStepMaxTokens - 1, static_cast<int>(model_remaining) - 1,
                              capacity - pos - 1}));
+            const int kmax_look = std::min(kmax_step, kMaxLookupDrafts);
 
             std::array<TokenId, kMaxLookupDrafts> look{};
             int look_n   = 0;
             float look_p = 0.0F;
-            if (lookup_enabled && kmax > 0) {
+            if (lookup_enabled && kmax_look > 0) {
                 look_n = static_cast<int>(lookup_.propose(
-                    seq_, std::span<TokenId>(look.data(), std::size_t(kmax))));
+                    seq_, std::span<TokenId>(look.data(), std::size_t(kmax_look))));
                 if (look_n > 0) look_p = std::exp(lookup_.log_probability());
             }
             const engine::SpecDecision choice =
-                controller_->decide(std::min(mtp_available, kmax), look_n, look_p, 0,
+                controller_->decide(std::min(mtp_available, kmax_step), look_n, look_p, 0,
                                     std::span<const float>(mtp_conf.data(), std::size_t(mtp_available)),
                                     std::span<const float>(mtp_conf_expected.data(),
                                                            std::size_t(mtp_available)));
@@ -2565,20 +2568,21 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
         return true;
     }
 
-    const int kmax = std::max(
-        0, std::min({kMaxLookupDrafts, static_cast<int>(model_remaining) - 1,
+    const int kmax_step = std::max(
+        0, std::min({model::kStepMaxTokens - 1, static_cast<int>(model_remaining) - 1,
                      ar.capacity - pos - 1}));
+    const int kmax_look = std::min(kmax_step, kMaxLookupDrafts);
 
     std::array<TokenId, kMaxLookupDrafts> look{};
     int look_n   = 0;
     float look_p = 0.0F;
-    if (ar.lookup_enabled && kmax > 0) {
+    if (ar.lookup_enabled && kmax_look > 0) {
         look_n = static_cast<int>(
-            propose_lookup(ar, sc.seq, std::span<TokenId>(look.data(), std::size_t(kmax))));
+            propose_lookup(ar, sc.seq, std::span<TokenId>(look.data(), std::size_t(kmax_look))));
         if (look_n > 0) look_p = std::exp(lookup_.log_probability());
     }
     const engine::SpecDecision choice = ctrl.decide(
-        std::min(ar.mtp_available, kmax), look_n, look_p, 0,
+        std::min(ar.mtp_available, kmax_step), look_n, look_p, 0,
         std::span<const float>(ar.mtp_conf.data(), std::size_t(ar.mtp_available)),
         std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)));
     ar.record_timed(ctrl);
@@ -2662,6 +2666,13 @@ bool Engine::Impl::batch_ready(ActiveRequest& ar) {
 void Engine::Impl::step_decode_batch(std::span<ActiveRequest* const> members) {
     const std::size_t B = members.size();
     int wmax            = batch_verify_ ? batch_width_[B] : 1;
+    static const bool adaptive_w = [] {
+        const char* v = std::getenv("QWENGINE_ADAPTIVE_BATCH_W");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (adaptive_w && B >= 17 && wmax >= 6 && batch_w_low_) {
+        wmax = 4;
+    }
     if (wmax > 1) {
         // Every row of a verify step needs room: p0 + W + 1 <= max_context.
         for (ActiveRequest* ar : members) {
@@ -2878,6 +2889,17 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         }
         bstats_.last_end = t_end;
     }
+    if (B >= 17 && r.W >= 4) {
+        std::uint64_t sum_tok = 0;
+        for (std::size_t b = 0; b < B; ++b) sum_tok += std::uint64_t(r.results[b].count);
+        const float mean_tok = float(sum_tok) / float(B);
+        batch_tok_ema_       = 0.80f * batch_tok_ema_ + 0.20f * mean_tok;
+        if (!batch_w_low_ && batch_tok_ema_ < 2.25f) {
+            batch_w_low_ = true;
+        } else if (batch_w_low_ && batch_tok_ema_ > 2.55f) {
+            batch_w_low_ = false;
+        }
+    }
 
     for (std::size_t b = 0; b < B; ++b) {
         ActiveRequest& ar = *members[b];
@@ -3058,6 +3080,23 @@ void Engine::Impl::run_concurrent() {
                     }
                     cv.wait(lock, [this] { return stopping || !queue.empty(); });
                     if (stopping) return false;
+                    // Micro-coalesce concurrent burst arrivals (0.5ms silence / 4ms cap) so C4..C32
+                    // enter batch_prefill_round in lockstep instead of staggering into serial prefill.
+                    if (batch_verify_ && max_batch_ > 1 && queue.size() < max_act) {
+                        const auto coalesce_deadline =
+                            std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+                        while (!stopping && queue.size() < max_act) {
+                            const std::size_t prev_q = queue.size();
+                            const auto now           = std::chrono::steady_clock::now();
+                            if (now >= coalesce_deadline) break;
+                            const auto wait_until =
+                                std::min(coalesce_deadline, now + std::chrono::microseconds(600));
+                            cv.wait_until(lock, wait_until,
+                                          [&] { return stopping || queue.size() > prev_q; });
+                            if (queue.size() == prev_q) break;
+                        }
+                        if (stopping) return false;
+                    }
                 }
                 if (stopping || active_list.size() >= max_act || queue.empty()) break;
                 std::size_t active_norm  = 0;
@@ -3245,7 +3284,10 @@ void Engine::Impl::run_concurrent() {
                 for (ActiveRequest* ar : pf_chunk) {
                     max_rem = std::max(max_rem, (ar->n - 1) - ar->prefill_pos);
                 }
-                const int32_t w_cap = std::min<int32_t>(model::kStepMaxTokens,
+                // W=8 batched prefill takes ceil(max_rem / W) full-model weight passes vs B passes
+                // of chunked forward_prefill (~2.5x faster/token). Only batch-prefill short prompts.
+                if (max_rem > B * 6) return false;
+                const int32_t w_cap = std::min<int32_t>(kernels::kMaxBatchWidth,
                                                         model::BatchRunner::kMaxVerifyRows / B);
                 const int32_t W = std::clamp(max_rem, 2, std::max<int32_t>(2, w_cap));
                 std::vector<model::BatchPrefillEntry> entries(static_cast<std::size_t>(B));

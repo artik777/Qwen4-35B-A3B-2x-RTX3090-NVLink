@@ -108,9 +108,11 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
-                          std::int32_t batch, const GdnFusedGate* fused_gate) {
+                          std::int32_t batch, const GdnFusedGate* fused_gate,
+                          const std::int8_t* tree_parent, const std::int8_t* tree_depth,
+                          const std::uint16_t* tree_branch_mask) {
     constexpr const char* kOp = "gdn_recurrent_record";
-    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    require(tokens >= 1 && tokens <= gdn::kBankStride, kOp, "tokens must be 1..16");
     require(batch >= 1 && batch <= records.slots, kOp, "batch out of range");
     require_records(records, kOp);
     StagedParams p =
@@ -120,6 +122,19 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
     p.gate_record  = reinterpret_cast<uint2*>(records.gate);
     p.pending      = records.pending;
     const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(batch), gdn::kStateTiles);
+    if (tree_parent != nullptr) {
+        require(batch == 1 && tree_depth != nullptr && tree_branch_mask != nullptr, kOp,
+                "tree mode requires batch == 1 and tree_depth/branch_mask");
+        p.tree_parent      = tree_parent;
+        p.tree_depth       = tree_depth;
+        p.tree_branch_mask = tree_branch_mask;
+        if (fused_gate != nullptr) {
+            CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<true>, grid, kBlock, 0, stream, p));
+        } else {
+            CUDA_CHECK(pdl_launch(gdn::gdn_staged_record_tree_kernel<false>, grid, kBlock, 0, stream, p));
+        }
+        return;
+    }
     if (fused_gate != nullptr) {
         CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Record, true>, grid, kBlock, 0,
                               stream, p));
@@ -136,7 +151,7 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
     require_pool(pool, 0, control, kOp);
     require(aligned(pool.conv, 16), kOp, "invalid conv state pool");
     require_records(records, kOp);
-    require(width >= 1 && width <= gdn_dims::kMaxRecordWidth, kOp, "width must be 1..16");
+    require(width >= 1 && width <= gdn::kBankStride, kOp, "width must be 1..16");
     require(ctas >= 0, kOp, "ctas must be non-negative");
     require(layer_begin >= 0 && layer_begin <= layer_end && layer_end <= gdn_dims::kLayers, kOp,
             "invalid layer range");
@@ -238,13 +253,13 @@ StagedParams batched_params(const __nv_bfloat16* conv_out, const float* g, const
 // grid (32 value heads, B, 8 state tiles) like gdn_staged_kernel; `base` holds the B*W-row
 // tensors and base.width = W.
 template <StagedMode Mode, bool FusedGate>
-__global__ void __launch_bounds__(kWarpSize* gdn::kNumWarps, 4)
+__global__ void __launch_bounds__(kWarpSize* gdn::kNumWarps, 8)
     gdn_staged_batched_kernel(const __grid_constant__ StagedParams base,
                               const GdnSlotView* __restrict__ views,
                               const BatchSeq* __restrict__ seqs) {
     static_assert(Mode != StagedMode::Fold);
-    const int b             = static_cast<int>(blockIdx.y);
-    const int tile          = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
+    const int b             = static_cast<int>(blockIdx.z);
+    const int tile          = static_cast<int>(blockIdx.x * gdn::kValueHeadCount + blockIdx.y);
     const std::int64_t row0 = static_cast<std::int64_t>(b) * base.width;
     if (pdl_load_settled(&seqs[b].valid) <= 0) {
         // Padding entry: zero this CTA's core rows (one value head, one 16-row state tile).
@@ -280,7 +295,7 @@ __global__ void __launch_bounds__(kWarpSize* gdn::kNumWarps, 4)
     if constexpr (Mode == StagedMode::Decode) {
         gdn::staged_decode_fast<FusedGate>(p, tile, 0);
     } else {
-        gdn::staged_record_fast<FusedGate>(p, tile, 0);
+        gdn::staged_record_fast<FusedGate, false, 8, true>(p, tile, 0);
     }
 }
 
@@ -301,6 +316,8 @@ __global__ void gdn_pending_record_batched_kernel(const GdnSlotView* __restrict_
     const std::int32_t c = pdl_coherent(commit)[static_cast<std::int64_t>(b) * commit_stride];
     pending->commit      = min(max(c, 0), gdn::kBankStride);
     pending->bank        = write_bank;
+    pending->col_map_lo  = kGdnIdentityColMapLo;
+    pending->col_map_hi  = kGdnIdentityColMapHi;
 }
 
 __global__ void gdn_pending_clear_batched_kernel(const GdnSlotView* __restrict__ views,
@@ -315,7 +332,7 @@ __global__ void gdn_pending_clear_batched_kernel(const GdnSlotView* __restrict__
 template <StagedMode Mode>
 void launch_staged_batched(const StagedParams& p, const GdnSlotView* views, const BatchSeq* seqs,
                            std::int32_t B, bool fused, cudaStream_t stream) {
-    const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(B), gdn::kStateTiles);
+    const dim3 grid(gdn::kStateTiles, gdn::kValueHeadCount, static_cast<unsigned>(B));
     if (fused) {
         CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, true>, grid, kBlock, 0, stream, p,
                               views, seqs));

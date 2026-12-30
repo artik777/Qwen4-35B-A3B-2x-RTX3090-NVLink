@@ -24,8 +24,8 @@ struct Tp2RankComm {
     int device             = 0;
     int peer_device        = 1;
     int max_tokens         = 0;
-    float* ar_self[kTp2RingSlots]{};
-    float* ar_peer[kTp2RingSlots]{};
+    __nv_bfloat16* ar_self[kTp2RingSlots]{};
+    __nv_bfloat16* ar_peer[kTp2RingSlots]{};
     std::uint32_t* flags_self = nullptr;  // [kTp2MaxFlags] on self GPU
     std::uint32_t* flags_peer = nullptr;  // [kTp2MaxFlags] on peer GPU
     std::uint32_t* step_seq   = nullptr;  // [1] monotonic step counter on self GPU
@@ -38,8 +38,11 @@ struct Tp2RankComm {
     float* x_self             = nullptr;  // ws.X on self GPU (for SP-GR exit AllGather)
     float* x_peer             = nullptr;  // ws.X on peer GPU
 
-    [[nodiscard]] float* partial_buf(int slot) const noexcept {
+    [[nodiscard]] __nv_bfloat16* partial_buf(int slot) const noexcept {
         return ar_self[slot & (kTp2RingSlots - 1)];
+    }
+    [[nodiscard]] __nv_bfloat16* peer_partial_buf(int slot) const noexcept {
+        return ar_peer[slot & (kTp2RingSlots - 1)];
     }
 };
 
@@ -132,5 +135,8 @@ void tp2_reduce_scatter_gr_write(const Tp2RankComm& comm, int ar_idx, int T,
 
 // 4. AllGather ws.X [T, 8192] FP32 across ranks at the end of SP-GR.
 void tp2_allgather_x_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStream_t stream);
+
+// 5. Gather only the last row (T - 1) of ws.X [1, 8192] FP32 from Rank 1 to Rank 0 (32 KB vs 67 MB).
+void tp2_gather_x_last_row_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

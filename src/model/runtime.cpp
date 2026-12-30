@@ -758,9 +758,18 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     }
     std::size_t done = 0;
     bool ple_ready   = false;
+    auto calc_chunk = [&](std::size_t off) -> int32_t {
+        int32_t len = int32_t(
+            std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - off));
+        // Keep large TP2 prefill chunks even so Sequence-Parallel GR (SP_GR) stays active;
+        // any odd tail token runs as a 1-token final step (~2 ms vs ~65 ms lost without SP_GR).
+        if (tp2_worker_ != nullptr && hooks == nullptr && len >= 129 && (len & 1) != 0) {
+            len -= 1;
+        }
+        return len;
+    };
     while (done < tokens.size()) {
-        int32_t T =
-            int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
+        int32_t T = calc_chunk(done);
         // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
         if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
         const bool last     = done + std::size_t(T) == tokens.size();
@@ -774,12 +783,11 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         int32_t next_ple_T          = 0;
         if (!last && tp2_worker_ != nullptr && !ple_in_vram() && hooks == nullptr) {
             const std::size_t next_done = done + std::size_t(T);
-            next_ple_T = int32_t(
-                std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - next_done));
-            next_ple_tok = tokens.data() + next_done;
+            next_ple_T                  = calc_chunk(next_done);
+            next_ple_tok                = tokens.data() + next_done;
         }
         prefill_chunk(tokens.data() + done, T, has_next, next, hooks, skip_swa, vision, ple_ready,
-                      next_ple_tok, next_ple_T);
+                      next_ple_tok, next_ple_T, last);
         ple_ready = (next_ple_tok != nullptr);
         done += std::size_t(T);
     }
@@ -795,7 +803,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                                  const PrefillHooks* hooks, bool skip_swa,
                                  const VisionPrefillInput* vision, bool ple_pregathered,
-                                 const int32_t* next_ple_tokens, int32_t next_ple_T) {
+                                 const int32_t* next_ple_tokens, int32_t next_ple_T,
+                                 bool is_last) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
     if (p0 > 0) {
@@ -941,6 +950,10 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         pa.on_logits_rows  = (hooks && hooks->on_logits) ? T : 0;
         pa.logit_rows_step = options_.logit_rows;
         pa.skip_swa        = skip_swa;
+        const bool need_all_x = pa.need_final_mix || options_.mtp;
+        io.x_gather        = need_all_x ? XGatherMode::AllRows
+                                        : (is_last ? XGatherMode::LastRowOnly : XGatherMode::None);
+        pa.x_gather        = static_cast<uint8_t>(io.x_gather);
         tp2_worker_->begin_prefill_chunk(pa);
     }
     forward_->embed(io, stream_);

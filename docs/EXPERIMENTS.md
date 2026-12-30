@@ -34,3 +34,20 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 | **Fused 1-kernel `tp2_copy_u4_p2p_barrier_kernel` (per-CTA `__threadfence_system()`)** | Regressed `T=4096` warm prefill `+13.1 ms` and C32 Mixed `-324 tok/s` | Per-CTA system memory fences serialized NVLink stores; kept clean `tp2_copy_u4_p2p_kernel` + single-CTA `tp2_barrier` |
 | **`QWENGINE_FUSED_ROUTER=1` (`moe_router_and_route_decode`)** | Regressed `T=8` CUDA-graph `+279 us` (`6,709 → 6,988 us`) | Kept unfused router GEMV + `moe_route_decode` with aux-stream overlap |
 | **`launch_fp8_a16_narrow` `64×96` tiles on `N=512`** | Only 8 N-tiles underfilled 82 SMs on `512×2048` | Restricted `64×64` batched upgrade strictly to `Geometry::kOutputRows >= 2048` |
+
+## v2.0.0 Waves (Waves 12–30B)
+
+| Wave | Optimization | Measured Result (`250 W/card`, 2× RTX 3090 NVLink) | Verification |
+|---|---|---|---|
+| **Waves 12–28** | BF16 NVLink partial exchange (halved AR bandwidth), `W=16` foundation (chained DFlash opt-in `QWENGINE_CHAIN_TAU=0`), prefill aux-stream disjoint 32 MiB workspace slice, QSA/MoE prefill tuning & `bench_5pillar.py` DeepSeek-style protocol (`Code / Prose / Structured`) | `pp4096 = 14,411 ± 655 tok/s`; `C32-Code` diverse `3,284.7 tok/s`, Structured `4,307 tok/s` | `test_nvlink_tp2` `0.00e+00`, HumanEval-164 `152/164` |
+| **Wave 29** | Full lossless DFS Tree Verify engine across GDN (`GdnPendingFold` `col_map_lo/hi`, 3-slot SMEM checkpoint stack), PLE (dilation-3 ancestor walk), QSA (ancestor-only KeyList + fused in-place KV compaction on both ranks), and DFlash-2 (`QWENGINE_TREE_MODE=1` opt-in; default `0`) | Same-Width Stage-1 Tree (`W=6`): `+5.2%` on Prose (`280.1 → 294.6`), `+2.4%` on Structured (`496.3 → 508.0`) | `lin8` vs `tree1` `100.000%` character-exact |
+| **Wave 30A** | Guarded Hopper-only `pdl_load_settled` / `pdl_coherent` in `src/kernels/common/pdl.cuh` with `#if __CUDA_ARCH__ >= 900` (restored L1 caching and `nvcc` warp-uniformity across all `sm_86` kernels) + **Hybrid `NVFP4/FP8` DFlash-2 (`QWENGINE_DFLASH_FP4=2`)**: NVFP4 for single-stream C1 + FP8 for batched C4–C32 | `-665 us/step` across all C1 decode kernels (`fp8_a16`, `moe_up`, `moe_down`, `tp2_fused_ar`, `gdn`); `coding-turn1` **`1,070.7 ± 37.2 tok/s`** (`+7–10%` on C1 Code/Structured AND `+7–10%` on C4–C32) | `test_ple_and_kernels` PASS, `test_nvlink_tp2` `0.00e+00` |
+| **Wave 30B** | 8-CTA/SM `gdn_staged_batched_kernel` (`MaxTokens=8`, `4.5 KB` SMEM, `REG:64/STACK:0/LOCAL:0`, `.cs` streaming stores, `query_raw` overlap, coalesced `uint2` output) + `tp2_allgather_x_f32` skip (`32 KB` last-row gather / zero on intermediate chunks) + Direct P2P NVLink scatter (`T ≤ 512`, L2-coherent `ld_cg_u4` fix) + odd-length prefill `SP-GR` chunk alignment (`runtime.cpp`) | **1-to-1 vs vLLM `D11`:** `SWARM_C1` **`899.1`** (`+85.5%`), `C4` **`1,329.7`**, `C8` **`1,904.8`**, `C16` **`3,157.3`**, `C32` **`4,195.1`** (peak **`4,310.3`**, **`+39.7%`**); Live HTTP Prefill `4K/8K/16K/32K`: **`13.9K / 13.9K / 13.4K / 13.3K tok/s`** | **HumanEval-164 `153/164 (93.3%)`**, Smoke `math/code/uncensored = True`, all 3 kernel test suites PASS |
+
+### Additional v2.0.0 Negative / Gated Results
+
+| Experiment | Observed Result | Decision |
+|---|---|---|
+| **Stage-2 Tree4 (`QWENGINE_TREE_MODE=2`)** | Regressed Prose (`282.6 → 259 tok/s`): DFlash-2 is OOD on `[anchor, c_b, M*6]` (`+0.15 tok/step` vs `+1.2 ms/step` overhead) | Kept opt-in (`0` default) |
+| **`gr_down_ksplit` `kKsSlices=4` & `gr_up_mma_sm86` `dim3(32), dim3(256)`** | Underfilled 82 SMs (`gr_down` `8.61 → 9.98 us`, `gr_up` `5.40 → 6.95 us`, `reg=124`) | Reverted to 16-slice `gr_down` & 128-CTA `gr_up` (`+4.4%` C1 recovery) |
+| **Direct P2P scatter on large prefill (`T = 4096`)** | Regressed `pp8192` `-1.7%` (`14,725 → 14,474`) due to NVLink posted-write credit pressure, while winning `+6.0%` at `C32` (`T = 192`) | Gated strictly to `T <= 512` (best of both worlds) |

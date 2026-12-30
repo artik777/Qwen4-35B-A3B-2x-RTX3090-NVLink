@@ -261,7 +261,8 @@ private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks, bool skip_swa = false,
                        const VisionPrefillInput* vision = nullptr, bool ple_pregathered = false,
-                       const int32_t* next_ple_tokens = nullptr, int32_t next_ple_T = 0);
+                       const int32_t* next_ple_tokens = nullptr, int32_t next_ple_T = 0,
+                       bool is_last = true);
 
     RuntimeOptions options_;
     ModelConfig config_;

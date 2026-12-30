@@ -64,6 +64,13 @@ void launch_a16(const Fp8Call& call) {
         launch_fp8_a16_narrow<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8, Int8>, Int8>(
             call);
     } else {
+        if (!current_device_supports_cluster() && call.tokens > kFp8A16MaxVerifyTokens &&
+            call.tokens <= 95) {
+            if (call.tokens <= 32) {
+                return launch_fp8_a16_gemm_pdl<Fp8Geometry<N, 2048>, kKind, Fp8A16GemmTile32K128, Int8>(call);
+            }
+            return launch_fp8_a16_gemm_pdl<Fp8Geometry<N, 2048>, kKind, Fp8A16GemmTile64x32K128, Int8>(call);
+        }
         launch_fp8_a16_any<Fp8Geometry<N, 2048>, kKind, launch_a16_tile<N, MmaTile8, Int8>,
                            Fp8A16GemmTile64, Fp8A16GemmTile128, Fp8A16GemmTile64::kBlockTokens,
                            Int8>(call);
@@ -77,7 +84,9 @@ void launch_a16_int8_h64(const Fp8Call& call) {
 
 template <int N, int SmallLimit, Fp8MmaMode Mode = Fp8MmaMode::Fp8Block64>
 void launch_a8(const Fp8Call& call) {
-    using Large = std::conditional_t<Mode != Fp8MmaMode::Fp8, Fp8A8GroupedSchedule, Fp8A8DefaultSchedule>;
+    using Large = std::conditional_t<
+        Mode == Fp8MmaMode::Int8Token, Fp8A8Tile128x128K64S3,
+        std::conditional_t<Mode != Fp8MmaMode::Fp8, Fp8A8GroupedSchedule, Fp8A8DefaultSchedule>>;
     launch_fp8_a8<Fp8Geometry<N, 2048>, kKind, Fp8A8SmallTokenSchedule, SmallLimit, Large, Mode>(
         call);
 }

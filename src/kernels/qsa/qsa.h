@@ -96,7 +96,8 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
                                 cudaStream_t stream, const int32_t* mrope_pos = nullptr,
-                                int32_t mrope_ld = 0, const int32_t* rope_delta_dev = nullptr);
+                                int32_t mrope_ld = 0, const int32_t* rope_delta_dev = nullptr,
+                                const int32_t* kv_pos0_dev = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // 3. Indexer prepare.
@@ -147,7 +148,27 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
                      const int32_t* mrope_pos = nullptr, int32_t mrope_ld = 0,
-                     const int32_t* rope_delta_dev = nullptr, IdxKeys keys = IdxKeys::BF16);
+                     const int32_t* rope_delta_dev = nullptr, IdxKeys keys = IdxKeys::BF16,
+                     __nv_bfloat16* tree_idx_k_out = nullptr);
+
+// Descriptor for fused post-verify tree commit across all QSA layers (KV compaction + indexer ring/blocks).
+struct QsaTreeCommitDesc {
+    static constexpr int kMaxLayers = 12;
+    void* k[kMaxLayers] = {};
+    void* v[kMaxLayers] = {};
+    void* k_scale[kMaxLayers] = {};
+    void* v_scale[kMaxLayers] = {};
+    __nv_bfloat16* ring[kMaxLayers] = {};
+    __nv_bfloat16* block_keys[kMaxLayers] = {};
+    const float* k_norm[kMaxLayers] = {};
+    int32_t num_layers = 0;
+};
+
+void qsa_tree_commit(const QsaTreeCommitDesc& desc, QsaKvFormat kv_format, IdxKeys idx_keys,
+                     const __nv_bfloat16* tree_idx_k, int32_t tree_stride_tokens,
+                     const int32_t* pos0_dev, const int32_t* n_commit_dev,
+                     const int8_t* win_nodes, const int32_t* rope_delta_dev,
+                     cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
 // 4. Indexer score + top-k.
@@ -190,7 +211,8 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream, int32_t first_pos = -1);
+                   cudaStream_t stream, int32_t first_pos = -1, bool apply_h64 = false,
+                   const int32_t* tree_pos0_dev = nullptr, const uint16_t* tree_anc = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows
@@ -255,6 +277,6 @@ void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const B
                            int32_t B, int32_t W, const __nv_bfloat16* q,
                            const __nv_bfloat16* qkv, const int32_t* selected,
                            const int32_t* counts, void* workspace, size_t workspace_bytes,
-                           __nv_bfloat16* out, cudaStream_t stream);
+                           __nv_bfloat16* out, cudaStream_t stream, bool apply_h64 = false);
 
 }  // namespace qwengine::kernels

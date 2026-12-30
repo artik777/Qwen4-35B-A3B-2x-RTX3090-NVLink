@@ -1,141 +1,171 @@
 #!/usr/bin/env python3
-"""Full 5-Pillar Live HTTP Benchmark for Qwen4-35B-A3B TP2+NVLink4 (stdlib only)."""
-import argparse, json, statistics, threading, time, urllib.request
+"""
+5-Pillar Live OpenAI HTTP Benchmark for Qwen4-35B-A3B (2x RTX 3090 NVLink TP=2).
+Matches the DeepSeek-V4.1-Flash benchmark protocol:
+  Pillar 1: C1 Single-Stream Decode — Code / Prose / Structured (3 varied runs each, 512 out, cached=0)
+  Pillar 2: Cold Prefill — 4K / 8K / 16K / 32K (unique salt per run, cached=0)
+  Pillar 3: Cold Concurrency — C4 / C8 / C16 / C32 across Code, Prose, Structured, and Mixed (512 out, Barrier(N))
+"""
+import argparse
+import concurrent.futures
+import json
+import statistics
+import threading
+import time
+import urllib.request
+from uuid import uuid4
 
-def call_stream(url, model, prompt, max_tokens=512, timeout=300):
-    body = json.dumps({
+CODE_PROMPTS = [
+    "Write a complete, production-ready Python implementation of an LRU cache with TTL expiration, thread safety, O(1) get/put, and unit tests.",
+    "Write a complete C++20 implementation of a concurrent ring buffer (SPSC lock-free queue) with memory_order annotations and benchmark tests.",
+    "Write a complete Rust implementation of an interval tree supporting overlap queries, insertion, and deletion with unit tests.",
+]
+PROSE_PROMPTS = [
+    "Write a detailed historical essay explaining how the invention of the printing press transformed European science, commerce, and literacy over two centuries.",
+    "Write a comprehensive analysis of how deep-sea hydrothermal vents sustain chemosynthetic ecosystems without sunlight, covering geology, biology, and astrobiology.",
+    "Write a thorough architectural overview of how ancient Roman aqueducts, concrete harbors, and road networks were engineered to survive millennia.",
+]
+STRUCTURED_PROMPTS = [
+    "Return a valid JSON document containing an OpenAPI-style schema and 15 realistic sample records for an e-commerce order tracking system with nested items, shipments, and audit events.",
+    "Return a valid JSON configuration and 15 structured telemetry alert rules for a distributed GPU cluster monitoring system with severity, thresholds, escalation policies, and remediation actions.",
+    "Return a valid JSON catalog of 15 spacecraft missions with nested launch vehicles, orbital parameters, scientific instruments, milestones, and crew/agency metadata.",
+]
+
+def post_chat(base, model, messages, max_tokens=512, stream=True, timeout=180):
+    payload = json.dumps({
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
-        "stream": True,
-        "stream_options": {"include_usage": True},
+        "stream": stream,
+        "stream_options": {"include_usage": True} if stream else None,
     }).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    t0 = time.perf_counter()
+    req = urllib.request.Request(
+        base.rstrip("/") + "/v1/chat/completions",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.monotonic()
     ttft = None
-    prompt_toks = 0
-    comp_toks = 0
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        for raw in r:
-            line = raw.decode().strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
-                continue
-            d = json.loads(line[6:])
-            if ttft is None and d.get("choices") and d["choices"][0].get("delta", {}).get("content"):
-                ttft = time.perf_counter() - t0
-            u = d.get("usage")
-            if u:
-                if u.get("prompt_tokens"): prompt_toks = u["prompt_tokens"]
-                if u.get("completion_tokens"): comp_toks = u["completion_tokens"]
-    wall = time.perf_counter() - t0
-    if ttft is None: ttft = wall
-    return {"prompt_tokens": prompt_toks, "completion_tokens": comp_toks, "ttft": ttft, "wall": wall}
+    completion_tokens = 0
+    prompt_tokens = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if stream:
+            for raw in resp:
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    break
+                ev = json.loads(data)
+                if ttft is None:
+                    choices = ev.get("choices") or []
+                    if choices and (choices[0].get("delta") or {}).get("content"):
+                        ttft = time.monotonic() - t0
+                if ev.get("usage"):
+                    prompt_tokens = ev["usage"].get("prompt_tokens", prompt_tokens)
+                    completion_tokens = ev["usage"].get("completion_tokens", completion_tokens)
+        else:
+            d = json.loads(resp.read())
+            ttft = time.monotonic() - t0
+            u = d.get("usage") or {}
+            prompt_tokens = u.get("prompt_tokens", 0)
+            completion_tokens = u.get("completion_tokens", 0)
+    wall = time.monotonic() - t0
+    if ttft is None:
+        ttft = wall
+    dec_time = max(1e-6, wall - ttft)
+    decode_tps = max(0, completion_tokens - 1) / dec_time if completion_tokens > 1 else completion_tokens / wall
+    e2e_tps = completion_tokens / max(1e-6, wall)
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "ttft_s": ttft,
+        "wall_s": wall,
+        "decode_tps": decode_tps,
+        "e2e_tps": e2e_tps,
+    }
 
-def bench_c1(url, model, name, prompt, max_tokens=512, runs=3):
-    rows = []
-    for r in range(runs):
-        res = call_stream(url, model, f"[c1-{name}-{r}-{time.time_ns()}] " + prompt, max_tokens=max_tokens)
-        dec_s = max(res["wall"] - res["ttft"], 1e-6)
-        rows.append({
-            "decode_tok_s": res["completion_tokens"] / dec_s,
-            "e2e_tok_s": res["completion_tokens"] / res["wall"],
-            "ttft_ms": res["ttft"] * 1000.0,
-            "tokens": res["completion_tokens"],
-        })
-    med_dec = statistics.median(x["decode_tok_s"] for x in rows)
-    med_e2e = statistics.median(x["e2e_tok_s"] for x in rows)
-    med_ttft = statistics.median(x["ttft_ms"] for x in rows)
-    print(f"  C1 {name:16s}: decode={med_dec:7.1f} tok/s | e2e={med_e2e:7.1f} tok/s | ttft={med_ttft:5.1f} ms | runs={[round(x['decode_tok_s'],1) for x in rows]}", flush=True)
-    return {"name": name, "median_decode_tok_s": round(med_dec, 1), "median_e2e_tok_s": round(med_e2e, 1), "median_ttft_ms": round(med_ttft, 1), "runs": rows}
+def bench_c1_category(base, model, name, prompts, max_tokens=512):
+    runs = []
+    for i, p in enumerate(prompts):
+        r = post_chat(base, model, [{"role": "user", "content": f"[Run {i} salt={uuid4().hex[:8]}]\n{p}"}], max_tokens=max_tokens, stream=True)
+        runs.append(r)
+    med_dec = statistics.median([x["decode_tps"] for x in runs])
+    med_e2e = statistics.median([x["e2e_tps"] for x in runs])
+    med_ttft = statistics.median([x["ttft_s"] for x in runs]) * 1000.0
+    print(f"  C1 {name:12s}: decode={med_dec:7.1f} tok/s | e2e={med_e2e:7.1f} tok/s | ttft={med_ttft:5.1f} ms | runs={[round(x["decode_tps"], 1) for x in runs]}", flush=True)
+    return {"decode_tps": round(med_dec, 1), "e2e_tps": round(med_e2e, 1), "ttft_ms": round(med_ttft, 1), "runs": [round(x["decode_tps"], 1) for x in runs]}
 
-def bench_prefill(url, model, target_tokens, runs=2):
-    # ~180 tokens per block of varied technical text
-    block = ("CUDA warp-level tensor core execution coordinates 32 lanes across matrix fragments "
-             "loaded through swizzled shared memory banks while cp.async pipelines global HBM tiles "
-             "into double-buffered stages with deterministic reduction order across NVLink4 peer ranks. ")
-    n_blocks = max(1, int(target_tokens // 54))
-    rows = []
-    for r in range(runs):
-        salt = f"[cold-pf-{target_tokens}-{r}-{time.time_ns()}] "
-        prompt = salt + "".join(f"[{i}] {block}" for i in range(n_blocks)) + "\nReply with OK."
-        res = call_stream(url, model, prompt, max_tokens=1, timeout=300)
-        pt = res["prompt_tokens"]
-        tok_s = pt / max(res["ttft"], 1e-6)
-        rows.append({"prompt_tokens": pt, "ttft_s": res["ttft"], "prefill_tok_s": tok_s})
-    med_tps = statistics.median(x["prefill_tok_s"] for x in rows)
-    med_pt = int(statistics.median(x["prompt_tokens"] for x in rows))
-    med_ttft = statistics.median(x["ttft_s"] for x in rows)
-    print(f"  Prefill {target_tokens:5d} (actual {med_pt:5d} tok): {med_tps:8.1f} tok/s | ttft={med_ttft:.3f}s", flush=True)
-    return {"target_tokens": target_tokens, "actual_tokens": med_pt, "median_prefill_tok_s": round(med_tps, 1), "median_ttft_s": round(med_ttft, 3), "runs": rows}
+def bench_prefill(base, model, target_tokens):
+    # ~10 tokens per sentence; build unique non-repeating text with unique salt
+    salt = uuid4().hex
+    unit = "The distributed inference engine schedules tensor parallel workers across NVLink interconnects while streaming quantized expert weights from HBM memory. "
+    reps = max(10, int(target_tokens / 32))
+    text = f"Salt {salt}. " + "".join(f"[{i}] {unit}" for i in range(reps)) + "\nSummarize the topic in one sentence."
+    r = post_chat(base, model, [{"role": "user", "content": text}], max_tokens=8, stream=True, timeout=180)
+    tps = r["prompt_tokens"] / max(1e-6, r["ttft_s"])
+    print(f"  Prefill {target_tokens:5d} (actual {r["prompt_tokens"]:5d} tok): {tps:8.1f} tok/s | ttft={r["ttft_s"]:.3f}s", flush=True)
+    return {"target": target_tokens, "actual_tokens": r["prompt_tokens"], "tok_s": round(tps, 1), "ttft_s": round(r["ttft_s"], 3)}
 
-def bench_conc(url, model, label, n, prompt_fn, max_tokens=512, rounds=3):
-    r_rows = []
+def bench_concurrency(base, model, name, conc, prompts, rounds=3, max_tokens=512):
+    round_e2e = []
+    ttfts = []
     for rd in range(rounds):
-        bar = threading.Barrier(n)
-        out = [None] * n
-        t_start = [0.0]
-        def worker(i):
-            p = prompt_fn(rd, i)
-            bar.wait()
-            if i == 0: t_start[0] = time.perf_counter()
-            out[i] = call_stream(url, model, p, max_tokens=max_tokens, timeout=300)
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        wall = time.perf_counter() - t_start[0]
-        tot = sum(x["completion_tokens"] for x in out)
-        ttfts = sorted(x["ttft"] for x in out)
-        r_rows.append({
-            "tokens": tot,
-            "wall_s": round(wall, 3),
-            "e2e_tok_s": round(tot / wall, 1),
-            "ttft_p50_s": round(ttfts[n // 2], 3),
-            "ttft_p95_s": round(ttfts[int(n * 0.95)], 3),
-        })
-    med_e2e = statistics.median(x["e2e_tok_s"] for x in r_rows)
-    med_ttft = statistics.median(x["ttft_p50_s"] for x in r_rows)
-    print(f"  {label:16s} (C={n:2d}): median E2E={med_e2e:7.1f} tok/s | ttft_p50={med_ttft:.3f}s | rounds={[x['e2e_tok_s'] for x in r_rows]}", flush=True)
-    return {"label": label, "concurrency": n, "median_e2e_tok_s": round(med_e2e, 1), "median_ttft_p50_s": round(med_ttft, 3), "rounds": r_rows}
+        barrier = threading.Barrier(conc)
+        def worker(j):
+            p = prompts[j % len(prompts)]
+            msg = [{"role": "user", "content": f"[R{rd} Q{j} salt={uuid4().hex[:8]}]\n{p}"}]
+            barrier.wait()
+            return post_chat(base, model, msg, max_tokens=max_tokens, stream=True, timeout=180)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+            t0 = time.monotonic()
+            res = list(ex.map(worker, range(conc)))
+            wall = time.monotonic() - t0
+        tot_tok = sum(x["completion_tokens"] for x in res)
+        round_e2e.append(round(tot_tok / max(1e-6, wall), 1))
+        ttfts.extend(x["ttft_s"] for x in res)
+    med = statistics.median(round_e2e)
+    ttft_p50 = statistics.median(ttfts)
+    print(f"  {name:16s} (C={conc:2d}): median E2E={med:7.1f} tok/s | ttft_p50={ttft_p50:.3f}s | rounds={round_e2e}", flush=True)
+    return {"conc": conc, "median_e2e": round(med, 1), "peak_e2e": max(round_e2e), "ttft_p50_s": round(ttft_p50, 3), "rounds": round_e2e}
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8020")
     ap.add_argument("--model", default="qwen4-35b-a3b")
-    ap.add_argument("--out", default="results/bench_5pillar_final.json")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--rounds", type=int, default=3)
     args = ap.parse_args()
-    url = args.base.rstrip("/") + "/v1/chat/completions"
 
-    # 1 warmup tiny request to fault initial PLE pages
-    call_stream(url, args.model, "Say hello.", max_tokens=8)
+    # Warmup
+    post_chat(args.base, args.model, [{"role": "user", "content": "Say ok."}], max_tokens=8, stream=True)
 
-    report = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "c1": [], "prefill": [], "concurrency": []}
-    print("=== PILLAR 1: C1 DECODE (Code / Structured / Prose) ===", flush=True)
-    report["c1"].append(bench_c1(url, args.model, "Code-Fenwick", "Write a complete, well-commented Python Fenwick Tree (Binary Indexed Tree) supporting point updates, range sum queries, and kth-element binary lifting, plus unit tests."))
-    report["c1"].append(bench_c1(url, args.model, "Code-LRU", "Implement a thread-safe LRU cache in Python with O(1) get/put, TTL expiry, and comprehensive unit tests."))
-    report["c1"].append(bench_c1(url, args.model, "Structured-JSON", "Generate a valid JSON array of 20 detailed e-commerce order objects with fields: order_id, customer_name, email, items (array of sku, name, qty, price), subtotal, tax, total, status, created_at."))
-    report["c1"].append(bench_c1(url, args.model, "Prose-Essay", "Write a clear, deeply technical explanation of how modern GPU memory hierarchies (HBM, L2, shared memory, registers) and Tensor Core warp-level matrix multiplication work together to accelerate LLM inference."))
+    out = {"c1": {}, "prefill": {}, "concurrency": {}}
+    print("=== PILLAR 1: C1 SINGLE-STREAM DECODE (Code / Prose / Structured, 512 out) ===", flush=True)
+    out["c1"]["code"] = bench_c1_category(args.base, args.model, "Code", CODE_PROMPTS)
+    out["c1"]["prose"] = bench_c1_category(args.base, args.model, "Prose", PROSE_PROMPTS)
+    out["c1"]["structured"] = bench_c1_category(args.base, args.model, "Structured", STRUCTURED_PROMPTS)
 
-    print("=== PILLAR 2: COLD PREFILL (4K / 8K / 16K / 32K) ===", flush=True)
-    for pt in (4096, 8192, 16384, 32768):
-        report["prefill"].append(bench_prefill(url, args.model, pt, runs=2))
+    print("=== PILLAR 2: COLD PREFILL (4K / 8K / 16K / 32K, cached=0) ===", flush=True)
+    for n in [4096, 8192, 16384, 32768]:
+        out["prefill"][str(n)] = bench_prefill(args.base, args.model, n)
 
-    print("=== PILLAR 3: COLD CONCURRENCY (C4 / C8 / C16 / C32) ===", flush=True)
-    fw_fn = lambda rd, i: f"[cold-fw-{rd}-{i}-{time.time_ns()}] Write a complete, well-commented Python Fenwick Tree (Binary Indexed Tree) supporting point updates, range sum queries, and kth-element binary lifting, plus unit tests."
-    mix_topics = [
-        "Implement a thread-safe LRU cache in Python with O(1) get/put and TTL expiry.",
-        "Write a C++20 lock-free SPSC ring buffer with memory_order annotations and tests.",
-        "Implement Dijkstra and A* shortest path in Rust with binary heap and benchmarks.",
-        "Write a SQL query planner and B+ tree index simulator in Python with range scans.",
-    ]
-    mix_fn = lambda rd, i: f"[cold-mix-{rd}-{i}-{time.time_ns()}] " + mix_topics[i % len(mix_topics)]
-    for n in (4, 8, 16, 32):
-        report["concurrency"].append(bench_conc(url, args.model, f"C{n}-Fenwick", n, fw_fn, max_tokens=512, rounds=3))
-    report["concurrency"].append(bench_conc(url, args.model, "C32-Mixed", 32, mix_fn, max_tokens=512, rounds=3))
+    print("=== PILLAR 3: COLD CONCURRENCY (C4 / C8 / C16 / C32 — Code / Prose / Structured / Mixed) ===", flush=True)
+    mixed = [CODE_PROMPTS[0], PROSE_PROMPTS[0], STRUCTURED_PROMPTS[0], CODE_PROMPTS[1]]
+    out["concurrency"]["c4_code"] = bench_concurrency(args.base, args.model, "C4-Code", 4, CODE_PROMPTS, args.rounds)
+    out["concurrency"]["c8_code"] = bench_concurrency(args.base, args.model, "C8-Code", 8, CODE_PROMPTS, args.rounds)
+    out["concurrency"]["c16_code"] = bench_concurrency(args.base, args.model, "C16-Code", 16, CODE_PROMPTS, args.rounds)
+    out["concurrency"]["c32_code"] = bench_concurrency(args.base, args.model, "C32-Code", 32, CODE_PROMPTS, args.rounds)
+    out["concurrency"]["c32_structured"] = bench_concurrency(args.base, args.model, "C32-Structured", 32, STRUCTURED_PROMPTS, args.rounds)
+    out["concurrency"]["c32_prose"] = bench_concurrency(args.base, args.model, "C32-Prose", 32, PROSE_PROMPTS, args.rounds)
+    out["concurrency"]["c32_mixed"] = bench_concurrency(args.base, args.model, "C32-Mixed", 32, mixed, args.rounds)
 
-    with open(args.out, "w") as f:
-        json.dump(report, f, indent=2)
-    print(f"Saved {args.out}", flush=True)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(out, f, indent=2)
+        print(f"Saved {args.out}", flush=True)
 
 if __name__ == "__main__":
     main()

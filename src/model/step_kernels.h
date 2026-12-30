@@ -29,6 +29,12 @@ struct alignas(16) StepInDev {
   int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
   uint32_t ple_seq;                   // async host PLE ready sequence (waited before Layer 1)
   int32_t rope_delta;                 // 3D mRoPE delta for decode after vision (0 for text-only)
+  int32_t is_tree;                    // 0 = linear, 1 = DFS pre-order tree verify
+  uint16_t tree_branch_mask;          // bit t = 1 iff node t has >= 2 children
+  uint16_t tree_pad;
+  int8_t tree_parent[kStepMaxTokens]; // parent[0] = -1, parent[t] in [0..t-1]
+  int8_t tree_depth[kStepMaxTokens];  // depth[0] = 0, depth[t] = depth[parent[t]] + 1
+  uint16_t tree_anc[kStepMaxTokens];  // bit s = 1 iff s is ancestor of t (incl. s == t)
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.
@@ -43,6 +49,9 @@ struct alignas(16) StepOutDev {
   float target_gap[kStepMaxTokens];  // optional diagnostics: top-1 minus top-2 before MTP
   float draft_conf[kStepMaxTokens];           // q of each next draft under its proposal
   float draft_conf_expected[kStepMaxTokens];  // sum_x q(x)^2 of each proposal
+  int32_t bcast_commit[5];           // [0]=licensed_count, [1..4]=packed int8_t win_nodes[16]
+  int32_t root_top4_ids[4];          // top-4 greedy root candidates from dists[0]
+  float root_top4_probs[4];          // softmax probs of top-4 greedy root candidates
 };
 
 // Device scratch of the step (MTP bridge/AR bookkeeping).
@@ -64,6 +73,17 @@ struct alignas(16) StepDraftDists {
   kernels::DraftDistribution bridge[kStepMaxTokens];
   kernels::DraftDistribution next[kStepMaxTokens];
 };
+
+// Stage-2 Batched 4-branch DFlash2 tree drafting output (copied to mapped host memory, 320 B).
+struct alignas(16) Tree4OutDev {
+  int32_t drafts[4][6];    // branch b continuation tokens at depths 2..7
+  float probs[4][6];       // conditional greedy softmax prob of drafts[b][j]
+  int32_t d2_ids[4][4];    // top-4 candidates at depth 2 for branch b
+  float d2_probs[4][4];    // softmax probs of top-4 depth-2 candidates for branch b
+};
+
+void step_extract_tree4(const kernels::DraftDistribution* dists, const int32_t* drafts,
+                        Tree4OutDev* out, cudaStream_t s);
 
 // ---------------------------------------------------------------------------------------------
 // Batched decode step (model::BatchRunner, W = 1): row b is sequence b's anchor.
@@ -203,7 +223,7 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 
 // Double-buffered deferred GDN fold bookkeeping (1-thread kernel, no HBM state pass).
 void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
-                             cudaStream_t s);
+                             cudaStream_t s, bool is_tree = false);
 void step_clear_gdn_pending(kernels::GdnPendingFold* pending, cudaStream_t s);
 
 // MTP round transition: alignment_ids[j] = j < A ? in.tokens[j+1] : out.anchor (j < T);

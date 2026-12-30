@@ -26,7 +26,13 @@ inline LinearEpilogueParams offset_epilogue_tokens(const LinearEpilogueParams& p
     LinearEpilogueParams r = p;
     const std::int64_t t   = offset;
     switch (p.kind) {
-    case LinearEpilogue::StoreBf16: r.out = static_cast<__nv_bfloat16*>(p.out) + t * n; break;
+    case LinearEpilogue::StoreBf16:
+        if (p.peer_out != nullptr) {
+            r.token_off = p.token_off + offset;
+        } else {
+            r.out = static_cast<__nv_bfloat16*>(p.out) + t * n;
+        }
+        break;
     case LinearEpilogue::StoreF32:
         if (p.peer_out != nullptr) {
             r.token_off = p.token_off + offset;

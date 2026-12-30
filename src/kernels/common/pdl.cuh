@@ -56,24 +56,35 @@ __device__ __forceinline__ void pdl_wait() {
 // `pointer` without its kernel-parameter provenance (see above): loads through it are coherent.
 template <class T>
 __device__ __forceinline__ T* pdl_coherent(T* pointer) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm("" : "+l"(pointer));
+#endif
     return pointer;
 }
 
 // Load ahead of pdl_wait() of a value whose writer grid completed before this kernel could launch
-// (see above). gpu-scope loads bypass L1, which may still hold the line from an earlier kernel.
+// (see above). On sm_90+, gpu-scope loads bypass L1; on sm_86 (no PDL), standard L1-cached uniform
+// loads are 100% coherent across serialized kernel launches and preserve nvcc warp-uniformity.
 __device__ __forceinline__ int pdl_load_settled(const int* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     int v;
     asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#else
+    return *p;
+#endif
 }
 
 // pdl_load_settled for a pointer and for a float.
 template <class T>
 __device__ __forceinline__ T* pdl_load_settled_ptr(T* const* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned long long v;
     asm volatile("ld.relaxed.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(p));
     return reinterpret_cast<T*>(v);
+#else
+    return *p;
+#endif
 }
 __device__ __forceinline__ float pdl_load_settled_f32(const float* p) {
     return __int_as_float(pdl_load_settled(reinterpret_cast<const int*>(p)));

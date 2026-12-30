@@ -70,6 +70,9 @@ void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* i
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
                              const float* inj, float* X, bool pdl, cudaStream_t stream);
+void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                             const float* wts, const Nvfp4Experts& experts, const float* y_shared,
+                             __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------ expert-grouped
 // Batched verify steps of up to 64 rows (CUDA-graph capturable, deterministic, PDL-capable). The
@@ -98,6 +101,9 @@ void moe_up_grouped(const __nv_bfloat16* x, std::int32_t T, const Nvfp4Experts& 
 void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
                               const MoeGroupedWorkspace& ws, const float* y_shared,
                               const float* inj, float* X, bool pdl, cudaStream_t stream);
+void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
+                              const MoeGroupedWorkspace& ws, const float* y_shared,
+                              __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------- prefill
 // Prefill (eager, any T >= 1): expert-grouped BF16 tensor-core GEMMs over on-the-fly decoded NVFP4.
@@ -142,5 +148,12 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
                  cudaEvent_t y_shared_ready = nullptr,
                  const MoeNextGrNorm* next_gr = nullptr, float* X_peer = nullptr,
                  std::int32_t split_t = 0, std::int32_t split_rank = 0);
+void moe_prefill_bf16_partial(const __nv_bfloat16* x, const float* router_logits,
+                              std::int32_t router_ld, std::int32_t T,
+                              const Nvfp4Experts& experts, const float* y_shared,
+                              __nv_bfloat16* X_partial, const MoePrefillWorkspace& ws,
+                              cudaStream_t stream, cudaEvent_t y_shared_ready = nullptr,
+                              __nv_bfloat16* X_peer = nullptr, std::int32_t split_t = 0,
+                              std::int32_t split_rank = 0);
 
 }  // namespace qwengine::kernels

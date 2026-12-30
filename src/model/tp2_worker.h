@@ -68,6 +68,7 @@ struct Tp2PrefillArgs {
     int32_t on_logits_rows  = 0;  // >0 if on_logits slices needed
     int32_t logit_rows_step = 16;
     bool skip_swa           = false;
+    uint8_t x_gather        = 0;  // XGatherMode
 };
 
 struct Tp2StepArgs {
@@ -76,6 +77,7 @@ struct Tp2StepArgs {
     bool use_graph                = true;
     bool async_ple                = true;
     bool sharded_greedy           = false;
+    bool is_tree                  = false;
     const void* in_host_ptr       = nullptr;  // MappedHostBuffer data() from StepRunner
     const void* ple_ready_host    = nullptr;  // MappedHostBuffer data() of ple_ready_flag
     int32_t ensure_cap            = 0;
@@ -128,6 +130,7 @@ public:
     void begin_prefill_chunk(const Tp2PrefillArgs& args);
     void begin_first_token_lm_head(int32_t last_row_idx);
     void begin_step(const Tp2StepArgs& args);
+    void warmup_step(const Tp2StepArgs& args);
     void begin_batch_step(const Tp2BatchStepArgs& args);
     void begin_batch_verify(const Tp2BatchVerifyArgs& args);
     void warmup_batch_verify(const Tp2BatchVerifyArgs& args);
@@ -144,6 +147,7 @@ private:
         PrefillChunk,
         FirstTokenLmHead,
         Step,
+        WarmupStep,
         BatchStep,
         BatchVerify,
         WarmupBatchVerify,
@@ -155,10 +159,11 @@ private:
     void do_prefill_chunk();
     void do_first_token_lm_head();
     void do_step();
+    void do_warmup_step();
     void do_batch_step();
     void do_batch_verify();
     void do_warmup_batch_verify();
-    void enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy,
+    void enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, bool is_tree,
                          const StepInDev* in_mapped_r1, const uint32_t* ple_ready_mapped_r1);
     void enqueue_batch_step_r1(int32_t B, bool async_ple, bool sharded_greedy,
                                const BatchStepInDev* in_mapped_r1,
@@ -213,10 +218,11 @@ private:
         DeviceBuffer dev;  // StepInDev + StepOutDev
         StepInDev* in_dev   = nullptr;
         StepOutDev* out_dev = nullptr;
-        std::array<GraphBank, 2> graphs{};
+        std::array<GraphBank, 3> graphs{};
         const void* captured_in_host = nullptr;
     };
     std::vector<PeerStepSlot> step_slots_;
+    std::vector<int32_t> step_graph_lru_;
 
     // Batched decode/verify state on GPU 1 (initialized when nslots >= 2).
     std::unique_ptr<BatchStateViews> batch_views_;

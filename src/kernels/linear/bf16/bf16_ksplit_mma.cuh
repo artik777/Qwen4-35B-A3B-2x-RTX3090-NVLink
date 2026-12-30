@@ -145,4 +145,94 @@ __global__ __launch_bounds__(KWarps * 32) void bf16_ksplit_mma_kernel(
     }
 }
 
+
+// SM86-native single-CTA tiled BF16 tensor-core GEMM for K = 2048 small-N projections
+// (w.router 257x2048, gdn.ab 32/64x2048, idx_qk 640x2048, dflash.hidden_projection 256x2048)
+// at T = 9..256. No thread-block clusters, no DSMEM, no workspace, no splitKreduce kernel.
+// Deterministic warp-ordered FP32 reduction, exact same m16n8k16 MMA math as bf16_ksplit_mma_kernel.
+template <int K, int TileTokens, int KWarps, class Output>
+__global__ __launch_bounds__(KWarps * 32) void bf16_tiled_mma_k2048_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight, int n,
+    int tokens, Output output) {
+    constexpr int kTokenMmas = TileTokens / 8;
+    constexpr int kWarpK     = K / KWarps;
+    constexpr int kChunks    = kWarpK / 32;
+    static_assert(TileTokens % 8 == 0 && kWarpK % 32 == 0 && kChunks >= 1);
+    __shared__ float4 red[KWarps][kTokenMmas][32];
+    pdl_trigger();
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tok0 = static_cast<int>(blockIdx.y) * TileTokens;
+    const int r0   = tile * 16 + g;
+    const int r1   = r0 + 8;
+    const int k0   = warp * kWarpK + 8 * t;
+
+    const int local_tokens = tokens - tok0;
+    if (local_tokens <= 0) return;
+
+    const __nv_bfloat16* p0 = weight + static_cast<std::int64_t>(r0) * K + k0;
+    const __nv_bfloat16* p1 = weight + static_cast<std::int64_t>(r1) * K + k0;
+
+    pdl_wait();
+    const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(tok0) * K;
+
+    float acc[kTokenMmas][4];
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) acc[tm][0] = acc[tm][1] = acc[tm][2] = acc[tm][3] = 0.f;
+
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const uint4 wa = r0 < n ? load_bf16_weight_cg(p0 + 32 * c) : make_uint4(0, 0, 0, 0);
+        const uint4 wb = r1 < n ? load_bf16_weight_cg(p1 + 32 * c) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            if (tm * 8 >= local_tokens) break;
+            const int tok = tm * 8 + g;
+            uint4 xb      = make_uint4(0, 0, 0, 0);
+            if (tok < local_tokens) {
+                xb = load_vec<uint4>(xs + static_cast<std::int64_t>(tok) * K + k0 + 32 * c);
+            }
+            mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], wa.x, wb.x, wa.y, wb.y,
+                     xb.x, xb.y);
+            mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], wa.z, wb.z, wa.w, wb.w,
+                     xb.z, xb.w);
+        }
+    }
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) {
+        red[warp][tm][lane] = make_float4(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3]);
+    }
+    __syncthreads();
+
+    constexpr int kElems = kTokenMmas * 32;
+    const int tid        = static_cast<int>(threadIdx.x);
+    for (int i = tid; i < kElems; i += KWarps * 32) {
+        const int tm = i >> 5;
+        const int l  = i & 31;
+        float4 s     = red[0][tm][l];
+#pragma unroll
+        for (int w = 1; w < KWarps; ++w) {
+            const float4 v = red[w][tm][l];
+            s.x += v.x;
+            s.y += v.y;
+            s.z += v.z;
+            s.w += v.w;
+        }
+        const int row = tile * 16 + (l >> 2);
+        const int tok = tok0 + tm * 8 + 2 * (l & 3);
+        if (row < n) {
+            if (tok < tokens) output.store(row, tok, s.x);
+            if (tok + 1 < tokens) output.store(row, tok + 1, s.y);
+        }
+        if (row + 8 < n) {
+            if (tok < tokens) output.store(row + 8, tok, s.z);
+            if (tok + 1 < tokens) output.store(row + 8, tok + 1, s.w);
+        }
+    }
+}
+
 } // namespace qwengine::kernels::detail

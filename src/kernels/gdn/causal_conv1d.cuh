@@ -87,7 +87,8 @@ __device__ __forceinline__ void load_conv_history2(
     const __nv_bfloat16* rec =
         conv_record + conv_record_col(slot, layer, pf.bank, 0) * kConvC + c2;
     const auto tap = [&](std::int32_t t) {
-        return ld_bf162_cg(rec + static_cast<std::int64_t>(t) * kConvC);
+        const int col = gdn_pending_col(pf, t);
+        return ld_bf162_cg(rec + static_cast<std::int64_t>(col) * kConvC);
     };
     if (pf.commit == 1) {
         s0 = ld_bf162_cg(history + kConvC + c2);
@@ -124,7 +125,7 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
     GdnPendingFold pf{0, 0};
     if (pending != nullptr && conv_record != nullptr) {
-        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank)};
+        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank), pdl_load_settled(&pending[sl].col_map_lo), pdl_load_settled(&pending[sl].col_map_hi)};
     }
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
@@ -160,7 +161,7 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
     GdnPendingFold pf{0, 0};
     if (pending != nullptr) {
-        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank)};
+        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank), pdl_load_settled(&pending[sl].col_map_lo), pdl_load_settled(&pending[sl].col_map_hi)};
     }
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
@@ -203,6 +204,75 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
             s1 = s2;
             s2 = x3;
         }
+    }
+}
+
+// Tree verify conv1d (batch=1, 32 threads/CTA, T <= 16): walks 3 ancestor hops per tree node.
+__global__ void conv_record_tree_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const float* __restrict__ weight,
+                                        __nv_bfloat16* __restrict__ conv_states, std::int32_t layer,
+                                        const GdnStepControl* __restrict__ control,
+                                        __nv_bfloat16* __restrict__ conv_record,
+                                        const GdnPendingFold* __restrict__ pending,
+                                        const std::int8_t* __restrict__ tree_parent,
+                                        __nv_bfloat16* __restrict__ out, std::int32_t tokens) {
+    __shared__ __nv_bfloat162 s_xv[kConvBankStride][32];
+    __shared__ std::int8_t s_par[kConvBankStride];
+    pdl_trigger();
+    const int tid         = static_cast<int>(threadIdx.x);
+    const std::int64_t p  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + tid;
+    const std::int64_t c2 = 2 * p;
+    if (c2 >= kConvC) { return; }
+    const std::int32_t sl  = pdl_load_settled(&control[0].source_slot);
+    const float4 w0        = conv_weight(weight, c2);
+    const float4 w1        = conv_weight(weight, c2 + 1);
+    __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
+    GdnPendingFold pf{};
+    if (pending != nullptr) {
+        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank),
+              pdl_load_settled(&pending[sl].col_map_lo), pdl_load_settled(&pending[sl].col_map_hi)};
+    }
+    __nv_bfloat162 s0, s1, s2;
+    load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
+    std::int32_t write_bank = 0;
+    if (pf.commit > 0) {
+        store_vec(history + c2, s0);
+        store_vec(history + kConvC + c2, s1);
+        store_vec(history + 2 * kConvC + c2, s2);
+        write_bank = pf.bank ^ 1;
+    }
+    pdl_wait();
+    if (tid < tokens) {
+        s_par[tid] = pdl_coherent(tree_parent)[tid];
+    }
+    const __nv_bfloat16* xs = pdl_coherent(x) + c2;
+    for (int t = 0; t < tokens; ++t) {
+        s_xv[t][tid] = load_vec<__nv_bfloat162>(xs + static_cast<std::int64_t>(t) * kXLd);
+    }
+    __syncthreads();
+    __nv_bfloat16* out_b = out + c2;
+    __nv_bfloat16* rec_base =
+        conv_record + conv_record_col(sl, layer, write_bank, 0) * kConvC + c2;
+    for (int t = 0; t < tokens; ++t) {
+        const __nv_bfloat162 x3 = s_xv[t][tid];
+        const int p1 = static_cast<int>(s_par[t]);
+        __nv_bfloat162 t2, t1, t0;
+        if (p1 < 0) {
+            t2 = s2; t1 = s1; t0 = s0;
+        } else {
+            t2 = s_xv[p1][tid];
+            const int p2 = static_cast<int>(s_par[p1]);
+            if (p2 < 0) {
+                t1 = s2; t0 = s1;
+            } else {
+                t1 = s_xv[p2][tid];
+                const int p3 = static_cast<int>(s_par[p2]);
+                t0 = (p3 < 0) ? s2 : s_xv[p3][tid];
+            }
+        }
+        store_vec(out_b + static_cast<std::int64_t>(t) * kConvC,
+                  conv4_silu_pair(w0, w1, t0, t1, t2, x3));
+        store_vec(rec_base + static_cast<std::int64_t>(t) * kConvC, x3);
     }
 }
 

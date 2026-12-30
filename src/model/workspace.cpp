@@ -106,6 +106,7 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
   }
   // Reserve 2 x 2 MiB disjoint tail slices for aux_stream / bg_stream (slice_linear_ws)
   // so main-stream linear_bf16 retains its full >= 32 MiB cuBLASLt workspace for 17 <= T <= 64.
+  if (T > 64) best += (std::size_t(32) << 20);
   return best ? (align_up(best) + (std::size_t(4) << 20)) : 0;
 }
 
@@ -127,6 +128,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.inj = c.take<float>(T * dims::kStreams);
   w.r = c.take<__nv_bfloat16>(T * dims::kGrLowRankPadded);
   w.mix = c.take<__nv_bfloat16>(T * dims::kHidden);
+  w.mix_h64 = c.take<__nv_bfloat16>(std::min<std::size_t>(T, 8) * dims::kHidden);
   w.emb = c.take<__nv_bfloat16>(T * dims::kHidden);
 
   // Mutually exclusive phase scratch (PLE, GDN, QSA, MoE prefill, Loop) share one region.
@@ -203,7 +205,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     void* p = c.bytes(kernels::moe_decode_workspace_bytes());
     if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
   }
-  if (o.batch_rows > dims::kMaxStepTokens) {
+  if (std::max<int32_t>(o.batch_rows, dims::kMaxStepTokens) > 8) {
     void* p = c.bytes(kernels::moe_grouped_workspace_bytes());
     if (base) w.moe_grouped = kernels::make_moe_grouped_workspace(p);
   }
@@ -215,6 +217,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   }
 
   w.c_record = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
+  w.qsa_tree_idx_k =
+      c.take<__nv_bfloat16>(std::size_t(dims::kQsaLayers) * dims::kMaxStepTokens * dims::kIndexerHeadDim);
 
   w.X_mtp = c.take<float>(T * dims::kStreamHidden);
   w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
@@ -241,7 +245,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
         std::max<std::size_t>(std::size_t(df_ctx), std::size_t(kernels::kDflashLayers) * proj_rows);
     w.dflash_ctx_kv_rows = static_cast<int32_t>(df_ctx_kv_rows);
     w.dflash_ctx_kv = c.take<__nv_bfloat16>(df_ctx_kv_rows * 2 * kernels::kDflashKvDim);
-    constexpr std::size_t B = kernels::kDflashBlockSize;
+    constexpr std::size_t B = kernels::kDflashMaxBlockSize;
     constexpr std::size_t S = kernels::kDflashDraftSlots;
     w.dflash_x = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_n = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
@@ -256,7 +260,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_sub_out = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_mlp_h = c.take<__nv_bfloat16>(B * 6144);
     w.dflash_attn_ws =
-        static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes()));
+        static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes(kernels::kDflashMaxBlockSize)));
     w.dflash_topk_ws =
         static_cast<unsigned long long*>(c.bytes(kernels::dflash_topk_workspace_bytes()));
     w.dflash_topk_vals = c.take<float>(S * kernels::kDflashSelectorTopK);

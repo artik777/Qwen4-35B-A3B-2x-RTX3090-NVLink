@@ -149,10 +149,12 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         return off;
     };
 
-    const bool use_nvfp4_mlp = !dense_bf16 && [] {
+    const int dflash_fp4_mode = dense_bf16 ? 0 : [] {
         const char* env = std::getenv("QWENGINE_DFLASH_FP4");
-        return env == nullptr || std::atoi(env) != 0;
+        return (env && *env) ? std::atoi(env) : 2;  // 2 = Hybrid: NVFP4 for C1 + FP8 for Batched
     }();
+    const bool load_nvfp4_mlp = (dflash_fp4_mode == 1 || dflash_fp4_mode == 2);
+    const bool load_fp8_mlp   = (dflash_fp4_mode == 0 || dflash_fp4_mode == 2);
     auto add_nvfp4 = [&](DFlashNvfp4Weight* dst, std::int32_t n, std::int32_t k,
                          bool interleave_half, std::vector<std::string> srcs) {
         PlanItem it;
@@ -225,12 +227,13 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         add_fp8(&L.qkv_proj, H + 2 * kernels::kDflashKvDim, H,
                 {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
                  p + "self_attn.v_proj.weight"});
-        if (use_nvfp4_mlp) {
+        if (load_nvfp4_mlp) {
             add_nvfp4(&L.o_nvfp4, H, H, false, {p + "self_attn.o_proj.weight"});
             add_nvfp4(&L.gate_up_nvfp4, 2 * I, H, true,
                       {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
             add_nvfp4(&L.down_nvfp4, H, I, false, {p + "mlp.down_proj.weight"});
-        } else {
+        }
+        if (load_fp8_mlp) {
             add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
             add_fp8(&L.gate_up_proj, 2 * I, H,
                     {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
@@ -379,7 +382,7 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM ({} {:.1f} + bf16 {:.1f}, "
                  "codebooks {}), taps=[{},{},{},{},{}], block={}, window={}, causal={}",
                  dflash_dir.filename().string(), secs, double(w.vram_bytes()) / double(1 << 20),
-                 use_nvfp4_mlp ? "fp8+nvfp4" : "fp8",
+                 (load_nvfp4_mlp && load_fp8_mlp) ? "hybrid-fp4+fp8" : (load_nvfp4_mlp ? "fp8+nvfp4" : "fp8"),
                  double(w.fp8_.bytes) / double(1 << 20), double(w.bf16_.bytes) / double(1 << 20),
                  w.codebooks_in_vram() ? "vram" : "host 242.5 MiB",
                  w.cfg_.target_layer_ids[0], w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2],

@@ -10,6 +10,7 @@
 #include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/common/warp.cuh"
+#include "kernels/qsa/paged_kv_address.cuh"
 #include "kernels/qsa/qsa_common.cuh"
 
 #include <cuda_bf16.h>
@@ -70,6 +71,7 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
 // Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
 // [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
 __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __restrict__ idx,
+                                            const std::int32_t* __restrict__ positions,
                                             std::int32_t p0, std::int32_t tokens,
                                             const std::int32_t* __restrict__ mrope_pos,
                                             std::int32_t mrope_ld, std::int32_t rope_delta,
@@ -87,7 +89,8 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
             idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + head * qsa::kIdxDim);
         float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, q_norm, p0 + token, token, mrope_pos, mrope_ld, rope_delta, lane, out);
+        const std::int32_t pos = positions != nullptr ? positions[token] : (p0 + token);
+        idx_norm_rope_row(x, q_norm, pos, token, mrope_pos, mrope_ld, rope_delta, lane, out);
         auto* dst = reinterpret_cast<__nv_bfloat162*>(q_idx + static_cast<std::int64_t>(row) *
                                                                   qsa::kIdxDim);
         dst[lane]      = out[0];
@@ -193,7 +196,8 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     std::int32_t tokens, const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
     const std::int32_t* __restrict__ rope_delta_dev, const float2* __restrict__ q_norm,
     const float2* __restrict__ k_norm, __nv_bfloat16* __restrict__ ring,
-    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx, IdxKeys keys) {
+    __nv_bfloat16* __restrict__ block_keys, __nv_bfloat16* __restrict__ q_idx, IdxKeys keys,
+    __nv_bfloat16* __restrict__ tree_idx_k_out) {
     pdl_trigger();
     pdl_wait();
     idx                           = pdl_coherent(idx);
@@ -201,20 +205,229 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const int lane                = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t p0         = positions[0];
     const std::int32_t rope_delta = rope_delta_dev != nullptr ? *rope_delta_dev : 0;
-    const int rows                = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
+    const bool tree_mode          = (tree_idx_k_out != nullptr);
+    const int rows                = tree_mode
+                                        ? (tokens * qsa::kIdxHeads)
+                                        : (tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock);
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
-            prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
-                        block_keys, q_idx, lane, keys);
+            prepare_row(row, idx, positions, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm,
+                        k_norm, ring, block_keys, q_idx, lane, keys);
         }
         __syncthreads();
-        ring_update(idx, p0, tokens, ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
+        if (tree_mode) {
+            const int units = tokens * 16;
+            for (int u = static_cast<int>(threadIdx.x); u < units; u += kPrepareWarps * 32) {
+                const int token = u / 16;
+                const int chunk = u % 16;
+                const int4 value = load_vec<int4>(idx + static_cast<std::int64_t>(token) * qsa::kIdxLd +
+                                                  qsa::kIdxHeads * qsa::kIdxDim + chunk * 8);
+                store_vec(tree_idx_k_out + static_cast<std::int64_t>(token) * qsa::kIdxDim + chunk * 8,
+                          value);
+            }
+        } else {
+            ring_update(idx, p0, tokens, ring, static_cast<int>(threadIdx.x), kPrepareWarps * 32);
+        }
     } else {
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
-            prepare_row(row, idx, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm, k_norm, ring,
-                        block_keys, q_idx, lane, keys);
+            prepare_row(row, idx, positions, p0, tokens, mrope_pos, mrope_ld, rope_delta, q_norm,
+                        k_norm, ring, block_keys, q_idx, lane, keys);
         }
+    }
+}
+
+__global__ __launch_bounds__(128) void qsa_tree_commit_kernel(
+    QsaTreeCommitDesc desc, QsaKvFormat kv_format, IdxKeys idx_keys,
+    const __nv_bfloat16* __restrict__ tree_idx_k, std::int32_t tree_stride_tokens,
+    const std::int32_t* __restrict__ pos0_dev, const std::int32_t* __restrict__ n_commit_dev,
+    const std::int8_t* __restrict__ win_nodes, const std::int32_t* __restrict__ rope_delta_dev) {
+    pdl_trigger();
+    pdl_wait();
+    const int layer = static_cast<int>(blockIdx.x);
+    if (layer >= desc.num_layers) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const std::int32_t p0         = pdl_load_settled(pos0_dev);
+    const std::int32_t n          = *pdl_coherent(n_commit_dev);
+    const std::int8_t* wn         = pdl_coherent(win_nodes);
+    const std::int32_t rope_delta = rope_delta_dev != nullptr ? pdl_load_settled(rope_delta_dev) : 0;
+    if (n <= 0) return;
+
+    void* cache_k         = desc.k[layer];
+    void* cache_v         = desc.v[layer];
+    void* scale_k         = desc.k_scale[layer];
+    void* scale_v         = desc.v_scale[layer];
+    __nv_bfloat16* ring   = desc.ring[layer];
+    __nv_bfloat16* bkeys  = desc.block_keys[layer];
+    const float2* k_norm2 = reinterpret_cast<const float2*>(desc.k_norm[layer]);
+
+    for (int i = 1; i < n; ++i) {
+        const int src_node = static_cast<int>(wn[i]);
+        if (src_node == i) continue;
+        const std::int32_t src_pos = p0 + src_node;
+        const std::int32_t dst_pos = p0 + i;
+        if (kv_format == QsaKvFormat::K8V8) {
+            if (tid < 32) {
+                const int h = tid >> 4;
+                const int c = (tid & 15) * 16;
+                auto* kb = static_cast<std::uint8_t*>(cache_k);
+                store_vec(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 64) {
+                const int t2 = tid - 32;
+                const int h  = t2 >> 4;
+                const int c  = (t2 & 15) * 16;
+                auto* vb = static_cast<std::uint8_t*>(cache_v);
+                store_vec(vb + paged_kv_position_offset<256, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(vb + paged_kv_position_offset<256, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 64 + qsa::kKvHeads) {
+                const int h = tid - 64;
+                auto* ks = static_cast<__half*>(scale_k);
+                auto* vs = static_cast<__half*>(scale_v);
+                const std::int64_t s_off = paged_kv_position_offset<1, qsa::kKvHeads>(h, src_pos, 0);
+                const std::int64_t d_off = paged_kv_position_offset<1, qsa::kKvHeads>(h, dst_pos, 0);
+                ks[d_off] = ks[s_off];
+                vs[d_off] = vs[s_off];
+            }
+        } else if (kv_format == QsaKvFormat::K8V4) {
+            if (tid < 32) {
+                const int h = tid >> 4;
+                const int c = (tid & 15) * 16;
+                auto* kb = static_cast<std::uint8_t*>(cache_k);
+                store_vec(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 48) {
+                const int t2 = tid - 32;
+                const int h  = t2 >> 3;
+                const int c  = (t2 & 7) * 16;
+                auto* vb = static_cast<std::uint8_t*>(cache_v);
+                store_vec(vb + paged_kv_position_offset<128, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(vb + paged_kv_position_offset<128, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 48 + qsa::kKvHeads) {
+                const int h = tid - 48;
+                auto* ks = static_cast<__half*>(scale_k);
+                ks[paged_kv_position_offset<1, qsa::kKvHeads>(h, dst_pos, 0)] =
+                    ks[paged_kv_position_offset<1, qsa::kKvHeads>(h, src_pos, 0)];
+                auto* vs = static_cast<std::uint8_t*>(scale_v);
+                store_vec(vs + paged_kv_position_offset<16, qsa::kKvHeads>(h, dst_pos, 0),
+                          load_vec<int4>(vs + paged_kv_position_offset<16, qsa::kKvHeads>(h, src_pos, 0)));
+            }
+        } else if (kv_format == QsaKvFormat::K4V4) {
+            if (tid < 16) {
+                const int h = tid >> 3;
+                const int c = (tid & 7) * 16;
+                auto* kb = static_cast<std::uint8_t*>(cache_k);
+                store_vec(kb + paged_kv_position_offset<128, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(kb + paged_kv_position_offset<128, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 32) {
+                const int t2 = tid - 16;
+                const int h  = t2 >> 3;
+                const int c  = (t2 & 7) * 16;
+                auto* vb = static_cast<std::uint8_t*>(cache_v);
+                store_vec(vb + paged_kv_position_offset<128, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(vb + paged_kv_position_offset<128, qsa::kKvHeads>(h, src_pos, c)));
+            } else if (tid < 32 + qsa::kKvHeads) {
+                const int h = tid - 32;
+                auto* ks = static_cast<std::uint8_t*>(scale_k);
+                auto* vs = static_cast<std::uint8_t*>(scale_v);
+                store_vec(ks + paged_kv_position_offset<16, qsa::kKvHeads>(h, dst_pos, 0),
+                          load_vec<int4>(ks + paged_kv_position_offset<16, qsa::kKvHeads>(h, src_pos, 0)));
+                store_vec(vs + paged_kv_position_offset<16, qsa::kKvHeads>(h, dst_pos, 0),
+                          load_vec<int4>(vs + paged_kv_position_offset<16, qsa::kKvHeads>(h, src_pos, 0)));
+            }
+        } else {
+            if (tid < 64) {
+                const int h = tid >> 5;
+                const int c = (tid & 31) * 8;
+                auto* kb = static_cast<__nv_bfloat16*>(cache_k);
+                store_vec(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(kb + paged_kv_position_offset<256, qsa::kKvHeads>(h, src_pos, c)));
+            } else {
+                const int t2 = tid - 64;
+                const int h  = t2 >> 5;
+                const int c  = (t2 & 31) * 8;
+                auto* vb = static_cast<__nv_bfloat16*>(cache_v);
+                store_vec(vb + paged_kv_position_offset<256, qsa::kKvHeads>(h, dst_pos, c),
+                          load_vec<int4>(vb + paged_kv_position_offset<256, qsa::kKvHeads>(h, src_pos, c)));
+            }
+        }
+        __syncthreads();
+    }
+
+    const __nv_bfloat16* layer_idx_k =
+        pdl_coherent(tree_idx_k) +
+        static_cast<std::int64_t>(layer) * tree_stride_tokens * qsa::kIdxDim;
+    for (int i = 0; i < n; ++i) {
+        const int src_node = static_cast<int>(wn[i]);
+        const std::int32_t pos = p0 + i;
+        if (tid < 16) {
+            const int4 v = load_vec<int4>(
+                layer_idx_k + static_cast<std::int64_t>(src_node) * qsa::kIdxDim + tid * 8);
+            store_vec(ring + (pos % qsa::kRing) * qsa::kIdxDim + tid * 8, v);
+        }
+        __syncthreads();
+        if ((pos & (qsa::kBlock - 1)) == (qsa::kBlock - 1) && tid < 32) {
+            const int lane  = tid;
+            const int block = pos / qsa::kBlock;
+            float2 sum[2] = {make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)};
+#pragma unroll
+            for (int j = 0; j < qsa::kBlock; ++j) {
+                const int rp = block * qsa::kBlock + j;
+                const auto* raw2 = reinterpret_cast<const __nv_bfloat162*>(
+                    ring + (rp % qsa::kRing) * qsa::kIdxDim);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const float2 v = __bfloat1622float2(raw2[lane + 32 * s]);
+                    sum[s].x       = __fadd_rn(sum[s].x, v.x);
+                    sum[s].y       = __fadd_rn(sum[s].y, v.y);
+                }
+            }
+            float2 x[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
+            }
+            __nv_bfloat162 out[2];
+            idx_norm_rope_row(x, k_norm2, block * qsa::kBlock, 0, nullptr, 0, rope_delta, lane, out);
+            if (idx_keys == IdxKeys::FP4) {
+                auto* grp = reinterpret_cast<std::uint8_t*>(bkeys) +
+                            static_cast<std::int64_t>(block / kIdxFp4GroupBlocks) * kIdxFp4GroupBytes;
+                const int j = block % kIdxFp4GroupBlocks;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const float2 v = __bfloat1622float2(out[s]);
+                    float amax     = fmaxf(fabsf(v.x), fabsf(v.y));
+                    amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 1));
+                    amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 2));
+                    amax           = fmaxf(amax, __shfl_xor_sync(kFullWarpMask, amax, 4));
+                    const __nv_fp8_storage_t sc =
+                        __nv_cvt_float_to_fp8(__fdiv_rn(amax, 6.0f), __NV_SATFINITE, __NV_E4M3);
+                    const float sf = __half2float(__half(__nv_cvt_fp8_to_halfraw(sc, __NV_E4M3)));
+                    const float x0 = sf > 0.0f ? __fdiv_rn(v.x, sf) : 0.0f;
+                    const float x1 = sf > 0.0f ? __fdiv_rn(v.y, sf) : 0.0f;
+                    grp[j * kIdxFp4CodeBytes + 32 * s + lane] = quant_e2m1_pair(x0, x1);
+                    if ((lane & 7) == 0) {
+                        grp[kIdxFp4GroupBlocks * kIdxFp4CodeBytes + j * kIdxFp4ScaleBytes +
+                            4 * s + lane / 8] = sc;
+                    }
+                }
+            } else if (idx_keys == IdxKeys::FP8) {
+                auto* dst = reinterpret_cast<std::uint16_t*>(bkeys) +
+                            static_cast<std::int64_t>(block) * (qsa::kIdxDim / 2);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    dst[lane + 32 * s] =
+                        __nv_cvt_float2_to_fp8x2(__bfloat1622float2(out[s]), __NV_SATFINITE, __NV_E4M3);
+                }
+            } else {
+                auto* dst = reinterpret_cast<__nv_bfloat162*>(
+                    bkeys + static_cast<std::int64_t>(block) * qsa::kIdxDim);
+                dst[lane]      = out[0];
+                dst[lane + 32] = out[1];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1232,23 +1445,36 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
                      const int32_t* mrope_pos, int32_t mrope_ld, const int32_t* rope_delta_dev,
-                     IdxKeys keys) {
+                     IdxKeys keys, __nv_bfloat16* tree_idx_k_out) {
     if (tokens <= 0) return;
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0, stream,
                               idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev, qn, kn,
-                              ring, block_keys, q_idx, keys));
+                              ring, block_keys, q_idx, keys, tree_idx_k_out));
     } else {
         const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
         const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
         CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(grid), dim3(kPrepareWarps * 32), 0,
                               stream, idx, positions, tokens, mrope_pos, mrope_ld, rope_delta_dev,
-                              qn, kn, ring, block_keys, q_idx, keys));
+                              qn, kn, ring, block_keys, q_idx, keys,
+                              static_cast<__nv_bfloat16*>(nullptr)));
         CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx,
                               positions, tokens, ring));
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_tree_commit(const QsaTreeCommitDesc& desc, QsaKvFormat kv_format, IdxKeys idx_keys,
+                     const __nv_bfloat16* tree_idx_k, int32_t tree_stride_tokens,
+                     const int32_t* pos0_dev, const int32_t* n_commit_dev,
+                     const int8_t* win_nodes, const int32_t* rope_delta_dev,
+                     cudaStream_t stream) {
+    if (desc.num_layers <= 0) return;
+    CUDA_CHECK(pdl_launch(qsa_tree_commit_kernel, dim3(static_cast<unsigned>(desc.num_layers)),
+                          dim3(128), 0, stream, desc, kv_format, idx_keys, tree_idx_k,
+                          tree_stride_tokens, pos0_dev, n_commit_dev, win_nodes, rope_delta_dev));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1370,7 +1596,7 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_batched_ke
     const std::int32_t rope_delta = seq.rope_delta;
     const int rows = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
     for (int row = warp; row < rows; row += kPrepareWarps) {
-        prepare_row(row, seq_idx, p0, tokens, nullptr, 0, rope_delta, q_norm, k_norm, ring,
+        prepare_row(row, seq_idx, nullptr, p0, tokens, nullptr, 0, rope_delta, q_norm, k_norm, ring,
                     block_keys, seq_q_idx, lane, keys);
     }
     __syncthreads();

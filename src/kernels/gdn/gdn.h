@@ -57,7 +57,7 @@ inline constexpr std::int32_t kConvHistory    = 3;                              
 inline constexpr std::int32_t kQkvzLd         = kConvChannels + kValueDim;         // 12288
 inline constexpr std::int32_t kZOffset        = kConvChannels;                     // z columns
 inline constexpr std::int32_t kAbLd           = 2 * kValueHeads;                   // 64
-inline constexpr std::int32_t kMaxRecordWidth = 16;                                // verify width
+inline constexpr std::int32_t kMaxRecordWidth = 32;                                // 2 banks x 16 verify width
 inline constexpr std::int32_t kChunk          = 64;
 inline constexpr std::size_t kRecurrentLayerElems =
     static_cast<std::size_t>(kValueHeads) * kHeadDim * kHeadDim;                   // 524288
@@ -99,10 +99,27 @@ struct alignas(16) GdnStepControl {
 // 8..15) holds `commit` un-folded columns from the previous verify step. The next step's
 // gdn_conv/gdn_recurrent folds them in-register before processing its own tokens (zero extra HBM
 // reads of the 60 MiB/slot recurrent state) and writes its new records to `bank ^ 1`.
-struct alignas(8) GdnPendingFold {
-    std::int32_t commit;
-    std::int32_t bank;
+inline constexpr std::int32_t kGdnIdentityColMapLo = static_cast<std::int32_t>(0x76543210u);
+inline constexpr std::int32_t kGdnIdentityColMapHi = static_cast<std::int32_t>(0xFEDCBA98u);
+inline constexpr std::uint64_t kGdnIdentityColMap  = 0xFEDCBA9876543210ULL;
+
+struct alignas(16) GdnPendingFold {
+    std::int32_t commit     = 0;
+    std::int32_t bank       = 0;
+    std::int32_t col_map_lo = kGdnIdentityColMapLo;  // steps 0..7 (4 bits/step)
+    std::int32_t col_map_hi = kGdnIdentityColMapHi;  // steps 8..15 (4 bits/step)
 };
+
+__host__ __device__ __forceinline__ std::uint64_t gdn_pending_col_map(const GdnPendingFold& pf) {
+    return static_cast<std::uint64_t>(static_cast<std::uint32_t>(pf.col_map_lo)) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pf.col_map_hi)) << 32);
+}
+
+__host__ __device__ __forceinline__ int gdn_pending_col(const GdnPendingFold& pf, int i) {
+    const std::uint32_t w = (i < 8) ? static_cast<std::uint32_t>(pf.col_map_lo)
+                                    : static_cast<std::uint32_t>(pf.col_map_hi);
+    return static_cast<int>((w >> (4 * (i & 7))) & 0xFu);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Verify records for all 30 layers, width capacity 16 (two 8-column banks per (slot, layer)):
@@ -138,7 +155,7 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
                      std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream,
-                     std::int32_t batch = 1);
+                     std::int32_t batch = 1, const std::int8_t* tree_parent = nullptr);
 
 // Prefill (eager), any T >= 1: reads history `state_in`, writes conv_out and the trailing
 // history to `state_out` (may alias state_in).
@@ -179,7 +196,10 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
                           std::int32_t batch = 1,
-                          const GdnFusedGate* fused_gate = nullptr);
+                          const GdnFusedGate* fused_gate = nullptr,
+                          const std::int8_t* tree_parent = nullptr,
+                          const std::int8_t* tree_depth = nullptr,
+                          const std::uint16_t* tree_branch_mask = nullptr);
 
 // One launch for layers [layer_begin, layer_end) (and all `batch` sequences): replays record
 // columns [0, commit[b]) from source_slot into destination_slot.

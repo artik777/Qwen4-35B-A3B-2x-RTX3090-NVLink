@@ -241,12 +241,28 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
                 false, TpShard::ColHalf);
     };
 
+    static const bool dense_int8_cfg = [] {
+        const char* v = std::getenv("QWENGINE_DENSE_INT8");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool dense_h64_cfg = [] {
+        const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+
+        static const bool lm_head_int8_cfg = [] {
+        const char* v = std::getenv("QWENGINE_LM_HEAD_INT8");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     // Main model dense weights.
     if constexpr (kTpSize > 1) {
         if (tp_rank == 0) {
             add_fp8(&w.lm_head_full_, kVocab, kHidden, {"lm_head.weight"}, false, TpShard::None);
         } else {
             add_fp8(&w.lm_head_, kLocalVocab, kHidden, {"lm_head.weight"}, false, TpShard::RowEach);
+        }
+        if (dense_int8_cfg && dense_h64_cfg && lm_head_int8_cfg && !options.dense_bf16) {
+            add_fp8(&w.lm_head_int8_, kLocalVocab, kHidden, {"lm_head.weight"}, false, TpShard::RowEach);
         }
     } else {
         add_fp8(&w.lm_head_, kVocab, kHidden, {"lm_head.weight"});
@@ -331,15 +347,6 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }
     } stage_ev_guard{stage_done};
 
-    static const bool dense_int8_cfg = [] {
-        const char* v = std::getenv("QWENGINE_DENSE_INT8");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    static const bool dense_h64_cfg = [] {
-        const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-
     struct DenseChunk {
         std::size_t plan_idx  = 0;
         std::int32_t row0     = 0;
@@ -367,7 +374,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             dst->bf16   = options.dense_bf16
                               ? reinterpret_cast<const __nv_bfloat16*>(d16_base + it.bf16_off)
                               : nullptr;
-            use_int8    = dense_int8_cfg && it.n != kVocab && it.n != kLocalVocab && it.n != 32768 && (it.k % 64) == 0;
+            use_int8    = dense_int8_cfg && (it.target_ptr == &w.lm_head_int8_ || (it.n != kVocab && it.n != kLocalVocab && it.n != 32768)) && (it.k % 64) == 0;
             use_h64     = use_int8 && dense_h64_cfg;
             dst->n       = it.n;
             dst->k       = it.k;

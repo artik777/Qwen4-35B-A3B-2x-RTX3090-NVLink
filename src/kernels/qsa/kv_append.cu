@@ -208,7 +208,8 @@ __global__ __launch_bounds__(Warps * 32, Warps == 1 ? 8 : 4) void qsa_qk_norm_ro
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ mrope_pos, std::int32_t mrope_ld,
-    const std::int32_t* __restrict__ rope_delta_dev, __nv_bfloat162* __restrict__ q_out,
+    const std::int32_t* __restrict__ rope_delta_dev, const std::int32_t* __restrict__ kv_pos0_dev,
+    __nv_bfloat162* __restrict__ q_out,
     void* __restrict__ cache_k, void* __restrict__ cache_v, void* __restrict__ scale_k,
     void* __restrict__ scale_v, std::int32_t total_units) {
     __shared__ __nv_bfloat162 s_k[Warps][kFusedHeadPairs];
@@ -228,7 +229,8 @@ __global__ __launch_bounds__(Warps * 32, Warps == 1 ? 8 : 4) void qsa_qk_norm_ro
     if (sub >= qsa::kHeads + qsa::kKvHeads) {
         // V head: directly quantize/copy V from qkv into cache_v.
         const int kv_head  = sub - (qsa::kHeads + qsa::kKvHeads);
-        const int position = pdl_load_settled(&positions[token]);
+        const int position = kv_pos0_dev != nullptr ? (pdl_load_settled(kv_pos0_dev) + token)
+                                                    : pdl_load_settled(&positions[token]);
         const int page     = paged_kv_physical_page(position);
         const int offset   = position & kPagedKVPageMask;
         pdl_wait();
@@ -310,8 +312,10 @@ __global__ __launch_bounds__(Warps * 32, Warps == 1 ? 8 : 4) void qsa_qk_norm_ro
         for (int step = 0; step < 4; ++step) s_k[warp][lane + step * kWarpSize] = out[step];
         __syncwarp();
         const auto* k_smem = reinterpret_cast<const __nv_bfloat16*>(s_k[warp]);
-        const int page     = paged_kv_physical_page(position);
-        const int offset   = position & kPagedKVPageMask;
+        const int kv_pos   = kv_pos0_dev != nullptr ? (pdl_load_settled(kv_pos0_dev) + token)
+                                                    : position;
+        const int page     = paged_kv_physical_page(kv_pos);
+        const int offset   = kv_pos & kPagedKVPageMask;
         if constexpr (Fmt == QsaKvFormat::K8V8 || Fmt == QsaKvFormat::K8V4) {
             append_fp8_row(k_smem, static_cast<std::uint8_t*>(cache_k),
                            static_cast<__half*>(scale_k), kv_head, page, offset, lane);
@@ -321,7 +325,7 @@ __global__ __launch_bounds__(Warps * 32, Warps == 1 ? 8 : 4) void qsa_qk_norm_ro
                              s_nvfp4[warp]);
         } else {
             const std::int64_t dst =
-                paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, position, lane * 8);
+                paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, kv_pos, lane * 8);
             store_vec(static_cast<__nv_bfloat16*>(cache_k) + dst,
                       load_vec<int4>(k_smem + lane * 8));
         }
@@ -418,7 +422,7 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* /*k_scratch*/,
                                 cudaStream_t stream, const int32_t* mrope_pos, int32_t mrope_ld,
-                                const int32_t* rope_delta_dev) {
+                                const int32_t* rope_delta_dev, const int32_t* kv_pos0_dev) {
     if (tokens <= 0) return;
     const std::int32_t total_units = tokens * kFusedUnitsPerToken;
     auto* q2                       = reinterpret_cast<__nv_bfloat162*>(q_out);
@@ -429,13 +433,13 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
             const dim3 grid(static_cast<unsigned>((total_units + W - 1) / W));
             CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<Fmt, W>, grid, dim3(W * 32), 0,
                                   stream, qkv, q_norm, k_norm, positions, mrope_pos, mrope_ld,
-                                  rope_delta_dev, q2, cache.k, cache.v, cache.k_scale,
+                                  rope_delta_dev, kv_pos0_dev, q2, cache.k, cache.v, cache.k_scale,
                                   cache.v_scale, total_units));
         } else {
             const dim3 grid(static_cast<unsigned>(total_units));
             CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<Fmt, 1>, grid, dim3(32), 0,
                                   stream, qkv, q_norm, k_norm, positions, mrope_pos, mrope_ld,
-                                  rope_delta_dev, q2, cache.k, cache.v, cache.k_scale,
+                                  rope_delta_dev, kv_pos0_dev, q2, cache.k, cache.v, cache.k_scale,
                                   cache.v_scale, total_units));
         }
     };

@@ -42,14 +42,33 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8, true, Int8, H64>;
     return launch_fp8_simt<Geometry, kKind, 16, C16, false, Int8>;
 }
+
+using Tile8Sm86  = Fp8A16KSplitSchedule<4, 8, 2, Fp8A16KSplitCache::Default,
+                                        Fp8A16KSplitCache::Default,
+                                        Fp8A16KSplitActivationStage::ActiveOnly, 2>;
+using Tile16Sm86 = Fp8A16KSplitSchedule<4, 16, 2, Fp8A16KSplitCache::Default,
+                                        Fp8A16KSplitCache::Default,
+                                        Fp8A16KSplitActivationStage::ActiveOnly, 2>;
+
+template <bool Int8>
+void launch_a16_shared_up(const Fp8Call& call) {
+    if (!current_device_supports_cluster() && call.tokens > kFp8A16MaxVerifyTokens &&
+        call.tokens <= 95) {
+        if (call.tokens <= 32) {
+            return launch_fp8_ksplit_tiled<Geometry, kKind, 8, Tile8Sm86, Int8>(call);
+        }
+        return launch_fp8_ksplit_tiled<Geometry, kKind, 16, Tile16Sm86, Int8>(call);
+    }
+    launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<Int8>, Geometry>, Int8>(call);
+}
 } // namespace
 
 const Fp8ShapeEntry kFp8N512K2048SwiGlu{
     512, 2048, kKind,
-    launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
+    launch_a16_shared_up<false>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
     256,
-    launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, true>,
+    launch_a16_shared_up<true>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
     256,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,

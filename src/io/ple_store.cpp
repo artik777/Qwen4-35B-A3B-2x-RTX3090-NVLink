@@ -13,6 +13,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "core/sysio.h"
 #if defined(__x86_64__) || defined(_M_X64)
@@ -170,6 +174,11 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
     const char* int4_env = std::getenv("QWENGINE_PLE_INT4");
     int4_                = allow_int4 && (int4_env != nullptr && std::atoi(int4_env) != 0);
     row_bytes_           = int4_ ? kNgramInt4RowBytes : kNgramRowBytes;
+    const char* res_env  = std::getenv("QWENGINE_PLE_RESIDENT_FP8");
+    const bool use_res_fp8 =
+        !int4_ &&
+        ((res_env != nullptr) ? (std::atoi(res_env) != 0)
+                              : (query_mem_available_bytes() >= (32ULL << 30)));
 
     // Record every shard location; mmap unique safetensors files unless opt-in INT4 resident mode
     // is enabled (QWENGINE_PLE_INT4=1 packs all 128 shards into 10.73 GiB anonymous RAM).
@@ -192,7 +201,7 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
                 throw std::runtime_error("PleStore: unequal shard row count in " + name);
             }
             shard_locs_[std::size_t(s)] = ShardLocation{ref.file->path(), ref->offset, ref->bytes};
-            if (!int4_) {
+            if (!int4_ && !use_res_fp8) {
                 auto it = file_map.find(ref.file);
                 if (it == file_map.end()) {
                     const std::size_t len = static_cast<std::size_t>(ref.file->file_size());
@@ -217,6 +226,7 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
         }
 #endif
         if (int4_) load_resident_int4();
+        else if (use_res_fp8) load_resident_fp8();
         else {
             mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
             next_residency_check_ = 262144;
@@ -259,6 +269,88 @@ void PleStore::read_shard(int s, void* dst) const {
     sys::close_fd(fd);
 }
 
+
+#if defined(__linux__)
+static void numa_interleave_region(void* buf, std::size_t bytes) noexcept {
+    // Build bitmask of online NUMA nodes from /sys/devices/system/node/node*
+    unsigned long nodemask = 0;
+    for (int n = 0; n < 64; ++n) {
+        std::string p = "/sys/devices/system/node/node" + std::to_string(n);
+        if (::access(p.c_str(), F_OK) == 0) nodemask |= (1UL << n);
+    }
+    if (nodemask == 0 || (nodemask & (nodemask - 1)) == 0) return;  // single-node host
+    // MPOL_INTERLEAVE = 3, MPOL_MF_MOVE = 2 (no-op on untouched anonymous pages)
+#ifdef SYS_mbind
+    (void)::syscall(SYS_mbind, buf, bytes, 3 /*MPOL_INTERLEAVE*/, &nodemask, 64UL, 0U);
+#endif
+}
+#else
+static void numa_interleave_region(void*, std::size_t) noexcept {}
+#endif
+
+void PleStore::load_resident_fp8() {
+    const auto t0                       = std::chrono::steady_clock::now();
+    const std::uint64_t dst_shard_bytes = params_.shard_rows * kNgramRowBytes;
+    const std::size_t total             = static_cast<std::size_t>(dst_shard_bytes * kNgramShards);
+    constexpr std::size_t kHugePageBytes = 2ULL << 20;
+    const std::size_t alloc_bytes =
+        (total + kHugePageBytes - 1) & ~(kHugePageBytes - 1);
+    void* buf = sys::alloc_aligned_region(alloc_bytes, kHugePageBytes);
+    numa_interleave_region(buf, alloc_bytes);
+    (void)sys::advise_hugepage(buf, alloc_bytes);
+    resident_buf_   = buf;
+    resident_bytes_ = alloc_bytes;
+    auto* base      = static_cast<std::uint8_t*>(buf);
+    for (int s = 0; s < kNgramShards; ++s) {
+        shard_base_[std::size_t(s)] = base + static_cast<std::size_t>(s) * dst_shard_bytes;
+    }
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t n_threads = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
+    std::atomic<int> next_shard{0};
+    std::mutex err_mu;
+    std::exception_ptr err;
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (std::size_t t = 0; t < n_threads; ++t) {
+        threads.emplace_back([&] {
+            try {
+                for (;;) {
+                    const int s = next_shard.fetch_add(1, std::memory_order_relaxed);
+                    if (s >= kNgramShards) return;
+                    const ShardLocation& loc = shard_locs_[std::size_t(s)];
+                    const int fd             = sys::open_read(loc.path);
+                    if (fd < 0) {
+                        throw std::runtime_error("PleStore: cannot open " + loc.path.string() +
+                                                 ": " + std::strerror(errno));
+                    }
+                    try {
+                        auto* dst = base + static_cast<std::size_t>(s) * dst_shard_bytes;
+                        pread_exact(fd, dst, static_cast<std::size_t>(dst_shard_bytes),
+                                    loc.offset, loc.path.string());
+                        sys::advise_dontneed(fd, loc.offset, loc.bytes);
+                    } catch (...) {
+                        sys::close_fd(fd);
+                        throw;
+                    }
+                    sys::close_fd(fd);
+                }
+            } catch (...) {
+                std::lock_guard lock(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    if (err) std::rethrow_exception(err);
+    mappings_resident_.store(true, std::memory_order_relaxed);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    spdlog::info("PleStore: loaded resident NUMA-interleaved HugePage FP8 PLE ({:.2f} GiB in {:.0f} ms)",
+                 double(total) / double(1ULL << 30), ms);
+}
+
 void PleStore::load_resident_int4() {
     const auto t0                       = std::chrono::steady_clock::now();
     const std::uint64_t dst_shard_bytes = params_.shard_rows * kNgramInt4RowBytes;
@@ -275,6 +367,7 @@ void PleStore::load_resident_int4() {
     const std::size_t alloc_bytes =
         (total + kHugePageBytes - 1) & ~(kHugePageBytes - 1);
     void* buf = sys::alloc_aligned_region(alloc_bytes, kHugePageBytes);
+    numa_interleave_region(buf, alloc_bytes);
     (void)sys::advise_hugepage(buf, alloc_bytes);
     resident_buf_   = buf;
     resident_bytes_ = alloc_bytes;
@@ -453,7 +546,7 @@ void PleStore::start_background_prewarm(bool allow_partial) {
                 while (prewarm_pause_.load(std::memory_order_relaxed) > 0 &&
                        !prewarm_stop_.load(std::memory_order_relaxed)) {
                     paused = true;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
                 if (prewarm_stop_.load(std::memory_order_relaxed)) break;
                 if (recheck && (paused || since_check >= kCheckBytes) && !reserve_left()) break;
@@ -501,27 +594,48 @@ void PleStore::refresh_residency() noexcept {
 void PleStore::ensure_gather_pool() {
     if (!workers_.empty()) return;
     const unsigned hw       = std::thread::hardware_concurrency();
-    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
-    pool_stop_              = false;
+    // 8 hot workers match Threadripper 8-channel DDR4 without contending with 32 HTTP threads.
+    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 24U);
+    pool_stop_.store(false, std::memory_order_relaxed);
     workers_.reserve(count);
     for (std::size_t w = 0; w < count; ++w) {
         workers_.emplace_back([this] {
             std::uint64_t seen = 0;
             for (;;) {
-                const std::uint64_t* ids = nullptr;
-                std::uint8_t* staging    = nullptr;
-                std::size_t total        = 0;
-                std::size_t chunk        = 64;
-                {
-                    std::unique_lock lock(pool_mu_);
-                    pool_cv_.wait(lock, [&] { return pool_stop_ || job_gen_ != seen; });
-                    if (pool_stop_) return;
-                    seen    = job_gen_;
-                    ids     = job_ids_;
-                    staging = job_staging_;
-                    total   = job_total_;
-                    chunk   = job_chunk_;
+                // Spin lock-free in userspace for up to 50 ms during active serving so C1/C32
+                // steps wake PLE workers in <0.5 us (eliminating 1-8 ms Linux futex jitter).
+                std::uint64_t gen = job_gen_.load(std::memory_order_acquire);
+                if (gen == seen && !pool_stop_.load(std::memory_order_acquire)) {
+                    const auto spin_start = std::chrono::steady_clock::now();
+                    for (int iter = 0; ; ++iter) {
+                        gen = job_gen_.load(std::memory_order_acquire);
+                        if (gen != seen || pool_stop_.load(std::memory_order_acquire)) break;
+#if defined(__x86_64__) || defined(_M_X64)
+                        _mm_pause();
+#endif
+                        if ((iter & 255) == 255) {
+                            if (std::chrono::steady_clock::now() - spin_start >= std::chrono::milliseconds(100)) {
+                                break;
+                            }
+                        }
+                    }
                 }
+                if (gen == seen && !pool_stop_.load(std::memory_order_acquire)) {
+                    std::unique_lock lock(pool_mu_);
+                    sleeping_workers_.fetch_add(1, std::memory_order_acq_rel);
+                    pool_cv_.wait(lock, [&] {
+                        return pool_stop_.load(std::memory_order_acquire) ||
+                               job_gen_.load(std::memory_order_acquire) != seen;
+                    });
+                    sleeping_workers_.fetch_sub(1, std::memory_order_acq_rel);
+                    gen = job_gen_.load(std::memory_order_acquire);
+                }
+                if (pool_stop_.load(std::memory_order_acquire)) return;
+                seen = gen;
+                const std::uint64_t* ids = job_ids_;
+                std::uint8_t* staging    = job_staging_;
+                const std::size_t total  = job_total_;
+                const std::size_t chunk  = job_chunk_;
                 run_work_steal(ids, staging, total, chunk);
                 workers_left_.fetch_sub(1, std::memory_order_release);
             }
@@ -537,7 +651,7 @@ void PleStore::stop_gather_pool() {
     if (workers_.empty()) return;
     {
         std::lock_guard lock(pool_mu_);
-        pool_stop_ = true;
+        pool_stop_.store(true, std::memory_order_release);
     }
     pool_cv_.notify_all();
     for (auto& t : workers_) {
@@ -565,7 +679,7 @@ const std::uint8_t* PleStore::row_address(std::uint64_t row) const noexcept {
 
 void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                             std::size_t end) const noexcept {
-    constexpr std::size_t kPrefetchAhead = 8;
+    constexpr std::size_t kPrefetchAhead = 16;
     const std::size_t rb                 = row_bytes_;
     const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* { return row_address(ids[i]); };
     const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
@@ -684,20 +798,20 @@ void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramH
 }
 
 void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n) {
-    {
-        std::lock_guard lock(pool_mu_);
-        job_ids_     = async_ids_;
-        job_staging_ = staging;
-        job_total_   = n;
-        job_chunk_   = std::max<std::size_t>(8, n / std::max<std::size_t>(1, workers_.size() * 4));
-        job_advise_next_.store(0, std::memory_order_relaxed);
-        job_next_.store(0, std::memory_order_relaxed);
-        job_done_.store(0, std::memory_order_relaxed);
-        workers_left_.store(workers_.size(), std::memory_order_release);
-        ++job_gen_;
-    }
+    job_ids_     = async_ids_;
+    job_staging_ = staging;
+    job_total_   = n;
+    job_chunk_   = std::max<std::size_t>(8, n / std::max<std::size_t>(1, workers_.size() * 4));
+    job_advise_next_.store(0, std::memory_order_relaxed);
+    job_next_.store(0, std::memory_order_relaxed);
+    job_done_.store(0, std::memory_order_relaxed);
+    workers_left_.store(workers_.size(), std::memory_order_release);
+    job_gen_.fetch_add(1, std::memory_order_release);
     async_active_ = true;
-    pool_cv_.notify_all();
+    if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard lock(pool_mu_);
+        pool_cv_.notify_all();
+    }
 }
 
 void PleStore::gather_tokens_finish() {
@@ -740,19 +854,19 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
 #endif
         }
         const std::size_t chunk = std::max<std::size_t>(64, n / (workers_.size() * 4));
-        {
+        job_ids_     = ids;
+        job_staging_ = staging;
+        job_total_   = n;
+        job_chunk_   = chunk;
+        job_advise_next_.store(0, std::memory_order_relaxed);
+        job_next_.store(0, std::memory_order_relaxed);
+        job_done_.store(0, std::memory_order_relaxed);
+        workers_left_.store(workers_.size(), std::memory_order_release);
+        job_gen_.fetch_add(1, std::memory_order_release);
+        if (sleeping_workers_.load(std::memory_order_acquire) > 0) {
             std::lock_guard lock(pool_mu_);
-            job_ids_     = ids;
-            job_staging_ = staging;
-            job_total_   = n;
-            job_chunk_   = chunk;
-            job_advise_next_.store(0, std::memory_order_relaxed);
-            job_next_.store(0, std::memory_order_relaxed);
-            job_done_.store(0, std::memory_order_relaxed);
-            workers_left_.store(workers_.size(), std::memory_order_release);
-            ++job_gen_;
+            pool_cv_.notify_all();
         }
-        pool_cv_.notify_all();
         run_work_steal(ids, staging, n, chunk);
         while (job_done_.load(std::memory_order_acquire) < n ||
                workers_left_.load(std::memory_order_acquire) > 0) {

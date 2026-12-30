@@ -34,6 +34,17 @@ using Tile16 = Fp8A16KSplitSchedule<8, 16, 1, Fp8A16KSplitCache::Default,
                                     Fp8A16KSplitCache::Streaming,
                                     Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
+template <Fp8MmaMode Mode>
+void launch_a8_2048(const Fp8Call& call) {
+    if (call.tokens <= 128) {
+        return launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Mode>(call);
+    }
+    if (call.tokens <= 256) {
+        return launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8Rows64GroupedSchedule, Mode>(call);
+    }
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Mode>(call);
+}
+
 template <bool Int8 = false, bool H64 = false>
 Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 1) {
@@ -58,13 +69,13 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 const Fp8ShapeEntry kFp8N2048K2048F32{
     2048, 2048, kKind,
     launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
+    launch_a8_2048<Fp8MmaMode::Fp8Block64>,
     256,
     launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, true>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
+    launch_a8_2048<Fp8MmaMode::Int8Block64>,
     256,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>,
+    launch_a8_2048<Fp8MmaMode::Int8Token>,
     // Batched steps: 128 row tiles leave this one-wave K-split latency-bound (16 groups of K in
     // sequence per CTA); 2-CTA clusters halve each CTA's K walk. In-model (CUPTI) at 16 / 32 rows:
     // 9.4-10.0 / 20.7-21.6 us vs 11.1 / 23.3-23.9 us unclustered. 33..64 rows: Tile32K128 GEMM.

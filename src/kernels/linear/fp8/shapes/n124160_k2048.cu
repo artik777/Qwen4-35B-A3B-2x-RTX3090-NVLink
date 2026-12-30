@@ -1,4 +1,6 @@
-// lm_head [248320,2048] -> FP32 logits; A16 only (BF16 activations keep logit precision).
+// lm_head [124160,2048] -> FP32 logits / fused Block-Argmax.
+// Dual FP8 A16 (T < 128, 100% lossless) + INT8_H64 A8 (T >= 128, 238 TOPS).
+#include "kernels/linear/fp8/fp8_a8_schedule.cuh"
 #include "kernels/linear/fp8/fp8_launch.cuh"
 
 namespace qwengine::kernels::detail {
@@ -11,44 +13,51 @@ template <int Tile>
 using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 1 : 2,
                                     Fp8A16KSplitCache::Default, Fp8A16KSplitCache::EvictFirst>;
 
-using Main128 = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
-using Tail64  = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;
-using Tail96  = Fp8A16GemmSchedule<64, 96, 64, 64, 16, 2, 2>;
+using Main128   = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
+using Tail64    = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;
+using Tail96    = Fp8A16GemmSchedule<64, 96, 64, 64, 16, 2, 2>;
+using Batched32 = Fp8A16GemmTile64x32K128;
 
+template <bool Int8 = false>
 void launch_small(const Fp8Call& call) {
-    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
-    if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit<8>>(call);
-    if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit<16>>(call);
-    if (call.tokens <= 24) return launch_fp8_ksplit<Geometry, kKind, 24, KSplit<24>>(call);
-    if (call.tokens <= 32) return launch_fp8_ksplit<Geometry, kKind, 32, KSplit<32>>(call);
-    if (call.tokens <= 40) return launch_fp8_ksplit<Geometry, kKind, 40, KSplit<40>>(call);
-    return launch_fp8_ksplit<Geometry, kKind, 48, KSplit<48>>(call);
+    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8>(call);
+    if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit<8>, Int8>(call);
+    if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit<16>, Int8>(call);
+    if (call.tokens <= 24) return launch_fp8_ksplit<Geometry, kKind, 24, KSplit<24>, Int8>(call);
+    if (call.tokens <= 32) return launch_fp8_ksplit<Geometry, kKind, 32, KSplit<32>, Int8>(call);
+    if (call.tokens <= 40) return launch_fp8_ksplit<Geometry, kKind, 40, KSplit<40>, Int8>(call);
+    return launch_fp8_ksplit<Geometry, kKind, 48, KSplit<48>, Int8>(call);
 }
 
-constexpr std::int32_t kGemmMinTokens = 42;
+constexpr std::int32_t kGemmMinTokens = 33;
 
+template <bool Int8 = false>
 void launch_tail(const Fp8Call& call) {
-    if (call.tokens < kGemmMinTokens) return launch_small(call);
-    if (call.tokens <= Tail64::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail64>(call);
-    launch_fp8_a16_gemm<Geometry, kKind, Tail96>(call);
+    if (call.tokens < kGemmMinTokens) return launch_small<Int8>(call);
+    if (call.tokens <= Tail64::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail64, Int8>(call);
+    launch_fp8_a16_gemm<Geometry, kKind, Tail96, Int8>(call);
 }
 
+template <bool Int8 = false>
 void launch_a16(const Fp8Call& call) {
     const std::int32_t tokens = call.tokens;
-    if (tokens < kGemmMinTokens) return launch_small(call);
-    if (tokens <= Tail64::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail64>(call);
-    if (tokens <= Tail96::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail96>(call);
-    if (tokens <= Main128::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Main128>(call);
+    if (tokens >= 17 && tokens <= 32 && call.epilogue->argmax_keys != nullptr) {
+        return launch_fp8_a16_gemm<Geometry, kKind, Batched32, Int8>(call);
+    }
+    if (tokens < kGemmMinTokens) return launch_small<Int8>(call);
+    if (tokens <= Tail64::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail64, Int8>(call);
+    if (tokens <= Tail96::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Tail96, Int8>(call);
+    if (tokens <= Main128::kBlockTokens) return launch_fp8_a16_gemm<Geometry, kKind, Main128, Int8>(call);
     if ((tokens >= 129 && tokens <= 192) || (tokens >= 257 && tokens <= 288)) {
-        return launch_fp8_a16_gemm<Geometry, kKind, Tail96>(call);
+        return launch_fp8_a16_gemm<Geometry, kKind, Tail96, Int8>(call);
     }
     const std::int32_t tail = tokens % Main128::kBlockTokens;
     if (tail == 0 || tail > Tail96::kBlockTokens) {
-        return launch_fp8_a16_gemm<Geometry, kKind, Main128>(call);
+        return launch_fp8_a16_gemm<Geometry, kKind, Main128, Int8>(call);
     }
     Fp8Call prefix = call;
     prefix.tokens  = tokens - tail;
-    launch_fp8_a16_gemm<Geometry, kKind, Main128>(prefix);
+    launch_fp8_a16_gemm<Geometry, kKind, Main128, Int8>(prefix);
 
     const LinearEpilogueParams epilogue =
         offset_epilogue_tokens(*call.epilogue, prefix.tokens, Geometry::kOutputRows);
@@ -56,18 +65,26 @@ void launch_a16(const Fp8Call& call) {
     rest.x        = call.x + static_cast<std::int64_t>(prefix.tokens) * Geometry::kInputRows;
     rest.tokens   = tail;
     rest.epilogue = &epilogue;
-    launch_tail(rest);
+    launch_tail<Int8>(rest);
 }
-using Batched32 = Fp8A16GemmTile64x32K128;
+
+void launch_a8_int8_h64(const Fp8Call& call) {
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 64, Fp8A8DefaultSchedule,
+                  Fp8MmaMode::Int8Token>(call);
+}
+void launch_a8_int8_b64(const Fp8Call& call) {
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 64, Fp8A8DefaultSchedule,
+                  Fp8MmaMode::Int8Block64>(call);
+}
 } // namespace
 
-// Batched verify steps (BatchRunner, B x W rows): at 17..32 rows a 64 x 32 GEMM tile with a
-// 128-wide K step reads the activations from L2 once per 64 rows instead of once per 16-row K-split
-// CTA (2 GB of L2 reads at 32 rows). In-model (CUPTI) at 32 rows: 319-358 us vs 405-446 us; at
-// 16 rows the K-split stays (317-361 us vs 324-342 us for 64 x 16 and 128 x 16 tiles).
 const Fp8ShapeEntry kFp8N124160K2048{
-    124160, 2048, kKind, launch_a16, nullptr, kFp8AutoNeverA8, nullptr, nullptr, kFp8AutoNeverA8,
-    nullptr, nullptr,
-    launch_fp8_a16_batched<launch_a16, launch_a16, launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>,
-                           launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>, launch_a16>};
+    124160, 2048, kKind,
+    launch_a16<false>, nullptr, kFp8AutoNeverA8,
+    launch_a16<true>, launch_a8_int8_b64, 128,
+    nullptr, launch_a8_int8_h64,
+    launch_fp8_a16_batched<launch_a16<false>, launch_a16<false>,
+                           launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>,
+                           launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>,
+                           launch_a16<false>>};
 } // namespace qwengine::kernels::detail

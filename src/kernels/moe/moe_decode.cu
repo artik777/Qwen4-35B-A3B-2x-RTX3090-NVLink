@@ -29,7 +29,7 @@ constexpr int H = dims::kHidden;            // 2048
 constexpr int I = dims::kExpertInter;       // 512
 constexpr int E = dims::kExperts;           // 256
 constexpr int TOPK = dims::kTopK;           // 8
-constexpr int MAXM = dims::kMaxStepTokens;  // 8
+constexpr int MAXM = 8;  // decode kernel width; T=9..64 uses bit-exact grouped MoE
 constexpr int TILE = 16;                    // weight rows per block
 constexpr int UP_WARPS = 4;                 // 4 warps x 4 strided pipelined 128-col chunks = H
 constexpr int UP_ITERS = (H / 128) / UP_WARPS;
@@ -509,14 +509,14 @@ __device__ __forceinline__ float pdl_load_settled_f32(const float* p) {
     return v;
 }
 
-template <int MaxM, int DownPar = DOWN_PAR>
+template <int MaxM, int DownPar = DOWN_PAR, bool PartialBf16 = false>
 __global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, (I == 256) ? 2 : 1)
 moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ idx,
                                const float* __restrict__ wts, const std::uint8_t* __restrict__ w,
                                const std::uint8_t* __restrict__ ws,
                                const float* __restrict__ wfactor, int M,
                                const float* __restrict__ y_shared, const float* __restrict__ inj,
-                               float* __restrict__ X) {
+                               void* __restrict__ X_raw) {
     constexpr int K = I, R = H;
     constexpr int CB = K / 2, SB = K / 16;
     constexpr int kDownWarps = DOWN_GROUPS * DownPar;
@@ -629,19 +629,25 @@ moe_down_combine_decode_kernel(const __nv_bfloat16* __restrict__ act, const int*
         if (y_shared != nullptr) {
             acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
         }
-        if (inj == nullptr) {
-            pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+        if constexpr (PartialBf16) {
+            auto* Xb = static_cast<__nv_bfloat16*>(X_raw);
+            pdl_coherent(Xb)[static_cast<std::size_t>(n) * H + ch] = __float2bfloat16_rn(acc);
         } else {
-            const float* injp = inj + static_cast<std::size_t>(n) * 4;
-            const float i0 = ld_dep(injp + 0);
-            const float i1 = ld_dep(injp + 1);
-            const float i2 = ld_dep(injp + 2);
-            const float i3 = ld_dep(injp + 3);
-            float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
-            xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
-            xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
-            xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
-            xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+            auto* X = static_cast<float*>(X_raw);
+            if (inj == nullptr) {
+                pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+            } else {
+                const float* injp = inj + static_cast<std::size_t>(n) * 4;
+                const float i0 = ld_dep(injp + 0);
+                const float i1 = ld_dep(injp + 1);
+                const float i2 = ld_dep(injp + 2);
+                const float i3 = ld_dep(injp + 3);
+                float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+                xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
+                xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
+                xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
+                xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+            }
         }
     }
 }
@@ -816,14 +822,14 @@ moe_up_grouped_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict
 // One CTA per 16 output channels, DownPar work items in flight (moe_down_combine_decode_kernel's
 // loop), then the same per-row combine over all T rows. ybuf (T x 8 slots x 16 channels) is
 // dynamic shared memory.
-template <int DownPar>
+template <int DownPar, bool PartialBf16 = false>
 __global__ void __launch_bounds__(DOWN_GROUPS * DownPar * 32, (I == 256) ? 2 : 1)
 moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __restrict__ wts,
                         const int* __restrict__ pairs, const int* __restrict__ items,
                         const int* __restrict__ n_items_ptr, const std::uint8_t* __restrict__ w,
                         const std::uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                         int T, const float* __restrict__ y_shared, const float* __restrict__ inj,
-                        float* __restrict__ X) {
+                        void* __restrict__ X_raw) {
     constexpr int K = I, R = H;
     constexpr int CB = K / 2, SB = K / 16;
     constexpr int kDownWarps  = DOWN_GROUPS * DownPar;
@@ -921,19 +927,25 @@ moe_down_grouped_kernel(const __nv_bfloat16* __restrict__ act, const float* __re
         if (y_shared != nullptr) {
             acc += ld_dep(y_shared + static_cast<std::size_t>(n) * H + ch);
         }
-        if (inj == nullptr) {
-            pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+        if constexpr (PartialBf16) {
+            auto* Xb = static_cast<__nv_bfloat16*>(X_raw);
+            pdl_coherent(Xb)[static_cast<std::size_t>(n) * H + ch] = __float2bfloat16_rn(acc);
         } else {
-            const float* injp = inj + static_cast<std::size_t>(n) * 4;
-            const float i0 = ld_dep(injp + 0);
-            const float i1 = ld_dep(injp + 1);
-            const float i2 = ld_dep(injp + 2);
-            const float i3 = ld_dep(injp + 3);
-            float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
-            xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
-            xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
-            xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
-            xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+            auto* X = static_cast<float*>(X_raw);
+            if (inj == nullptr) {
+                pdl_coherent(X)[static_cast<std::size_t>(n) * H + ch] = acc;
+            } else {
+                const float* injp = inj + static_cast<std::size_t>(n) * 4;
+                const float i0 = ld_dep(injp + 0);
+                const float i1 = ld_dep(injp + 1);
+                const float i2 = ld_dep(injp + 2);
+                const float i3 = ld_dep(injp + 3);
+                float* xbase = pdl_coherent(X) + static_cast<std::size_t>(n) * dims::kStreamHidden + ch;
+                xbase[0 * H] = fmaf(i0, acc, xbase[0 * H]);
+                xbase[1 * H] = fmaf(i1, acc, xbase[1 * H]);
+                xbase[2 * H] = fmaf(i2, acc, xbase[2 * H]);
+                xbase[3 * H] = fmaf(i3, acc, xbase[3 * H]);
+            }
         }
     }
 }
@@ -1031,11 +1043,36 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
         if (use_par2) {
             launch_pdl(moe_down_combine_decode_kernel<MaxM, 2>, dim3(H / TILE), DOWN_GROUPS * 2 * 32,
                        pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
-                       int(M), y_shared, inj, X);
+                       int(M), y_shared, inj, static_cast<void*>(X));
         } else {
             launch_pdl(moe_down_combine_decode_kernel<MaxM, DOWN_PAR>, dim3(H / TILE),
                        DOWN_GROUPS * DOWN_PAR * 32, pdl, stream, act, idx, wts, experts.w2,
-                       experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, X);
+                       experts.w2_scale, experts.w2_factor, int(M), y_shared, inj, static_cast<void*>(X));
+        }
+    };
+    if (M <= 4) launch.template operator()<4>();
+    else if (M <= 6) launch.template operator()<6>();
+    else if (M == 7) launch.template operator()<7>();
+    else launch.template operator()<MAXM>();
+}
+
+void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
+                             const float* wts, const Nvfp4Experts& experts, const float* y_shared,
+                             __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream) {
+    require(M >= 1 && M <= MAXM, "moe_down_combine_decode(bf16): M must be in 1..8");
+    require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && X_partial,
+            "moe_down_combine_decode(bf16): null pointer");
+    const bool use_par2 = !current_device_supports_nvfp4_mma();
+    auto launch = [&]<int MaxM>() {
+        if (use_par2) {
+            launch_pdl(moe_down_combine_decode_kernel<MaxM, 2, true>, dim3(H / TILE), DOWN_GROUPS * 2 * 32,
+                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
+                       int(M), y_shared, static_cast<const float*>(nullptr), static_cast<void*>(X_partial));
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel<MaxM, DOWN_PAR, true>, dim3(H / TILE),
+                       DOWN_GROUPS * DOWN_PAR * 32, pdl, stream, act, idx, wts, experts.w2,
+                       experts.w2_scale, experts.w2_factor, int(M), y_shared,
+                       static_cast<const float*>(nullptr), static_cast<void*>(X_partial));
         }
     };
     if (M <= 4) launch.template operator()<4>();
@@ -1128,7 +1165,41 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
                                   static_cast<const int*>(ws.pairs),
                                   static_cast<const int*>(ws.items),
                                   static_cast<const int*>(ws.n_items), experts.w2,
-                                  experts.w2_scale, experts.w2_factor, int(T), y_shared, inj, X));
+                                  experts.w2_scale, experts.w2_factor, int(T), y_shared, inj, static_cast<void*>(X)));
+}
+
+void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
+                              const MoeGroupedWorkspace& ws, const float* y_shared,
+                              __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream) {
+    require(T >= 1 && T <= GMAX_T, "moe_down_combine_grouped(bf16): T must be in 1..64");
+    require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && X_partial,
+            "moe_down_combine_grouped(bf16): null pointer");
+    constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR, true>;
+    const std::size_t smem = grouped_ybuf_bytes(T);
+    static std::once_flag attr_once[16];
+    int cur_dev = 0;
+    (void)cudaGetDevice(&cur_dev);
+    std::call_once(attr_once[cur_dev & 15], [&] {
+        CUDA_CHECK(cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T))));
+    });
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(H / TILE);
+    cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute a[1];
+    a[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    a[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = a;
+    cfg.numAttrs = (pdl && current_device_supports_pdl()) ? 1 : 0;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<const __nv_bfloat16*>(ws.act),
+                                  static_cast<const float*>(ws.wts),
+                                  static_cast<const int*>(ws.pairs),
+                                  static_cast<const int*>(ws.items),
+                                  static_cast<const int*>(ws.n_items), experts.w2,
+                                  experts.w2_scale, experts.w2_factor, int(T), y_shared,
+                                  static_cast<const float*>(nullptr), static_cast<void*>(X_partial)));
 }
 
 }  // namespace qwengine::kernels

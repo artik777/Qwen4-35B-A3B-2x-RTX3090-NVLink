@@ -1577,7 +1577,7 @@ void test_fp8_batched_schedules() {
                           {"dflash_fc", 2048, 10240, LinearEpilogue::StoreBf16}};
     std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * kMaxK);
     for (auto& v : h_x) v = __float2bfloat16_rn(dist(rng));
-    std::vector<float> h_inj(kMaxT * 4), h_gate(kMaxT * 260);
+    std::vector<float> h_inj(kMaxT * 4), h_gate(kMaxT * 264);
     for (auto& v : h_inj) v = dist(rng);
     for (auto& v : h_gate) v = dist(rng);
     const std::size_t out_bytes = std::size_t(kMaxT) * 4 * 12288 * sizeof(float);
@@ -1612,7 +1612,7 @@ void test_fp8_batched_schedules() {
             case LinearEpilogue::SwiGlu: return linear_swiglu(static_cast<__nv_bfloat16*>(out));
             case LinearEpilogue::SharedScale:
                 return linear_shared_scale(static_cast<float*>(out),
-                                           static_cast<const float*>(d_gate.p), 260);
+                                           static_cast<const float*>(d_gate.p), 264);
             case LinearEpilogue::GrMix: return linear_gr_mix(static_cast<__nv_bfloat16*>(out), x);
             default: return linear_store_bf16(static_cast<__nv_bfloat16*>(out));
             }
@@ -1677,7 +1677,7 @@ void test_bf16_batched_mma() {
         int n;
         LinearEpilogue kind;
     };
-    const Case cases[] = {{"router", 260, LinearEpilogue::StoreF32},
+    const Case cases[] = {{"router", 264, LinearEpilogue::StoreF32},
                           {"gdn_ab", 64, LinearEpilogue::StoreF32},
                           {"idx_qk", 640, LinearEpilogue::StoreBf16}};
     std::vector<__nv_bfloat16> h_x(std::size_t(kMaxT) * kK);

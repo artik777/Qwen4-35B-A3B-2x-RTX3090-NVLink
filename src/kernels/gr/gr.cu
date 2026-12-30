@@ -1332,7 +1332,7 @@ gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
 void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
                     const std::uint8_t* up_codes, const __nv_bfloat16* up_scales,
                     const __nv_bfloat16* Xn, __nv_bfloat16* mix_out, cudaStream_t stream,
-                    bool is_int8, bool is_h64) {
+                    bool is_int8, bool is_h64, __nv_bfloat16* /*mix_h64_out*/) {
     if (tokens <= 0) return;
     if (tokens > 8) throw std::invalid_argument("gr_up_mma_sm86: tokens > 8");
     if (is_int8 && is_h64) {
@@ -1350,7 +1350,7 @@ void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
 void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
                     const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
                     cudaStream_t stream, const __nv_bfloat16* inject, float* inj,
-                    bool is_int8, bool is_h64) {
+                    bool is_int8, bool is_h64, __nv_bfloat16* /*mix_h64_out*/) {
     if (tokens <= 0 || tokens > kGrDownKSplitMaxTokens)
         throw std::invalid_argument("gr_down_ksplit: tokens must be in [1, 64]");
     if (Xn == nullptr || down_codes == nullptr || down_scales == nullptr || workspace == nullptr ||
@@ -1504,7 +1504,7 @@ void dispatch_norm_down(const float* X, std::int32_t tokens, const float* hc_nor
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
-                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8, bool is_h64) {
+                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8, bool is_h64, __nv_bfloat16* /*mix_h64_out*/) {
     if (tokens <= 0 || tokens > kGrNormDownMaxTokens)
         throw std::invalid_argument("gr_norm_down: tokens must be in [1, 16]");
     if (X == nullptr || hc_norm == nullptr || Xn == nullptr || down_codes == nullptr ||

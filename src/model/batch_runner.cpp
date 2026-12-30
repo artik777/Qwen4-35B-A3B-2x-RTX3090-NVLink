@@ -100,7 +100,7 @@ BatchRunner::BatchRunner(ModelRuntime& rt, StepRunner& steps, bool use_graphs)
               ws.ple_ws_bytes >= k::ple_mix_workspace_bytes(max_rows) &&
               (!dflash_ || (ws.dflash_max_ctx_rows >= max_rows &&
                             ws.dflash_ctx_kv_rows >= k::kDflashLayers * max_rows));
-  for (int32_t W = 1; W <= (dflash_ ? kStepMaxTokens : 1); ++W) {
+  for (int32_t W = 1; W <= (dflash_ ? k::kMaxBatchWidth : 1); ++W) {
     const int32_t B = std::min(kBatchMaxRows, max_rows / W);
     fits = fits &&
            ws.score_ws_bytes >= k::indexer_score_batched_workspace_bytes(B, W, views_.max_blocks()) &&
@@ -187,7 +187,7 @@ BatchRunner::BatchRunner(ModelRuntime& rt, StepRunner& steps, bool use_graphs)
 
 std::size_t BatchRunner::max_verify_accept_ws_bytes() {
   std::size_t bytes = 0;
-  for (int32_t W = 1; W <= kStepMaxTokens; ++W) {
+  for (int32_t W = 1; W <= k::kMaxBatchWidth; ++W) {
     const int32_t B = std::min(kBatchMaxRows, kBatchMaxVerifyRows / W);
     bytes = std::max(bytes, k::speculative_accept_batched_workspace_bytes(dims::kVocab, B, W));
   }
@@ -434,7 +434,7 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
   fwd.final_mixer(rt_.weights().mixer(), ws.X, rows, ws.mix, s, /*batched=*/true);
   if (sharded_greedy) {
     const auto& comm = rt_.tp2_worker()->rank0_comm();
-    if (rows >= 42 && rows <= 256 && !rt_.options().dense_bf16) {
+    if (rows >= 17 && rows <= 256 && !rt_.options().dense_bf16) {
       k::tp2_sharded_argmax_keys_init(comm, rows, s);
       fwd.lm_head_local_argmax(ws.mix, rows, comm.argmax_keys_self, s, /*batched=*/true);
       k::tp2_sharded_argmax_keys_reduce(comm, /*flag_idx=*/80, rows, dims::kLocalVocab,
@@ -540,6 +540,7 @@ void BatchRunner::enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W,
     d.supp_ids         = supp_dev_ + 4;
     d.supp_count       = supp_dev_;
     d.supp_stride      = kSuppStride;
+    d.draft_slots      = std::clamp(W - 1, 1, k::kDflashDraftSlots);
     fwd.dflash_draft_block_batched(bio, d, s);
     return;
   }
@@ -585,7 +586,7 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
     if (B < 2 || B > b_hi) continue;
     const int32_t wmax = std::size_t(B) < widths.size() ? widths[std::size_t(B)] : 1;
     if (wmax <= 1) continue;
-    const int32_t W = std::min({wmax, kStepMaxTokens, kMaxVerifyRows / B});
+    const int32_t W = std::min({wmax, k::kMaxBatchWidth, kMaxVerifyRows / B});
     if (W >= 1) {
       verify_graph(B, W, host_ple, sharded_greedy);
       if (tp2 != nullptr) {
@@ -605,12 +606,12 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
         tp2->warmup_batch_verify(wa);
       }
     }
-    if (B * kStepMaxTokens <= kMaxVerifyRows) {
-      prefill_graph(B, kStepMaxTokens, host_ple);
+    if (B * k::kMaxBatchWidth <= kMaxVerifyRows) {
+      prefill_graph(B, k::kMaxBatchWidth, host_ple);
       if (tp2 != nullptr) {
         Tp2BatchVerifyArgs pa{};
         pa.B               = B;
-        pa.W               = kStepMaxTokens;
+        pa.W               = k::kMaxBatchWidth;
         pa.use_graph       = true;
         pa.async_ple       = host_ple;
         pa.sharded_greedy  = false;
@@ -628,7 +629,7 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
 BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries, int32_t W) {
   if (!dflash_) throw std::logic_error("BatchRunner::verify: needs the DFlash2 drafter");
   const auto B = static_cast<int32_t>(entries.size());
-  if (B < 1 || B > kBatchMaxRows || W < 1 || W > kStepMaxTokens || B * W > kMaxVerifyRows) {
+  if (B < 1 || B > kBatchMaxRows || W < 1 || W > k::kMaxBatchWidth || B * W > kMaxVerifyRows) {
     throw std::invalid_argument("BatchRunner::verify: B or W out of range");
   }
   for (int32_t b = 0; b < B; ++b) {
@@ -866,6 +867,7 @@ void BatchRunner::enqueue_prefill_batch(int32_t B, int32_t W, cudaStream_t s, bo
   io.positions = vin_dev_->positions;
   io.pass      = Pass::Verify;
   io.batch     = &bio;
+  io.x_gather  = XGatherMode::None;
   if (host_ple) {
     io.ple_ready_flag   = vple_ready_mapped_;
     io.ple_expected_seq = &vin_dev_->ple_seq;
@@ -913,7 +915,7 @@ DecodeGraphExecutable& BatchRunner::prefill_graph(int32_t B, int32_t W, bool hos
 double BatchRunner::prefill_batch(std::span<const BatchPrefillEntry> entries, int32_t W) {
   if (!dflash_) throw std::logic_error("BatchRunner::prefill_batch: needs DFlash2");
   const auto B = static_cast<int32_t>(entries.size());
-  if (B < 1 || B > kBatchMaxRows || W < 2 || W > kStepMaxTokens || B * W > kMaxVerifyRows) {
+  if (B < 1 || B > kBatchMaxRows || W < 2 || W > k::kMaxBatchWidth || B * W > kMaxVerifyRows) {
     throw std::invalid_argument("BatchRunner::prefill_batch: B or W out of range");
   }
   cudaStream_t s = rt_.stream();
@@ -945,7 +947,7 @@ double BatchRunner::prefill_batch(std::span<const BatchPrefillEntry> entries, in
     const char* v = std::getenv("QWENGINE_PAD_BATCH_GRAPHS");
     return v == nullptr || std::atoi(v) != 0;
   }();
-  const bool use_pgraph = use_graphs_ && (W == kStepMaxTokens);
+  const bool use_pgraph = use_graphs_ && (W == k::kMaxBatchWidth);
   const int32_t B_run =
       (pad_pf_env && use_pgraph && rt_.has_pad_slot() && B >= 2)
           ? pad_verify_bucket(B, W, kBatchMaxRows)

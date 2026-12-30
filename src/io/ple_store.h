@@ -143,6 +143,7 @@ private:
     };
 
     void load_resident_int4();
+    void load_resident_fp8();
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
@@ -176,8 +177,9 @@ private:
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
     std::vector<std::thread> workers_;
-    bool pool_stop_                       = false;
-    std::uint64_t job_gen_                = 0;
+    std::atomic<bool> pool_stop_{false};
+    std::atomic<std::uint64_t> job_gen_{0};
+    std::atomic<int> sleeping_workers_{0};
     const std::uint64_t* job_ids_         = nullptr;
     std::uint8_t* job_staging_            = nullptr;
     std::size_t job_total_                = 0;

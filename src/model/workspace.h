@@ -48,7 +48,8 @@ struct Workspace {
   __nv_bfloat16* Xn = nullptr;   // [T][10240]
   float* inj = nullptr;          // [T][4]
   __nv_bfloat16* r = nullptr;    // [T][384], cols 320.. zero
-  __nv_bfloat16* mix = nullptr;  // [T][2560]
+  __nv_bfloat16* mix = nullptr;      // [T][2048]
+  __nv_bfloat16* mix_h64 = nullptr;  // [min(T,8)][2048] pre-H64-rotated mix for C1 INT8_H64 linears
   __nv_bfloat16* emb = nullptr;  // [T][2560]
 
   // GDN scratch (aliases the QSA scratch).
@@ -84,6 +85,7 @@ struct Workspace {
   __nv_bfloat16* K = nullptr;         // [T][10240]
   __nv_bfloat16* V = nullptr;         // [T][2560]
   __nv_bfloat16* c_record = nullptr;  // [T][10240]
+  __nv_bfloat16* qsa_tree_idx_k = nullptr;  // [kQsaLayers][kMaxStepTokens][128]
 
   // MTP.
   float* X_mtp = nullptr;           // [T][4][2560]

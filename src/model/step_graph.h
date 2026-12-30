@@ -80,7 +80,7 @@ class StepRunner {
   void warmup_graphs();
 
  private:
-  void enqueue_step(int32_t T, cudaStream_t s, bool draft);
+  void enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tree = false);
   void enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool transition_done);
   void enqueue_dmtp(int32_t T, const float* x_src, const int32_t* pos0_dev,
                     const int32_t* add_count_dev, cudaStream_t s, bool mat_aux = false);
@@ -88,10 +88,27 @@ class StepRunner {
                     kernels::DraftDistribution* dist, cudaStream_t s);
   void draft_and_advance(const int32_t* position, int32_t slot, kernels::DraftDistribution* dist,
                          const float* src_hidden, float* dst_hidden, cudaStream_t s);
-  StepResult finish(double seconds, bool draft);
+  StepResult finish(double seconds, bool draft, int32_t dflash_drafts = -1);
+
+  struct PendingTree {
+    bool valid = false;
+    int32_t anchor = 0;
+    int32_t T = 0;
+    int32_t max_depth = 0;
+    uint16_t branch_mask = 0;
+    std::array<int32_t, kStepMaxTokens> tokens{};
+    std::array<int8_t, kStepMaxTokens> parent{};
+    std::array<int8_t, kStepMaxTokens> depth{};
+    std::array<uint16_t, kStepMaxTokens> anc{};
+  };
+  struct StepSlot;
+  void build_stage1_tree(PendingTree& pt, int32_t anchor, int32_t max_T) const;
+  void maybe_build_tree(StepSlot& slot_st, int32_t anchor, bool graph, cudaStream_t s);
+  void build_stage2_tree_from_out(PendingTree& pt, int32_t anchor, const Tree4OutDev& t4,
+                                  int32_t target_T) const;
 
   using GraphBank =
-      std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>;
+      std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 3>;
   struct StepSlot {
     DeviceBuffer dev;
     MappedHostBuffer host;
@@ -99,7 +116,10 @@ class StepRunner {
     uint32_t ple_seq = 0;
     std::array<int32_t, kStepMaxTokens> last_mtp{};
     int32_t last_mtp_count = 0;
+    PendingTree pending_tree{};
     GraphBank graphs{};
+    std::unique_ptr<DecodeGraphExecutable> dflash_pass2_graph;
+    std::unique_ptr<DecodeGraphExecutable> dflash_tree4_graph;
   };
   void bind_slot_ptrs(int32_t slot);
 
@@ -115,6 +135,7 @@ class StepRunner {
   uint32_t ple_seq_ = 0;
   int32_t active_slot_ = 0;
   std::vector<StepSlot> step_slots_;
+  std::vector<int32_t> graph_lru_;
   StepInDev* in_dev_ = nullptr;
   StepOutDev* out_dev_ = nullptr;
   StepScratch* scratch_ = nullptr;
@@ -130,6 +151,14 @@ class StepRunner {
   const uint32_t* ple_ready_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
+  // Shared Stage-2 Tree-4 batched DFlash2 scratch (allocated lazily only if QWENGINE_TREE_MODE >= 2).
+  DeviceBuffer tree4_dev_;
+  DflashBatchDraft tree4_scratch_{};
+  int32_t* tree4_drafts_dev_ = nullptr;                 // [24]
+  kernels::DraftDistribution* tree4_dists_dev_ = nullptr;  // [24]
+  Tree4OutDev* tree4_out_dev_ = nullptr;                // [1]
+  MappedHostBuffer tree4_out_host_;                     // Tree4OutDev
+  Tree4OutDev* tree4_out_mapped_ = nullptr;
 };
 
 }  // namespace qwengine::model

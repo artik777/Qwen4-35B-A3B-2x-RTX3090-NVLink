@@ -160,9 +160,40 @@ void launch_batched_mma_tokens(const __nv_bfloat16* x, std::int32_t tokens, cons
 
 // Outputs up to 32 row tiles (gdn.ab, router) split K over 8 CTAs, idx_qk (40 tiles) over 4: at
 // 16/32 rows the router drops 4.2/6.1 us -> 3.8/5.4 us, idx_qk is mixed at 8.
+template <int TileTokens, LinearEpilogue Kind>
+void launch_sm86_tiled_mma_t(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                             const LinearEpilogueParams& ep, cudaStream_t stream) {
+    using Traits          = EpilogueTraits<Kind>;
+    constexpr int kKWarps = 8;
+    const dim3 grid(static_cast<unsigned>(div_up(w.n, 16)),
+                    static_cast<unsigned>(div_up(tokens, TileTokens)));
+    CUDA_CHECK(pdl_launch(
+        detail::bf16_tiled_mma_k2048_kernel<kBatchedMmaK, TileTokens, kKWarps, typename Traits::Output>,
+        grid, dim3(kKWarps * 32), 0, stream, x, w.data, int(w.n), int(tokens),
+        Traits::make(ep, w.n)));
+}
+
+template <LinearEpilogue Kind>
+void launch_sm86_tiled_mma(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
+                           const LinearEpilogueParams& ep, cudaStream_t stream) {
+    // Small-N (gdn.ab 32/64, 2..4 row tiles): TileTokens=8 creates 16..96 CTAs across 82 SMs.
+    // Medium-N (router 257, dflash 256, idx_qk 640): TileTokens=32 at T>=128 (2x weight reuse), 16 below.
+    if (div_up(w.n, 16) <= 8) {
+        launch_sm86_tiled_mma_t<8, Kind>(x, tokens, w, ep, stream);
+    } else if (tokens >= 128) {
+        launch_sm86_tiled_mma_t<32, Kind>(x, tokens, w, ep, stream);
+    } else {
+        launch_sm86_tiled_mma_t<16, Kind>(x, tokens, w, ep, stream);
+    }
+}
+
 template <LinearEpilogue Kind>
 void launch_batched(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& w,
                     const LinearEpilogueParams& ep, cudaStream_t stream) {
+    if (!current_device_supports_cluster()) {
+        launch_sm86_tiled_mma<Kind>(x, tokens, w, ep, stream);
+        return;
+    }
     if (div_up(w.n, 16) <= 32) return launch_batched_mma_tokens<8, Kind>(x, tokens, w, ep, stream);
     launch_batched_mma_tokens<4, Kind>(x, tokens, w, ep, stream);
 }
@@ -199,7 +230,7 @@ const std::array kEntries{
     // T=1 uses R=1 (257/640 CTAs); T>=2 uses R=2 (129/320 CTAs: 1 wave on 170 SMs, 2x activation
     // reuse, identical KS=8 FP32 reduction).
     Bf16Entry{257, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
-    Bf16Entry{260, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
+    Bf16Entry{264, 2048, F, launch_gemv<2, 1, 8, F, 1>, nullptr},
     Bf16Entry{64, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
     Bf16Entry{32, 2048, F, launch_gemv<1, 1, 8, F>, nullptr},
     Bf16Entry{6144, 2048, S, launch_gemv<2, 4, 1, S>, nullptr},
@@ -330,10 +361,18 @@ bool linear_bf16_registered(std::int32_t n, std::int32_t k, LinearEpilogue epilo
     return find_entry(n, k, epilogue) != nullptr;
 }
 
+static bool sm86_bf16_mma_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("QWENGINE_SM86_BF16_MMA");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
 bool linear_bf16_batched_mma(std::int32_t k, LinearEpilogue epilogue) {
     return k == kBatchedMmaK &&
            (epilogue == LinearEpilogue::StoreF32 || epilogue == LinearEpilogue::StoreBf16) &&
-           current_device_supports_cluster();
+           (current_device_supports_cluster() || sm86_bf16_mma_enabled());
 }
 
 std::size_t linear_bf16_workspace_bytes(std::int32_t n, std::int32_t k, LinearEpilogue epilogue,
@@ -361,8 +400,14 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
         throw std::invalid_argument("linear_bf16: misaligned input or weight");
     }
     detail::require_epilogue_pointers(epilogue);
-    if (batched && tokens >= kLinearBf16BatchedMinTokens && tokens <= kLinearBf16BatchedMaxTokens &&
-        linear_bf16_batched_mma(weight.k, epilogue.kind)) {
+    const bool use_sm86_tiled =
+        sm86_bf16_mma_enabled() && !current_device_supports_cluster() && weight.n <= 1024 &&
+        linear_bf16_batched_mma(weight.k, epilogue.kind) &&
+        ((batched && tokens >= kLinearBf16BatchedMinTokens && tokens <= 256) ||
+         (tokens > kLinearBf16GemvMaxTokens && tokens <= 256));
+    if (use_sm86_tiled ||
+        (batched && tokens >= kLinearBf16BatchedMinTokens && tokens <= kLinearBf16BatchedMaxTokens &&
+         current_device_supports_cluster() && linear_bf16_batched_mma(weight.k, epilogue.kind))) {
         if (epilogue.kind == LinearEpilogue::StoreF32) {
             launch_batched<LinearEpilogue::StoreF32>(x, tokens, weight, epilogue, stream);
         } else {

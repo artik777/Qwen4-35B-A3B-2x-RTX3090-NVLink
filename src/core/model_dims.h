@@ -75,7 +75,7 @@ inline constexpr int32_t kFullSharedInter = 512;
 inline constexpr int32_t kExpertInter = kFullExpertInter / kTpSize;
 inline constexpr int32_t kSharedInter = kFullSharedInter / kTpSize;
 inline constexpr int32_t kRouterRows   = kExperts + 1;           // router | shared-expert gate
-inline constexpr int32_t kRouterStride = (kRouterRows + 3) & ~3; // 260: 16B-aligned FP32 rows for cuBLASLt
+inline constexpr int32_t kRouterStride = (kRouterRows + 7) & ~7; // 264: align8 BF16 & 16B-aligned FP32 rows for cuBLASLt
 
 // Per-layer n-gram embedding (PLE), applied before layer 1's attention GR.
 // In RadixArk/Qwen4-35B-A3B-NVFP4, the n-gram table is FP8 E4M3: 16 heads x 128 dims = 2048 B/token.
@@ -89,8 +89,8 @@ inline constexpr int32_t kPleConvState = (kPleConvTaps - 1) * kPleConvDilation; 
 inline constexpr int32_t kEosToken = 248044;
 
 // Decode/verify step widths captured as CUDA graphs (anchor + up to 7 drafts = 8 tokens).
-inline constexpr int32_t kMaxStepTokens = 8;
-inline constexpr int32_t kMaxGraphWidth = 8;
+inline constexpr int32_t kMaxStepTokens = 16;
+inline constexpr int32_t kMaxGraphWidth = 16;
 
 // Native Qwen4-VL vision encoder (model.visual.*) and multimodal special tokens.
 inline constexpr int32_t kVisionStartToken    = 248053;

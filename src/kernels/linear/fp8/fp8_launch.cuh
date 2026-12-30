@@ -122,6 +122,24 @@ void launch_fp8_ksplit(const Fp8Call& call) {
     }
 }
 
+template <class Geometry, LinearEpilogue Kind, int TileTokens, class Schedule, bool Int8 = false,
+          bool H64 = false>
+void launch_fp8_ksplit_tiled(const Fp8Call& call) {
+    using Traits = EpilogueTraits<Kind>;
+    static_assert(output_row_group<typename Traits::Output>() == 1);
+    static_assert((Geometry::kInputRows % Schedule::kGroupK) == 0);
+    static_assert(Schedule::kClusterK == 1);
+    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
+    const auto output     = Traits::make(*call.epilogue, Geometry::kOutputRows);
+    constexpr auto kernel = fp8_a16_ksplit_mma_kernel<Geometry, TileTokens, Schedule,
+                                                      typename Traits::Output, true, Traits::kPair,
+                                                      Int8, H64>;
+    const dim3 grid(static_cast<unsigned>(kBlocks),
+                    static_cast<unsigned>(div_up(call.tokens, TileTokens)));
+    CUDA_CHECK(pdl_launch(kernel, grid, dim3(Schedule::kThreads), 0, call.stream, call.x,
+                          call.codes, call.scales, output, int(call.tokens)));
+}
+
 // Tiled A16 BF16 MMA for any epilogue (pairs, 4-row groups, elementwise). Pdl: a programmatic
 // dependent launch (batched decode/verify steps).
 template <class Geometry, LinearEpilogue Kind, class Schedule, bool FullTokens, bool Int8 = false,
@@ -192,15 +210,15 @@ struct Fp8A16WeightPrefetch2<Fp8A16GemmSchedule<BM, BN, BK, WM, WN, Stages, MinB
 // latency-bound, so weight codes are fetched two K tiles ahead (in-model, CUPTI, 16 / 32 rows:
 // GR up 8192x256 3.0 -> 2.0-2.2 / 2.9-3.5 -> 2.5 us, shared down 2048x512 12.0-13.2 ->
 // 10.5-11.1 / 13.8-14.4 -> 11.6-12.1 us; bit-identical).
-template <class Geometry, LinearEpilogue Kind, class Schedule>
+template <class Geometry, LinearEpilogue Kind, class Schedule, bool Int8 = false>
 void launch_fp8_a16_gemm_pdl(const Fp8Call& call) {
     using Prefetched = typename Fp8A16WeightPrefetch2<Schedule>::type;
     static_assert((Geometry::kOutputRows % Schedule::kBlockRows) == 0);
     static_assert((Geometry::kInputRows % Schedule::kBlockK) == 0);
     if ((call.tokens % Schedule::kBlockTokens) == 0) {
-        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, true, false, true>(call);
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, true, Int8, true>(call);
     } else {
-        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, false, false, true>(call);
+        launch_fp8_a16_gemm_tiles<Geometry, Kind, Prefetched, false, Int8, true>(call);
     }
 }
 

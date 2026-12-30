@@ -40,7 +40,7 @@ inline constexpr std::int32_t kGrNormDownMaxTokens = 16;
 void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
                   const __nv_bfloat16* inject, const std::uint8_t* down_codes,
                   const __nv_bfloat16* down_scales, __nv_bfloat16* Xn, float* inj,
-                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8 = false, bool is_h64 = false);
+                  __nv_bfloat16* r, cudaStream_t stream, bool is_int8 = false, bool is_h64 = false, __nv_bfloat16* mix_h64_out = nullptr);
 
 // GR down of a batched verify step (kGrNormDownMaxTokens < tokens <= kGrDownKSplitMaxTokens) from
 // a gr_norm output: r[t][j] = bf16(silu(scale[j] * sum_k down[j][k] * Xn[t][k] / 4)) with the FP8
@@ -57,11 +57,11 @@ std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens);
 void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
                     const std::uint8_t* up_codes, const __nv_bfloat16* up_scales,
                     const __nv_bfloat16* Xn, __nv_bfloat16* mix_out, cudaStream_t stream,
-                    bool is_int8 = false, bool is_h64 = false);
+                    bool is_int8 = false, bool is_h64 = false, __nv_bfloat16* mix_h64_out = nullptr);
 
 void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
                     const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
                     cudaStream_t stream, const __nv_bfloat16* inject = nullptr,
-                    float* inj = nullptr, bool is_int8 = false, bool is_h64 = false);
+                    float* inj = nullptr, bool is_int8 = false, bool is_h64 = false, __nv_bfloat16* mix_h64_out = nullptr);
 
 }  // namespace qwengine::kernels

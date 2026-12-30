@@ -100,8 +100,11 @@ struct LinearEpilogueParams {
     std::uint64_t* argmax_keys = nullptr;  // Optional StoreF32 fused block-argmax keys [tokens]
 };
 
-inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out) {
-    return {LinearEpilogue::StoreBf16, out};
+inline LinearEpilogueParams linear_store_bf16(__nv_bfloat16* out,
+                                              __nv_bfloat16* peer_out = nullptr,
+                                              std::int32_t split_t    = 0,
+                                              std::int32_t split_rank = 0) {
+    return {LinearEpilogue::StoreBf16, out, nullptr, nullptr, 0, nullptr, peer_out, split_t, split_rank, 0};
 }
 inline LinearEpilogueParams linear_store_f32(float* out, float* peer_out = nullptr,
                                              std::int32_t split_t = 0, std::int32_t split_rank = 0) {

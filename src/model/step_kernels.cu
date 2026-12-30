@@ -69,18 +69,36 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
 }
 
 __global__ void record_gdn_pending_kernel(const StepOutDev* out,
-                                          kernels::GdnPendingFold* pending) {
+                                          kernels::GdnPendingFold* pending,
+                                          int32_t is_tree) {
   kernels::pdl_trigger();
   const int32_t prev_commit = pending[0].commit;
   const int32_t prev_bank   = pending[0].bank;
   const int32_t write_bank  = (prev_commit > 0) ? (prev_bank ^ 1) : 0;
   kernels::pdl_wait();
-  pending[0].commit         = kernels::pdl_coherent(out)->licensed_count;
-  pending[0].bank           = write_bank;
+  const StepOutDev* oc = kernels::pdl_coherent(out);
+  pending[0].bank = write_bank;
+  if (is_tree) {
+    const int32_t n = oc->bcast_commit[0];
+    pending[0].commit = n;
+    const auto* wn = reinterpret_cast<const int8_t*>(&oc->bcast_commit[1]);
+    uint32_t lo = 0u;
+    uint32_t hi = 0u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) lo |= (static_cast<uint32_t>(wn[i]) & 0xFu) << (4 * i);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) hi |= (static_cast<uint32_t>(wn[i + 8]) & 0xFu) << (4 * i);
+    pending[0].col_map_lo = static_cast<int32_t>(lo);
+    pending[0].col_map_hi = static_cast<int32_t>(hi);
+  } else {
+    pending[0].commit     = oc->licensed_count;
+    pending[0].col_map_lo = kernels::kGdnIdentityColMapLo;
+    pending[0].col_map_hi = kernels::kGdnIdentityColMapHi;
+  }
 }
 
 __global__ void clear_gdn_pending_kernel(kernels::GdnPendingFold* pending) {
-  pending[0] = {0, 0};
+  pending[0] = {0, 0, kernels::kGdnIdentityColMapLo, kernels::kGdnIdentityColMapHi};
 }
 
 __global__ void select_hidden_kernel(const float* src, const StepOutDev* out, float* dst) {
@@ -274,17 +292,42 @@ __launch_bounds__(256) __global__
       __threadfence();
       scratch->accept_done = 0;
       const int32_t k = T - 1;
-      int32_t extent = in->k;
-      if (extent < 0) extent = 0;
-      if (extent > k) extent = k;
       int32_t a = 0;
-      while (a < extent && __ldcg(&out->target[a]) == in->drafts[a]) ++a;
-      const int32_t terminal = __ldcg(&out->target[a]);
+      int32_t terminal = 0;
+      auto* wn_dst = reinterpret_cast<int8_t*>(&out->bcast_commit[1]);
+      for (int32_t i = 0; i < kStepMaxTokens; ++i) wn_dst[i] = static_cast<int8_t>(i);
       for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
-      for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
-      out->licensed[a] = terminal;
+      if (in->is_tree) {
+        int32_t cur = 0;
+        wn_dst[0] = 0;
+        while (true) {
+          const int32_t want = __ldcg(&out->target[cur]);
+          out->licensed[a] = want;
+          int32_t match = -1;
+          for (int32_t j = cur + 1; j < T; ++j) {
+            if (in->tree_parent[j] == cur && in->tokens[j] == want) {
+              match = j;
+              break;
+            }
+          }
+          if (match < 0) break;
+          ++a;
+          cur = match;
+          wn_dst[a] = static_cast<int8_t>(cur);
+        }
+        terminal = out->licensed[a];
+      } else {
+        int32_t extent = in->k;
+        if (extent < 0) extent = 0;
+        if (extent > k) extent = k;
+        while (a < extent && __ldcg(&out->target[a]) == in->drafts[a]) ++a;
+        terminal = __ldcg(&out->target[a]);
+        for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+        out->licensed[a] = terminal;
+      }
       const int32_t produced = a + 1;
       out->licensed_count = produced;
+      out->bcast_commit[0] = produced;
       out->accepted = a;
       out->anchor = terminal;
       out->length = in->length + produced;
@@ -552,6 +595,46 @@ __global__ void draft_confidence_kernel(const kernels::DraftDistribution* dists,
   }
   out->draft_conf[j] = conf;
   out->draft_conf_expected[j] = expected;
+  if (j == 0) {
+    if (d.n < 0) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        out->root_top4_ids[r]   = d.ids[r];
+        out->root_top4_probs[r] = d.probs[r];
+      }
+    } else {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        out->root_top4_ids[r]   = 0;
+        out->root_top4_probs[r] = 0.0f;
+      }
+    }
+  }
+}
+
+__global__ void extract_tree4_kernel(const kernels::DraftDistribution* dists,
+                                     const int32_t* drafts, Tree4OutDev* out) {
+  kernels::pdl_trigger();
+  const int tid = int(threadIdx.x);
+  if (tid >= 24) return;
+  const int b = tid / 6;
+  const int j = tid % 6;
+  kernels::pdl_wait();
+  const auto& d = kernels::pdl_coherent(dists)[tid];
+  out->drafts[b][j] = kernels::pdl_coherent(drafts)[tid];
+  out->probs[b][j]  = (d.n < 0) ? d.probs[0] : 0.0f;
+  if (j == 0) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      out->d2_ids[b][r]   = (d.n < 0) ? d.ids[r] : 0;
+      out->d2_probs[b][r] = (d.n < 0) ? d.probs[r] : 0.0f;
+    }
+  }
+}
+
+void step_extract_tree4(const kernels::DraftDistribution* dists, const int32_t* drafts,
+                        Tree4OutDev* out, cudaStream_t s) {
+  CUDA_CHECK(kernels::pdl_launch(extract_tree4_kernel, dim3(1), dim3(32), 0, s, dists, drafts, out));
 }
 
 void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* out, int32_t slots,
@@ -565,9 +648,10 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 }
 
 void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
-                             cudaStream_t s) {
+                             cudaStream_t s, bool is_tree) {
   if (pending == nullptr) return;
-  CUDA_CHECK(kernels::pdl_launch(record_gdn_pending_kernel, dim3(1), dim3(1), 0, s, out, pending));
+  CUDA_CHECK(kernels::pdl_launch(record_gdn_pending_kernel, dim3(1), dim3(1), 0, s, out, pending,
+                                 is_tree ? 1 : 0));
 }
 
 void step_clear_gdn_pending(kernels::GdnPendingFold* pending, cudaStream_t s) {
@@ -744,17 +828,42 @@ __global__ void greedy_accept_from_targets_kernel(
     return;
   }
   const int32_t k = T - 1;
-  int32_t extent = in->k;
-  if (extent < 0) extent = 0;
-  if (extent > k) extent = k;
   int32_t a = 0;
-  while (a < extent && out->target[a] == in->drafts[a]) ++a;
-  const int32_t terminal = out->target[a];
+  int32_t terminal = 0;
+  auto* wn_dst = reinterpret_cast<int8_t*>(&out->bcast_commit[1]);
+  for (int32_t i = 0; i < kStepMaxTokens; ++i) wn_dst[i] = static_cast<int8_t>(i);
   for (int32_t i = 0; i <= k; ++i) out->licensed[i] = 0;
-  for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
-  out->licensed[a] = terminal;
+  if (in->is_tree) {
+    int32_t cur = 0;
+    wn_dst[0] = 0;
+    while (true) {
+      const int32_t want = out->target[cur];
+      out->licensed[a] = want;
+      int32_t match = -1;
+      for (int32_t j = cur + 1; j < T; ++j) {
+        if (in->tree_parent[j] == cur && in->tokens[j] == want) {
+          match = j;
+          break;
+        }
+      }
+      if (match < 0) break;
+      ++a;
+      cur = match;
+      wn_dst[a] = static_cast<int8_t>(cur);
+    }
+    terminal = out->licensed[a];
+  } else {
+    int32_t extent = in->k;
+    if (extent < 0) extent = 0;
+    if (extent > k) extent = k;
+    while (a < extent && out->target[a] == in->drafts[a]) ++a;
+    terminal = out->target[a];
+    for (int32_t i = 0; i < a; ++i) out->licensed[i] = in->drafts[i];
+    out->licensed[a] = terminal;
+  }
   const int32_t produced = a + 1;
   out->licensed_count = produced;
+  out->bcast_commit[0] = produced;
   out->accepted = a;
   out->anchor = terminal;
   out->length = in->length + produced;

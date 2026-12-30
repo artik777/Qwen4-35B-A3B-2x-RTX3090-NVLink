@@ -52,7 +52,8 @@ struct PleDeviceTable {
 // from device memory; otherwise uses {prev1_host, prev2_host} directly (eager prefill).
 void ple_gather_dequant(const PleDeviceTable& table, const std::int32_t* tokens, std::int32_t T,
                         const std::int32_t* history_dev, std::int32_t prev1_host,
-                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream);
+                        std::int32_t prev2_host, __nv_bfloat16* E, cudaStream_t stream,
+                        const std::int8_t* tree_parent = nullptr);
 
 struct PleMixWeights {
     const float* norm_key    = nullptr; // [8192] (1+w)
@@ -76,12 +77,14 @@ struct PleMixWeights {
 void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const PleMixWeights& w,
              __nv_bfloat16* conv_state, __nv_bfloat16* c_record, std::int32_t T,
              bool commit_state, void* workspace, std::size_t workspace_bytes,
-             cudaStream_t stream);
+             cudaStream_t stream, const std::int8_t* tree_parent = nullptr,
+             const std::int8_t* tree_depth = nullptr);
 
-// conv_state = last 9 of (conv_state || c_record[0:n]) with n = clamp(*n_commit, 0, max_commit)
+// conv_state = last 9 of (conv_state || c_record[win_nodes[0:n]]) with n = clamp(*n_commit, 0, max_commit)
 // read from device memory (accepted drafts + 1). c_record is BF16 [>= max_commit][8192].
 void ple_fold(__nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
-              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream);
+              const std::int32_t* n_commit, std::int32_t max_commit, cudaStream_t stream,
+              const std::int8_t* win_nodes = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // Batched (multi-sequence) entry points; see kernels/common/batch.h. B sequences x W rows

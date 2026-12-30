@@ -38,9 +38,11 @@ int main() {
             std::vector<float> ones(kW, 1.0f);
             CUDA_CHECK(cudaMemcpy(d_hc[r], ones.data(), kW * sizeof(float), cudaMemcpyHostToDevice));
             const auto& src = (r == 0) ? h_a : h_b;
+            std::vector<__nv_bfloat16> src_bf16(T * kH);
+            for (int i = 0; i < T * kH; ++i) src_bf16[i] = __float2bfloat16(src[i]);
             for (int s = 0; s < 4; ++s) {
-                CUDA_CHECK(cudaMemcpy(comm.rank(r).partial_buf(s), src.data(),
-                                      T * kH * sizeof(float), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(comm.rank(r).partial_buf(s), src_bf16.data(),
+                                      T * kH * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
             }
         }
 
@@ -108,7 +110,8 @@ int main() {
                 const float w = h_inj[t * 4 + s];
                 for (int d = 0; d < kH; ++d) {
                     const int idx = t * kW + s * kH + d;
-                    const float y = h_a[t * kH + d] + h_b[t * kH + d];
+                    const float y = __bfloat162float(__float2bfloat16(h_a[t * kH + d])) +
+                                    __bfloat162float(__float2bfloat16(h_b[t * kH + d]));
                     float ref = h_X[idx];
                     for (int k = 0; k < 80; ++k) ref = std::fma(w, y, ref);
                     max_diff = std::max(max_diff, std::fabs(out0[idx] - out1[idx]));

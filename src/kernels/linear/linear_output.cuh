@@ -50,15 +50,28 @@ constexpr bool output_has_store8() {
 struct OutBf16 {
     __nv_bfloat16* data;
     std::int32_t ld;
+    __nv_bfloat16* peer_data = nullptr;
+    std::int32_t split_t     = 0;
+    std::int32_t split_rank  = 0;
+    std::int32_t token_off   = 0;
 
+    __device__ __forceinline__ __nv_bfloat16* dst_ptr(std::int32_t row, std::int32_t token) const {
+        if (peer_data != nullptr) {
+            const std::int32_t tok   = token + token_off;
+            const bool to_peer       = (split_rank == 0) ? (tok >= split_t) : (tok < split_t);
+            const std::int32_t dst_t = to_peer ? (split_rank == 0 ? (tok - split_t) : (tok + split_t)) : tok;
+            return (to_peer ? peer_data : data) + static_cast<std::int64_t>(dst_t) * ld + row;
+        }
+        return data + static_cast<std::int64_t>(token) * ld + row;
+    }
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
-        data[static_cast<std::int64_t>(token) * ld + row] = __float2bfloat16_rn(v);
+        *dst_ptr(row, token) = __float2bfloat16_rn(v);
     }
     __device__ __forceinline__ void store8(std::int32_t row, std::int32_t token,
                                            const float (&v)[8]) const {
         const uint4 packed = make_uint4(pack_bf16x2(v[0], v[1]), pack_bf16x2(v[2], v[3]),
                                         pack_bf16x2(v[4], v[5]), pack_bf16x2(v[6], v[7]));
-        store_vec(data + static_cast<std::int64_t>(token) * ld + row, packed);
+        store_vec(dst_ptr(row, token), packed);
     }
 };
 
@@ -472,7 +485,8 @@ struct EpilogueTraits<LinearEpilogue::StoreBf16> {
     using Output                  = OutBf16;
     static constexpr bool kPair   = false;
     static Output make(const LinearEpilogueParams& p, std::int32_t rows) {
-        return {static_cast<__nv_bfloat16*>(p.out), rows};
+        return {static_cast<__nv_bfloat16*>(p.out), rows, static_cast<__nv_bfloat16*>(p.peer_out),
+                p.split_t, p.split_rank, p.token_off};
     }
 };
 template <>

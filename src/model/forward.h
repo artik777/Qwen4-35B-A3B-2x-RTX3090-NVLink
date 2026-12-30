@@ -43,6 +43,7 @@ struct RuntimeAblation {
 };
 
 enum class Pass : uint8_t { Prefill, Decode, Verify };
+enum class XGatherMode : uint8_t { AllRows = 0, LastRowOnly = 1, None = 2 };
 
 class BatchStateViews;  // model/batch_state.h
 
@@ -90,6 +91,7 @@ struct DflashBatchDraft {
     kernels::DraftDistribution* dists = nullptr;  // [nb][7]
     const int32_t* supp_ids  = nullptr;  // entry e: + e * supp_stride
     const int32_t* supp_count = nullptr;
+    int32_t draft_slots = kernels::kDflashDraftSlots;
     int32_t supp_stride      = 0;
 
     // Optional streams for the per-entry dense projections (kernel/qkv projections, draft head):
@@ -133,6 +135,13 @@ struct StepIo {
     int32_t vision_count               = 0;
     // Non-null: a batched step (T = batch->B * batch->W); `positions` are its row positions.
     const BatchStepIo* batch           = nullptr;
+    // Optional tree-verify metadata (non-null only when running a DFS pre-order tree verify step).
+    const int8_t* tree_parent          = nullptr;  // device [T]
+    const int8_t* tree_depth           = nullptr;  // device [T]
+    const uint16_t* tree_anc           = nullptr;  // device [T]
+    const uint16_t* tree_branch_mask   = nullptr;  // device [1]
+    // Controls end-of-SP-GR ws.X allgather: AllRows (default), LastRowOnly (final prefill), None.
+    XGatherMode x_gather               = XGatherMode::AllRows;
 };
 
 struct ForwardContext {
@@ -226,7 +235,10 @@ public:
     void dflash_context_proj(int32_t T, cudaStream_t s, bool batched = false);
     void dflash_context_kv_write_all(int32_t T, const int32_t* pos0_dev,
                                      const int32_t* valid_count_dev, int32_t pos0_host,
-                                     cudaStream_t s);
+                                     cudaStream_t s, const int8_t* win_nodes = nullptr);
+    void qsa_tree_commit(const int32_t* pos0_dev, const int32_t* n_commit_dev,
+                         const int8_t* win_nodes, const int32_t* rope_delta_dev,
+                         cudaStream_t s);
     // Batched form: the B*W rows of dflash_context_proj(B*W) go to each sequence's own rings
     // (rows j < n_commit[b * n_commit_stride] when n_commit is non-null).
     void dflash_context_kv_write_all_batched(const BatchStepIo& batch, const int32_t* n_commit,
@@ -237,6 +249,11 @@ public:
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
                             cudaStream_t s);
+    void dflash_draft_block_chained(const int32_t* anchor_dev, const int32_t* prefix_drafts_dev,
+                                    const uint32_t* seq_dev,
+                                    const kernels::SamplingConfig* sampling_cfg,
+                                    int32_t* drafts_out, kernels::DraftDistribution* dists_out,
+                                    bool use_draft_head, cudaStream_t s);
     // dflash_draft_block for entry `entry` of a batched step: the context rings are
     // batch.views->dflash()[batch.seqs[entry].slot] (resolved on the device, so one graph serves
     // any slot assignment) and the out-of-vocabulary supplement is supp_ids/supp_count (device).
@@ -254,6 +271,11 @@ public:
     // bit-identical to dflash_draft_block_entry's. Needs the draft head (use_draft_head).
     void dflash_draft_block_batched(const BatchStepIo& batch, const DflashBatchDraft& d,
                                     cudaStream_t s);
+    // Stage-2 Tree-4 batched DFlash2 pass (nb=4 branches [anchor, branch_ids[b], M*6], 6 output
+    // continuation slots per branch, shared context KV ring). Uses `d` scratch (nb >= 4).
+    void dflash_draft_tree4(const int32_t* anchor_dev, const int32_t* branch_ids_dev,
+                            const DflashBatchDraft& d, int32_t* drafts_out,
+                            kernels::DraftDistribution* dists_out, cudaStream_t s);
 
     // DMTP: tap 4 = the target final-mixer output `mix` [T][2048] (rows 0..T-1 of the tap buffer).
     void dmtp_capture_final_tap(const __nv_bfloat16* mix, int32_t T, cudaStream_t s);
@@ -302,8 +324,10 @@ private:
     bool batched_dense_   = false;
     bool sp_gr_           = false;
     bool xn_a8_prequant_  = false;
+    bool mix_h64_valid_   = false;
     void rs_gr_write_norm_prequant(int ar_idx, int32_t T, const float* inj_half, float* X_half,
-                                   const GrWeights& next_gr, cudaStream_t s);
+                                   const GrWeights& next_gr, cudaStream_t s,
+                                   bool local_peer_inbox = false);
     void gr_front(const float* X, int32_t T, const float* hc_norm, const __nv_bfloat16* inject,
                   const Fp8Weight& down, cudaStream_t s, bool batched = false);
     bool gr_down_ksplit_ok(int32_t T, const Fp8Weight& down) const;
@@ -316,9 +340,10 @@ private:
     void gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass = 0);
     void qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* X, const StepIo& io,
              cudaStream_t s);
-    void qsa_batched(const QsaWeights& w, int32_t cache, const StepIo& io, cudaStream_t s);
+    void qsa_batched(const QsaWeights& w, int32_t cache, const StepIo& io, cudaStream_t s,
+                     bool apply_h64 = false);
     void qsa_output(const QsaWeights& w, int32_t layer_idx, float* X, const StepIo& io,
-                    cudaStream_t s);
+                    cudaStream_t s, bool pre_h64 = false);
     void moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cudaStream_t s,
              const GrWeights* next_attn_gr = nullptr);
     void dmtp_block_layer(int32_t l, cudaStream_t s);

@@ -58,17 +58,24 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
                      std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream,
-                     std::int32_t batch) {
+                     std::int32_t batch, const std::int8_t* tree_parent) {
     constexpr const char* kOp = "gdn_conv_record";
     require_common(qkvz, conv_w, conv_out, kOp);
     require_pool(pool, layer, control, kOp);
     require(aligned(records.conv, 4), kOp, "invalid conv record");
-    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
+    require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth / 2, kOp, "tokens must be 1..16");
     require(batch >= 1 && batch <= records.slots, kOp, "batch out of range");
     constexpr int kPairs = gdn_dims::kConvChannels / 2;
     const int threads    = (batch == 1) ? 32 : kDecodeThreads;
     const dim3 grid(static_cast<unsigned>(kPairs / threads), static_cast<unsigned>(batch));
     const dim3 block(static_cast<unsigned>(threads));
+    if (tree_parent != nullptr) {
+        require(batch == 1, kOp, "tree mode requires batch == 1");
+        CUDA_CHECK(pdl_launch(gdn::conv_record_tree_kernel, grid, block, 0, stream, qkvz, conv_w,
+                              pool.conv, layer, control, records.conv, records.pending, tree_parent,
+                              conv_out, tokens));
+        return;
+    }
     auto launch = [&](auto tag) {
         constexpr int ExactT = decltype(tag)::value;
         CUDA_CHECK(pdl_launch(gdn::conv_record_kernel<ExactT>, grid, block, 0, stream, qkvz, conv_w,
@@ -84,6 +91,10 @@ void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     case 6: launch(std::integral_constant<int, 6>{}); break;
     case 7: launch(std::integral_constant<int, 7>{}); break;
     case 8: launch(std::integral_constant<int, 8>{}); break;
+    case 12: launch(std::integral_constant<int, 12>{}); break;
+    case 14: launch(std::integral_constant<int, 14>{}); break;
+    case 15: launch(std::integral_constant<int, 15>{}); break;
+    case 16: launch(std::integral_constant<int, 16>{}); break;
     default: launch(std::integral_constant<int, 0>{}); break;
     }
 }
@@ -150,7 +161,7 @@ __global__ void conv_decode_batched_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* history = view.conv + conv_history_offset(sl, layer);
     GdnPendingFold pf{0, 0};
     if (view.pending != nullptr && view.rec_conv != nullptr) {
-        pf = {pdl_load_settled(&view.pending[sl].commit), pdl_load_settled(&view.pending[sl].bank)};
+        pf = {pdl_load_settled(&view.pending[sl].commit), pdl_load_settled(&view.pending[sl].bank), pdl_load_settled(&view.pending[sl].col_map_lo), pdl_load_settled(&view.pending[sl].col_map_hi)};
     }
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, view.rec_conv, sl, layer, c2, pf);
@@ -184,7 +195,7 @@ __global__ void conv_record_batched_kernel(const __nv_bfloat16* __restrict__ x,
     __nv_bfloat16* history = view.conv + conv_history_offset(sl, layer);
     GdnPendingFold pf{0, 0};
     if (view.pending != nullptr) {
-        pf = {pdl_load_settled(&view.pending[sl].commit), pdl_load_settled(&view.pending[sl].bank)};
+        pf = {pdl_load_settled(&view.pending[sl].commit), pdl_load_settled(&view.pending[sl].bank), pdl_load_settled(&view.pending[sl].col_map_lo), pdl_load_settled(&view.pending[sl].col_map_hi)};
     }
     __nv_bfloat162 s0, s1, s2;
     load_conv_history2(s0, s1, s2, history, view.rec_conv, sl, layer, c2, pf);

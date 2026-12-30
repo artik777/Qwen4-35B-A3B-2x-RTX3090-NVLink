@@ -267,4 +267,47 @@ __device__ __forceinline__ std::uint8_t quant_e2m1_pair(float lo, float hi) {
 #endif
 }
 
+
+// ------------------------------------------------------------------ W4A8 SM86 HFMA2-magic codec
+__device__ __forceinline__ void decode_e4m3x4_w4a8_alpha(std::uint32_t s4, __half2 (&alpha)[4],
+                                                         float& w_scale) {
+    const std::uint32_t lo_b = f16x2_from_e4m3x2_sw(static_cast<std::uint16_t>(s4));
+    const std::uint32_t hi_b = f16x2_from_e4m3x2_hi_sw(s4);
+    const __half2 lo_h2      = *reinterpret_cast<const __half2*>(&lo_b);
+    const __half2 hi_h2      = *reinterpret_cast<const __half2*>(&hi_b);
+    const __half2 mx2        = __hmax2(lo_h2, hi_h2);
+    const float2 mxf         = __half22float2(mx2);
+    w_scale                  = fmaxf(mxf.x, mxf.y);
+    const float inv_f        = w_scale > 0.0f ? __fdividef(21.0f, w_scale) : 0.0f;
+    const __half2 inv_h2     = __float2half2_rn(inv_f);
+    const __half2 a01_h2     = __hmul2(lo_h2, inv_h2);
+    const __half2 a23_h2     = __hmul2(hi_h2, inv_h2);
+    const std::uint32_t a01  = *reinterpret_cast<const std::uint32_t*>(&a01_h2);
+    const std::uint32_t a23  = *reinterpret_cast<const std::uint32_t*>(&a23_h2);
+    const std::uint32_t b0   = detail::prmt_b32(a01, a01, 0x1010u);
+    const std::uint32_t b1   = detail::prmt_b32(a01, a01, 0x3232u);
+    const std::uint32_t b2   = detail::prmt_b32(a23, a23, 0x1010u);
+    const std::uint32_t b3   = detail::prmt_b32(a23, a23, 0x3232u);
+    alpha[0]                 = *reinterpret_cast<const __half2*>(&b0);
+    alpha[1]                 = *reinterpret_cast<const __half2*>(&b1);
+    alpha[2]                 = *reinterpret_cast<const __half2*>(&b2);
+    alpha[3]                 = *reinterpret_cast<const __half2*>(&b3);
+}
+
+__device__ __forceinline__ std::uint32_t e2m1x4_scale_to_s8x4_sw(std::uint32_t two_bytes,
+                                                                 __half2 alpha_h2) {
+    constexpr std::uint32_t kMagic1152H2 = 0x64806480u;  // (1152.0h, 1152.0h)
+    std::uint32_t h0, h1;
+    f16x2_from_e2m1x2_pair_sw(two_bytes, h0, h1);
+    const __half2 m0 = __hfma2(*reinterpret_cast<const __half2*>(&h0), alpha_h2,
+                               *reinterpret_cast<const __half2*>(&kMagic1152H2));
+    const __half2 m1 = __hfma2(*reinterpret_cast<const __half2*>(&h1), alpha_h2,
+                               *reinterpret_cast<const __half2*>(&kMagic1152H2));
+    const std::uint32_t packed = detail::prmt_b32(
+        *reinterpret_cast<const std::uint32_t*>(&m0),
+        *reinterpret_cast<const std::uint32_t*>(&m1), 0x6420u);
+    return packed ^ 0x80808080u;
+}
+
 } // namespace qwengine::kernels
+
