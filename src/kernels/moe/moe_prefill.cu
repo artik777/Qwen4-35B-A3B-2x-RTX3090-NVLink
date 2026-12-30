@@ -728,6 +728,57 @@ quant_bf16_to_int8_blk64_k2048_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+// Per-token symmetric INT8 activation quantization for W4A8 MoE Up:
+//   x BF16 [T][2048] -> x_i8 INT8 [T][2048] + x_scale FP32 [T].
+// 128 threads (4 warps), 16 elems/thread -> 1x uint4 write + 1 scale per token.
+__global__ void __launch_bounds__(128)
+quant_bf16_to_int8_tok_k2048_kernel(const __nv_bfloat16* __restrict__ x,
+                                    std::int8_t* __restrict__ x_i8,
+                                    float* __restrict__ x_scale, int T) {
+    __shared__ float s_amax[4];
+    const int t    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col  = tid * 16;
+
+    const __nv_bfloat16* rp = x + static_cast<std::size_t>(t) * kHidden + col;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(rp);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(rp + 8);
+    const std::uint32_t raw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float f[16];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float2 p = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[i]));
+        f[2 * i]     = p.x;
+        f[2 * i + 1] = p.y;
+        amax         = fmaxf(amax, fmaxf(fabsf(p.x), fabsf(p.y)));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (lane == 0) s_amax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < 4 ? s_amax[lane] : 0.0f;
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        if (lane == 0) s_amax[0] = m;
+    }
+    __syncthreads();
+    const float tmax = s_amax[0];
+    const float sc   = tmax > 0.0f ? (tmax * (1.0f / 127.0f)) : 0.0f;
+    const float inv  = tmax > 0.0f ? (127.0f / tmax) : 0.0f;
+
+    const uint4 packed = make_uint4(
+        pack_s8x4_moe(f[0], f[1], f[2], f[3], inv),
+        pack_s8x4_moe(f[4], f[5], f[6], f[7], inv),
+        pack_s8x4_moe(f[8], f[9], f[10], f[11], inv),
+        pack_s8x4_moe(f[12], f[13], f[14], f[15], inv));
+    *reinterpret_cast<uint4*>(x_i8 + static_cast<std::size_t>(t) * kHidden + col) = packed;
+    if (tid == 0) x_scale[t] = sc;
+}
+
 // SM86 FP16-acc MoE GEMM: TM=64, TN=128, BK=64, 8 warps (256 threads), AS=3, WS=2, per-chunk scales.
 // SMEM = 43,008 B (42 KiB) -> 2 CTAs/SM (16 warps/SM) with Carveout=100, cp_wait<1>(),
 // STACK:0, K=128 flush in Mode::Up, __expf, double-buffered per-kk B decode.
@@ -1483,7 +1534,7 @@ struct CfgI8 {
 //   - 4-lane-split k=20.0f E2M1->INT8 PRMT LUT decode (exact on dominant E4M3 block)
 //   - Biased mma_s8_bias (0x4B400000) + 1-FADD unbias (zero I2F, zero IADD3)
 //   - Double-buffered asc_smem[2][TM] + 3-stage AS/WS ring (zero SMEM races)
-template <Mode MODE, int K, int TM>
+template <Mode MODE, int K, int TM, bool PerTok = false>
 __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) {
     constexpr int KS     = K / 64;
     constexpr int NE     = MODE == Mode::Up ? 2 * kInter : kHidden;
@@ -1605,15 +1656,17 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
         float* asc_cur = asc_smem + (ks & 1) * TM;
-        if (tid < TM) {
-            if (tid < n) {
-                if constexpr (MODE == Mode::Up) {
-                    asc_cur[tid] = __ldg(g.x_scale_t + static_cast<std::size_t>(ks) * g.T + asc_tok);
+        if constexpr (!PerTok) {
+            if (tid < TM) {
+                if (tid < n) {
+                    if constexpr (MODE == Mode::Up) {
+                        asc_cur[tid] = __ldg(g.x_scale_t + static_cast<std::size_t>(ks) * g.T + asc_tok);
+                    } else {
+                        asc_cur[tid] = __ldg(g.act_scales + static_cast<std::size_t>(pb + tid) * kActKs + ks);
+                    }
                 } else {
-                    asc_cur[tid] = __ldg(g.act_scales + static_cast<std::size_t>(pb + tid) * kActKs + ks);
+                    asc_cur[tid] = 0.0f;
                 }
-            } else {
-                asc_cur[tid] = 0.0f;
             }
         }
         cp_wait<1>();
@@ -1697,16 +1750,27 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
                 float f0v[4], f1v[4];
                 unbias_s32x4(t0, f0v);
                 unbias_s32x4(t1, f1v);
-                const float asl = asc_cur[mt * 16 + n_lane];
-                const float ash = asc_cur[mt * 16 + n_lane + 8];
-                acc[mt][0][0] = fmaf(f0v[0], asl * sm0_e, acc[mt][0][0]);
-                acc[mt][0][1] = fmaf(f0v[1], asl * sm0_o, acc[mt][0][1]);
-                acc[mt][0][2] = fmaf(f0v[2], ash * sm0_e, acc[mt][0][2]);
-                acc[mt][0][3] = fmaf(f0v[3], ash * sm0_o, acc[mt][0][3]);
-                acc[mt][1][0] = fmaf(f1v[0], asl * sm1_e, acc[mt][1][0]);
-                acc[mt][1][1] = fmaf(f1v[1], asl * sm1_o, acc[mt][1][1]);
-                acc[mt][1][2] = fmaf(f1v[2], ash * sm1_e, acc[mt][1][2]);
-                acc[mt][1][3] = fmaf(f1v[3], ash * sm1_o, acc[mt][1][3]);
+                if constexpr (PerTok) {
+                    acc[mt][0][0] = fmaf(f0v[0], sm0_e, acc[mt][0][0]);
+                    acc[mt][0][1] = fmaf(f0v[1], sm0_o, acc[mt][0][1]);
+                    acc[mt][0][2] = fmaf(f0v[2], sm0_e, acc[mt][0][2]);
+                    acc[mt][0][3] = fmaf(f0v[3], sm0_o, acc[mt][0][3]);
+                    acc[mt][1][0] = fmaf(f1v[0], sm1_e, acc[mt][1][0]);
+                    acc[mt][1][1] = fmaf(f1v[1], sm1_o, acc[mt][1][1]);
+                    acc[mt][1][2] = fmaf(f1v[2], sm1_e, acc[mt][1][2]);
+                    acc[mt][1][3] = fmaf(f1v[3], sm1_o, acc[mt][1][3]);
+                } else {
+                    const float asl = asc_cur[mt * 16 + n_lane];
+                    const float ash = asc_cur[mt * 16 + n_lane + 8];
+                    acc[mt][0][0] = fmaf(f0v[0], asl * sm0_e, acc[mt][0][0]);
+                    acc[mt][0][1] = fmaf(f0v[1], asl * sm0_o, acc[mt][0][1]);
+                    acc[mt][0][2] = fmaf(f0v[2], ash * sm0_e, acc[mt][0][2]);
+                    acc[mt][0][3] = fmaf(f0v[3], ash * sm0_o, acc[mt][0][3]);
+                    acc[mt][1][0] = fmaf(f1v[0], asl * sm1_e, acc[mt][1][0]);
+                    acc[mt][1][1] = fmaf(f1v[1], asl * sm1_o, acc[mt][1][1]);
+                    acc[mt][1][2] = fmaf(f1v[2], ash * sm1_e, acc[mt][1][2]);
+                    acc[mt][1][3] = fmaf(f1v[3], ash * sm1_o, acc[mt][1][3]);
+                }
                 asm volatile("" : "+f"(acc[mt][0][0]), "+f"(acc[mt][1][0]));
             }
         }
@@ -1723,6 +1787,12 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
     if constexpr (MODE == Mode::Up) {
         constexpr int kEpiStride = 68;  // 0-way bank conflict; 128*68*4 = 34,816 B <= SMEM
         float* epi = reinterpret_cast<float*>(smem);
+        if constexpr (PerTok) {
+            if (tid < TM) {
+                asc_smem[tid] = (tid < n) ? __ldg(g.x_scale_t + asc_tok) : 0.0f;
+            }
+            __syncthreads();
+        }
 #pragma unroll
         for (int mt = 0; mt < C::MT_MAX; ++mt) {
             if (mt >= mact) break;
@@ -1730,11 +1800,14 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
             for (int half = 0; half < 2; ++half) {
                 const int row = mt * 16 + n_lane + half * 8;
                 if (row >= n) continue;
+                const float rsc = PerTok ? asc_smem[row] : 1.0f;
+                const float rf0 = f0 * rsc;
+                const float rf1 = f1 * rsc;
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl   = warp * 16 + nt * 8 + c * 2;
-                    const float c0 = acc[mt][nt][2 * half] * f0;
-                    const float c1 = acc[mt][nt][2 * half + 1] * f1;
+                    const float c0 = acc[mt][nt][2 * half] * rf0;
+                    const float c1 = acc[mt][nt][2 * half + 1] * rf1;
                     const float v  = (c0 / (1.0f + __expf(-c0))) * c1;
                     epi[row * kEpiStride + (cl >> 1)] = v;
                 }
@@ -1811,30 +1884,30 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
     }
 }
 
-template <Mode MODE, int K, int TM>
+template <Mode MODE, int K, int TM, bool PerTok = false>
 void launch_wgemm_i8(const GemmW4A8Args& g, int grid, cudaStream_t stream) {
     using C = CfgI8<K, TM>;
     static std::once_flag once[16];
     int dev = 0;
     (void)cudaGetDevice(&dev);
     std::call_once(once[dev & 15], [] {
-        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_kernel<MODE, K, TM>,
+        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_kernel<MODE, K, TM, PerTok>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
-        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_kernel<MODE, K, TM>,
+        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_kernel<MODE, K, TM, PerTok>,
                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     });
-    wgemm_i8_kernel<MODE, K, TM><<<grid, 256, C::SMEM, stream>>>(g);
+    wgemm_i8_kernel<MODE, K, TM, PerTok><<<grid, 256, C::SMEM, stream>>>(g);
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <Mode MODE, int K>
+template <Mode MODE, int K, bool PerTok = false>
 void launch_wgemm_w4a8_tm128(const GemmW4A8Args& g, int grid, cudaStream_t stream) {
-    launch_wgemm_i8<MODE, K, 128>(g, grid, stream);
+    launch_wgemm_i8<MODE, K, 128, PerTok>(g, grid, stream);
 }
 
-template <Mode MODE, int K>
+template <Mode MODE, int K, bool PerTok = false>
 void launch_wgemm_w4a8_tm64(const GemmW4A8Args& g, int grid, cudaStream_t stream) {
-    launch_wgemm_i8<MODE, K, 64>(g, grid, stream);
+    launch_wgemm_i8<MODE, K, 64, PerTok>(g, grid, stream);
 }
 
 template <Mode MODE, int K, int TM>
@@ -3368,8 +3441,17 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
             auto* x_i8       = reinterpret_cast<std::int8_t*>(ws.fp4_buf);
             auto* x_scale_t  = reinterpret_cast<float*>(ws.fp4_buf + xi_b);
             auto* act_scales = reinterpret_cast<float*>(ws.fp4_buf + xi_b + xs_b);
-            quant_bf16_to_int8_blk64_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
-                x, x_i8, x_scale_t, T);
+            static const bool use_pertok = [] {
+                const char* v = std::getenv("QWENGINE_MOE_W4A8_PERTOK");
+                return v ? (std::atoi(v) != 0) : true;
+            }();
+            if (use_pertok) {
+                quant_bf16_to_int8_tok_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
+                    x, x_i8, x_scale_t, T);
+            } else {
+                quant_bf16_to_int8_blk64_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
+                    x, x_i8, x_scale_t, T);
+            }
             CUDA_CHECK(cudaGetLastError());
             GemmW4A8Args u8{experts.w13, experts.w13_scale, experts.w13_gate_factor,
                             experts.w13_up_factor, x_i8, x_scale_t, act_scales, ws,
@@ -3378,10 +3460,12 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
                             reinterpret_cast<const std::int8_t*>(ws.act), nullptr, act_scales, ws,
                             static_cast<void*>(ws.down), T, max_tiles};
             if (tm == 128) {
-                launch_wgemm_w4a8_tm128<Mode::Up, kHidden>(u8, (2 * kInter / 128) * max_tiles, stream);
+                if (use_pertok) launch_wgemm_w4a8_tm128<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
+                else            launch_wgemm_w4a8_tm128<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
                 launch_wgemm_w4a8_tm128<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
             } else {
-                launch_wgemm_w4a8_tm64<Mode::Up, kHidden>(u8, (2 * kInter / 128) * max_tiles, stream);
+                if (use_pertok) launch_wgemm_w4a8_tm64<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
+                else            launch_wgemm_w4a8_tm64<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
                 launch_wgemm_w4a8_tm64<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
             }
             return;

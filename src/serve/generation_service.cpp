@@ -233,6 +233,22 @@ void GenerationService::warmup() {
     PreparedRequest prepared = prepare_impl(request, GenerationConsumerMode::Aggregate, {}, {},
                                             DeadlinePolicy::UnboundedStartup);
     run(prepared, nullptr);
+
+    const char* wp = std::getenv("QWENGINE_WARMUP_PREFILL");
+    if (!wp || std::atoi(wp) != 0) {
+        GenerationRequest pf_req;
+        ChatTurn pf_turn;
+        pf_turn.role = ChatRole::User;
+        std::string filler;
+        filler.reserve(18000);
+        for (int i = 0; i < 450; ++i) filler += "warmup prefill kernel clock tuning token ";
+        pf_turn.content.push_back(ContentPart{.text = std::move(filler), .type_raw = "text"});
+        pf_req.messages.push_back(std::move(pf_turn));
+        pf_req.max_tokens = 1;
+        PreparedRequest pf_prep = prepare_impl(pf_req, GenerationConsumerMode::Aggregate, {}, {},
+                                               DeadlinePolicy::UnboundedStartup);
+        run(pf_prep, nullptr);
+    }
 }
 
 } // namespace qwengine::serve

@@ -85,9 +85,10 @@ __global__ void tp2_barrier_kernel(std::uint32_t* __restrict__ flags_self,
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
         st_release_sys_u32(flags_peer + flag_idx, seq);
-        while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(40);
+        while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+            __nanosleep(16);
         }
+        (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
 }
 
@@ -594,9 +595,10 @@ __global__ void tp2_wait_only_kernel(std::uint32_t* __restrict__ flags_self,
                                      const std::uint32_t* __restrict__ step_seq, int flag_idx) {
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
-        while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(40);
+        while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+            __nanosleep(16);
         }
+        (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
 }
 
@@ -617,9 +619,10 @@ __global__ void tp2_bcast_recv_kernel(const std::int32_t* __restrict__ self_buf,
                                       const std::uint32_t* __restrict__ step_seq, int flag_idx) {
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
-        while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(40);
+        while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+            __nanosleep(16);
         }
+        (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_words; i += blockDim.x) dst[i] = self_buf[i];

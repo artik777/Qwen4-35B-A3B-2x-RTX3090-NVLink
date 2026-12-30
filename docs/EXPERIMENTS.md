@@ -90,3 +90,23 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 | **Lock-free `gr_down_lf` + prologue-reduced `gr_up` & FP16-TC in `gr.cu`** | 128-CTA redundant L2 partial reads regressed `gr_up` `+179..542 us`; FP16-TC added `F2F` (`REG 68 → 72`, `T=8` `+47 us`) | Reverted `gr.{h,cu}` cleanly |
 | **SIMT (`C3..C8`) or 8-warp `Tile8W8` on `n2048_k2048` / `k2048_store`** | SIMT regressed `T=8` `+95..427 us`; 8-warp `Tile8W8` cut SM occupancy (32 KB SMEM) and regressed `T=8` `+112 us` | Kept `Tile8Sm86` (4 warps, 2 stages) |
 | **Lowering `QWENGINE_SPEC_CONF` (`0.15/2`, `0.08/2`, `0`)** | Lowering `tau` hurt C1 Prose (`342 → 315 tok/s`) and Structured (`720 → 617 tok/s`) despite slight Code bump at `0.15/2` | Kept calibrated default `0.25/2` |
+
+## v2.3.0 Waves (Wave 33A / 33C)
+
+| Wave | Optimization | Measured Result (`250 W/card`, 2× RTX 3090 NVLink) | Verification |
+|---|---|---|---|
+| **Wave 33A-1 (Per-Token W4A8 MoE Up)** | Added `quant_bf16_to_int8_tok_k2048_kernel` and `PerTok=true` path in `wgemm_i8_kernel<Mode::Up, 2048, 128>` (`moe_prefill.cu`, `REG:124 STACK:0`), hoisting all 2,048 inner-loop `asl*sm` `FMUL`s + 32 `x_scale_t` global/SMEM loads out of the K-loop into the epilogue | `11_moe_experts_x40`: `66.17 → 64.30 ms` (`-1.87 ms`); warm TP2 4K prefill **`18,202 tok/s` (`225.0 ms`)**; `qwengine-bench`: **`pp4096 = 16,178 tok/s`**, **`pp8192 = 15,584`**, **`pp16384 = 15,198 tok/s`** (`+8.2–8.8%` vs `v2.1.0`); HTTP 32K Cold Prefill **`13,959.3 tok/s`** (`2.199 s`) | `test_nvfp4_moe` PASS (**RMSE improved** `0.01745 → 0.01721`), Official HumanEval-164 **`152/164` C=1 & `154/164` (`93.9%`) C=8**, Smoke PASS |
+| **Wave 33A-3 (Startup 4K Prefill Warmup)** | Added silent 4K prefill warmup (`0.38 s`, gated by `QWENGINE_WARMUP_PREFILL=1`) inside `GenerationService::warmup()` (`generation_service.cpp`) | Eliminates `+181 ms` first-request cold cuBLASLt/VMM/P-state penalty on fresh server start; **C1 Code** median `521.1` (TTFT `21.5 ms`), **C1 Structured** `516.7` (peak `690.5`), **C1 Prose** peak `344.8` | Smoke PASS, 5-Pillar `results/bench_5pillar_v23.json` |
+| **Wave 33C-1 (Relaxed-Spin SP-GR Barriers)** | Replaced `ld_acquire_sys_u32` + `__nanosleep(40)` spin loops in `tp2_barrier_kernel` and `tp2_rs_gr_write_norm_kernel` (`nvlink_tp2.cu`) with `ld_relaxed_sys_u32` + `__nanosleep(16)` + trailing acquire fence | Contributed to **`16,178 tok/s`** `pp4096` / **`15,198`** `pp16384` and **`3,641.2 tok/s`** C32-Code (256 out) | `test_nvlink_tp2` PASS (`0.00e+00`) |
+
+### v2.3.0 Negative / Reverted Results
+
+| Experiment | Observed Result | Decision |
+|---|---|---|
+| **Disabling MoE `aux_stream` shared-expert overlap (`QWENGINE_OVERLAP_SHARED=0`)** | Regressed `pp4096/8192/16384` by `-161..-292 tok/s` (shared expert genuinely overlapped with W4A8 MoE) | Reverted cleanly |
+| **Forcing W4A8 MoE `TM=64` on 4K prefill (`QWENGINE_MOE_TM64=1`)** | Regressed `11_moe_experts_x40` `67.45 → 83.84 ms` (`pp4096` `-832 tok/s`) due to 2× weight decode/load traffic | Reverted cleanly (`TM=128` stays default for `T ≥ 1536`) |
+| **3-stage `S3` INT8-Token schedules on `gr_up`, `gr_down`, `shared` (`QWENGINE_A8_S3_ALL=1`)** | Regressed `pp4096/8192/16384` by `-163..-327 tok/s` (extra K-prologue overhead on `K=256`) | Reverted cleanly |
+| **8-CTA/SM `gdn_staged_record_w8_kernel` for C1 `T ≤ 8`** | Neutral/slightly slower (`509.8 → 512.9 us`) because C1 only launches 128 CTAs on 82 SMs (not occupancy-limited) | Reverted cleanly |
+| **Fused single-launch `tp2_copy_u4_p2p_barrier_kernel` (`QWENGINE_TP2_FUSED_AG=1`)** | Per-CTA `__threadfence_system()` regressed `pp4096` (`16,178 → 15,824`) and C32-Code (`3,641 → 3,310`) | Reverted fused copy; kept relaxed-spin fix |
+| **Forcing `gr_down_ksplit` at `T_half = 96` (`QWENGINE_INT8_A8_MIN_T=97`)** | Regressed C32-Code `3,641 → 3,343 tok/s` | Kept `QWENGINE_INT8_A8_MIN_T=96` |
+| **BF16 Tensor-Core `bf16_tiled_mma_k2048_kernel` for C1 `T = 1..8` (`linear_bf16.cu`)** | Faster (`T=8: 6,251 → 6,098 us`), **BUT** dropped Official HumanEval-164 C=1 from `152–153/164` → `149–150/164` due to `mma_bf16` router rounding | **Reverted cleanly (zero quality loss policy)** |
