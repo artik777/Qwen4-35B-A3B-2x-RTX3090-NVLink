@@ -43,11 +43,16 @@ struct Nvfp4Experts {
 // Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
 
 struct MoeDecodeWorkspace {
-    std::int32_t* idx          = nullptr;  // [8][8]
-    float* wts                 = nullptr;  // [8][8]
-    __nv_bfloat16* act         = nullptr;  // [8][8][512]
-    float* router_partials     = nullptr;  // [4][8][257]
-    std::uint32_t* router_done = nullptr;  // [1] atomic counter, zero-initialized
+    std::int32_t* idx            = nullptr;  // [8][8]
+    float* wts                   = nullptr;  // [8][8]
+    __nv_bfloat16* act           = nullptr;  // [8][8][512]
+    float* router_partials       = nullptr;  // [4][8][257]
+    std::uint32_t* router_done   = nullptr;  // [1] atomic counter, zero-initialized
+    std::int32_t* uexp           = nullptr;  // [64] pre-compacted unique experts
+    std::uint64_t* umask         = nullptr;  // [64] slot bitmask per unique expert
+    std::int32_t* nuniq          = nullptr;  // [1] unique expert count
+    float* down_partials         = nullptr;  // [128][4][8][16] deterministic Split-U partials
+    std::uint32_t* down_done     = nullptr;  // [128] per-tile atomic completion counters (zero-init)
 };
 
 std::size_t moe_decode_workspace_bytes();
@@ -56,6 +61,9 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base);  // 256-byte aligned
 // Softmax + top-8 + renormalize over router_logits [M][router_ld] (router_ld = 257).
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
                       std::int32_t* idx, float* wts, cudaStream_t stream);
+// 1-CTA redux.sync top-8 + pre-compacted unique expert list (uexp, umask, nuniq) into ws.
+void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
+                      const MoeDecodeWorkspace& ws, cudaStream_t stream);
 
 // Fused BF16 Tensor Core router GEMM [257, 2048] + top-8 softmax routing for M in 1..8.
 void moe_router_and_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w,
@@ -65,6 +73,8 @@ void moe_router_and_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* ro
 // Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512].
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream);
+void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const Nvfp4Experts& experts,
+                   const MoeDecodeWorkspace& ws, bool pdl, cudaStream_t stream);
 
 // Routed expert down + weighted sum + y_shared + 4-stream GR write into X FP32 [M][4][2048].
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
@@ -72,6 +82,10 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* inj, float* X, bool pdl, cudaStream_t stream);
 void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std::int32_t* idx,
                              const float* wts, const Nvfp4Experts& experts, const float* y_shared,
+                             __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream);
+// TP2 BF16 partial overload using pre-compacted (uexp, umask, nuniq) + deterministic Split-U.
+void moe_down_combine_decode(std::int32_t M, const Nvfp4Experts& experts,
+                             const MoeDecodeWorkspace& ws, const float* y_shared,
                              __nv_bfloat16* X_partial, bool pdl, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------ expert-grouped

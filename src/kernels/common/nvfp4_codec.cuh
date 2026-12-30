@@ -144,6 +144,16 @@ __device__ __forceinline__ std::uint32_t bf16x2_from_e2m1x2(std::uint32_t byte_v
 #endif
 }
 
+__device__ __forceinline__ void bf16x2_from_e2m1x2_lo16(std::uint32_t two_bytes,
+                                                        std::uint32_t& h0, std::uint32_t& h1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    h0 = bf16x2_from_e2m1x2(two_bytes & 0xFFu);
+    h1 = bf16x2_from_e2m1x2((two_bytes >> 8) & 0xFFu);
+#else
+    bf16x2_from_e2m1x2_pair_sw(two_bytes, h0, h1);
+#endif
+}
+
 __device__ __forceinline__ void bf16x2_from_e2m1x2_pair(std::uint32_t b0, std::uint32_t b1,
                                                         std::uint32_t& h0, std::uint32_t& h1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -307,6 +317,62 @@ __device__ __forceinline__ std::uint32_t e2m1x4_scale_to_s8x4_sw(std::uint32_t t
         *reinterpret_cast<const std::uint32_t*>(&m0),
         *reinterpret_cast<const std::uint32_t*>(&m1), 0x6420u);
     return packed ^ 0x80808080u;
+}
+
+
+// ------------------------------------------------------------------ NVFP4 -> INT8 (W4A8 sm_86)
+// Exact E2M1 * 20.0f integer scaling (20 * {0, 0.5, 1, 1.5, 2, 3, 4, 6} = {0,10,20,30,40,60,80,120})
+// with positive E4M3 byte max and zero-F2I PRMT LUT decode.
+
+__device__ __forceinline__ float e4m3_pos_to_f32_safe(std::uint32_t b) {
+    const std::uint32_t code = b & 0x7Fu;
+    if (code == 0x7Fu) return 0.0f;  // E4M3FN NaN -> 0
+    const float2 p = float2_from_e4m3x2(static_cast<std::uint16_t>(code));
+    return p.x;
+}
+
+__device__ __forceinline__ std::uint32_t max_u8x4(std::uint32_t w) {
+    const std::uint32_t b0 = w & 0xFFu;
+    const std::uint32_t b1 = (w >> 8) & 0xFFu;
+    const std::uint32_t b2 = (w >> 16) & 0xFFu;
+    const std::uint32_t b3 = w >> 24;
+    const std::uint32_t m01 = b0 > b1 ? b0 : b1;
+    const std::uint32_t m23 = b2 > b3 ? b2 : b3;
+    return m01 > m23 ? m01 : m23;
+}
+
+__device__ __forceinline__ std::uint32_t e2m1_lut_u8x4(float m0, float m1, float m2, float m3,
+                                                       float r) {
+    const std::uint32_t u0 = __float_as_uint(fmaf(m0, r, 12582912.0f));
+    const std::uint32_t u1 = __float_as_uint(fmaf(m1, r, 12582912.0f));
+    const std::uint32_t u2 = __float_as_uint(fmaf(m2, r, 12582912.0f));
+    const std::uint32_t u3 = __float_as_uint(fmaf(m3, r, 12582912.0f));
+    const std::uint32_t p01 = detail::prmt_b32(u0, u1, 0x0040u);
+    const std::uint32_t p23 = detail::prmt_b32(u2, u3, 0x0040u);
+    return detail::prmt_b32(p01, p23, 0x5410u);
+}
+
+__device__ __forceinline__ std::uint32_t e2m1x4_lut_s8x4(std::uint32_t u16, std::uint32_t lut_lo,
+                                                         std::uint32_t lut_hi) {
+    const std::uint32_t mag   = detail::prmt_b32(lut_lo, lut_hi, u16 & 0x7777u);
+    const std::uint32_t neg   = (0x80808080u - mag) ^ 0x80808080u;
+    const std::uint32_t smask = detail::prmt_b32(0x0000FF00u, 0u, (u16 >> 3) & 0x1111u);
+    return (mag & ~smask) | (neg & smask);
+}
+
+__device__ __forceinline__ std::uint32_t pack_s8x4_fast(float a, float b, float c, float d,
+                                                        float inv) {
+    auto to_u = [inv](float v) -> std::uint32_t {
+        const float q = fminf(127.0f, fmaxf(-127.0f, v * inv));
+        return __float_as_uint(q + 12582912.0f);
+    };
+    const std::uint32_t u0  = to_u(a);
+    const std::uint32_t u1  = to_u(b);
+    const std::uint32_t u2  = to_u(c);
+    const std::uint32_t u3  = to_u(d);
+    const std::uint32_t p01 = detail::prmt_b32(u0, u1, 0x0040u);
+    const std::uint32_t p23 = detail::prmt_b32(u2, u3, 0x0040u);
+    return detail::prmt_b32(p01, p23, 0x5410u);
 }
 
 } // namespace qwengine::kernels

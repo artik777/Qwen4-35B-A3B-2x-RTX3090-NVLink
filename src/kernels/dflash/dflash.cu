@@ -2090,48 +2090,102 @@ struct DfNvfp4Chunk {
 
 struct DfNvfp4Frag {
     DfNvfp4Chunk r0, r1;
-    std::uint32_t x[16];
 };
 
-__device__ __forceinline__ void df_decode_and_mma(const DfNvfp4Frag& f, float (&d)[4]) {
-    const std::uint32_t s0_raw  = f16x2_from_e4m3x2(f.r0.s);
-    const std::uint32_t s0_lo_b = detail::prmt_b32(s0_raw, s0_raw, 0x1010u);
-    const std::uint32_t s0_hi_b = detail::prmt_b32(s0_raw, s0_raw, 0x3232u);
-    const __half2 s0_lo         = *reinterpret_cast<const __half2*>(&s0_lo_b);
-    const __half2 s0_hi         = *reinterpret_cast<const __half2*>(&s0_hi_b);
+__device__ __forceinline__ void df_decode_and_mma_xreg(const DfNvfp4Chunk& r0,
+                                                       const DfNvfp4Chunk& r1,
+                                                       const std::uint32_t (&xv)[16],
+                                                       float (&d)[4]) {
+    const std::uint32_t s0_raw = f16x2_from_e4m3x2(r0.s);
+    const float2 s0f           = __half22float2(*reinterpret_cast<const __half2*>(&s0_raw));
+    const __nv_bfloat162 s0_lo = __float2bfloat162_rn(s0f.x);
+    const __nv_bfloat162 s0_hi = __float2bfloat162_rn(s0f.y);
 
-    const std::uint32_t s1_raw  = f16x2_from_e4m3x2(f.r1.s);
-    const std::uint32_t s1_lo_b = detail::prmt_b32(s1_raw, s1_raw, 0x1010u);
-    const std::uint32_t s1_hi_b = detail::prmt_b32(s1_raw, s1_raw, 0x3232u);
-    const __half2 s1_lo         = *reinterpret_cast<const __half2*>(&s1_lo_b);
-    const __half2 s1_hi         = *reinterpret_cast<const __half2*>(&s1_hi_b);
+    const std::uint32_t s1_raw = f16x2_from_e4m3x2(r1.s);
+    const float2 s1f           = __half22float2(*reinterpret_cast<const __half2*>(&s1_raw));
+    const __nv_bfloat162 s1_lo = __float2bfloat162_rn(s1f.x);
+    const __nv_bfloat162 s1_hi = __float2bfloat162_rn(s1f.y);
+
+    const std::uint32_t w0[4] = {r0.q.x, r0.q.y, r0.q.z, r0.q.w};
+    const std::uint32_t w1[4] = {r1.q.x, r1.q.y, r1.q.z, r1.q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
+        const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
+        std::uint32_t a0, a1, b0, b1;
+        bf16x2_from_e2m1x2_lo16(w0[w], a0, a1);
+        bf16x2_from_e2m1x2_lo16(w1[w], b0, b1);
+        const __nv_bfloat162 ca0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a0), sc0);
+        const __nv_bfloat162 ca1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a1), sc0);
+        const __nv_bfloat162 cb0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b0), sc1);
+        const __nv_bfloat162 cb1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b1), sc1);
+        mma_bf16(d[0], d[1], d[2], d[3],
+                 *reinterpret_cast<const std::uint32_t*>(&ca0),
+                 *reinterpret_cast<const std::uint32_t*>(&cb0),
+                 *reinterpret_cast<const std::uint32_t*>(&ca1),
+                 *reinterpret_cast<const std::uint32_t*>(&cb1),
+                 xv[4 * w + 0], xv[4 * w + 1]);
+        bf16x2_from_e2m1x2_lo16(w0[w] >> 16, a0, a1);
+        bf16x2_from_e2m1x2_lo16(w1[w] >> 16, b0, b1);
+        const __nv_bfloat162 ca2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a0), sc0);
+        const __nv_bfloat162 ca3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a1), sc0);
+        const __nv_bfloat162 cb2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b0), sc1);
+        const __nv_bfloat162 cb3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b1), sc1);
+        mma_bf16(d[0], d[1], d[2], d[3],
+                 *reinterpret_cast<const std::uint32_t*>(&ca2),
+                 *reinterpret_cast<const std::uint32_t*>(&cb2),
+                 *reinterpret_cast<const std::uint32_t*>(&ca3),
+                 *reinterpret_cast<const std::uint32_t*>(&cb3),
+                 xv[4 * w + 2], xv[4 * w + 3]);
+    }
+}
+
+__device__ __forceinline__ void df_decode_and_mma_stream(const DfNvfp4Frag& f,
+                                                         const __nv_bfloat16* xrow, int c,
+                                                         float (&d)[4]) {
+    const std::uint32_t s0_raw = f16x2_from_e4m3x2(f.r0.s);
+    const float2 s0f           = __half22float2(*reinterpret_cast<const __half2*>(&s0_raw));
+    const __nv_bfloat162 s0_lo = __float2bfloat162_rn(s0f.x);
+    const __nv_bfloat162 s0_hi = __float2bfloat162_rn(s0f.y);
+
+    const std::uint32_t s1_raw = f16x2_from_e4m3x2(f.r1.s);
+    const float2 s1f           = __half22float2(*reinterpret_cast<const __half2*>(&s1_raw));
+    const __nv_bfloat162 s1_lo = __float2bfloat162_rn(s1f.x);
+    const __nv_bfloat162 s1_hi = __float2bfloat162_rn(s1f.y);
 
     const std::uint32_t w0[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
     const std::uint32_t w1[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
-    auto h2_to_bf16x2 = [](__half2 h) -> std::uint32_t {
-        const float2 fv         = __half22float2(h);
-        const __nv_bfloat162 bv = __floats2bfloat162_rn(fv.x, fv.y);
-        return *reinterpret_cast<const std::uint32_t*>(&bv);
-    };
+    const uint4* xp           = reinterpret_cast<const uint4*>(xrow + 32 * c);
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
-        const __half2 sc0 = w < 2 ? s0_lo : s0_hi;
-        const __half2 sc1 = w < 2 ? s1_lo : s1_hi;
-        std::uint32_t ha0, ha1, ha2, ha3, hb0, hb1, hb2, hb3;
-        f16x2_from_e2m1x2_pair_sw(w0[w], ha0, ha1);
-        f16x2_from_e2m1x2_pair_sw(w0[w] >> 16, ha2, ha3);
-        f16x2_from_e2m1x2_pair_sw(w1[w], hb0, hb1);
-        f16x2_from_e2m1x2_pair_sw(w1[w] >> 16, hb2, hb3);
-        const std::uint32_t a0 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha0), sc0));
-        const std::uint32_t a1 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha1), sc0));
-        const std::uint32_t a2 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha2), sc0));
-        const std::uint32_t a3 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&ha3), sc0));
-        const std::uint32_t b0 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb0), sc1));
-        const std::uint32_t b1 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb1), sc1));
-        const std::uint32_t b2 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb2), sc1));
-        const std::uint32_t b3 = h2_to_bf16x2(__hmul2(*reinterpret_cast<const __half2*>(&hb3), sc1));
-        mma_bf16(d[0], d[1], d[2], d[3], a0, b0, a1, b1, f.x[4 * w + 0], f.x[4 * w + 1]);
-        mma_bf16(d[0], d[1], d[2], d[3], a2, b2, a3, b3, f.x[4 * w + 2], f.x[4 * w + 3]);
+        const uint4 xq           = xp[w];
+        const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
+        const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
+        std::uint32_t a0, a1, b0, b1;
+        bf16x2_from_e2m1x2_lo16(w0[w], a0, a1);
+        bf16x2_from_e2m1x2_lo16(w1[w], b0, b1);
+        const __nv_bfloat162 ca0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a0), sc0);
+        const __nv_bfloat162 ca1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a1), sc0);
+        const __nv_bfloat162 cb0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b0), sc1);
+        const __nv_bfloat162 cb1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b1), sc1);
+        mma_bf16(d[0], d[1], d[2], d[3],
+                 *reinterpret_cast<const std::uint32_t*>(&ca0),
+                 *reinterpret_cast<const std::uint32_t*>(&cb0),
+                 *reinterpret_cast<const std::uint32_t*>(&ca1),
+                 *reinterpret_cast<const std::uint32_t*>(&cb1),
+                 xq.x, xq.y);
+        bf16x2_from_e2m1x2_lo16(w0[w] >> 16, a0, a1);
+        bf16x2_from_e2m1x2_lo16(w1[w] >> 16, b0, b1);
+        const __nv_bfloat162 ca2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a0), sc0);
+        const __nv_bfloat162 ca3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a1), sc0);
+        const __nv_bfloat162 cb2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b0), sc1);
+        const __nv_bfloat162 cb3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b1), sc1);
+        mma_bf16(d[0], d[1], d[2], d[3],
+                 *reinterpret_cast<const std::uint32_t*>(&ca2),
+                 *reinterpret_cast<const std::uint32_t*>(&cb2),
+                 *reinterpret_cast<const std::uint32_t*>(&ca3),
+                 *reinterpret_cast<const std::uint32_t*>(&cb3),
+                 xq.z, xq.w);
     }
 }
 
@@ -2170,34 +2224,21 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
         f.r1.q = df_ld_nvfp4_u4(w0 + 8 * CB + 16 * c);
         f.r1.s = df_ld_nvfp4_s2(ws0 + 8 * SB + 2 * c);
     };
-    auto load_x = [&](DfNvfp4Frag& f, const __nv_bfloat16* xrow, int c) {
-        const uint4* xp = reinterpret_cast<const uint4*>(xrow + 32 * c);
-#pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 q  = xp[v];
-            f.x[4 * v + 0] = q.x;
-            f.x[4 * v + 1] = q.y;
-            f.x[4 * v + 2] = q.z;
-            f.x[4 * v + 3] = q.w;
-        }
-    };
-
     pdl_trigger();
     DfNvfp4Frag nxt;
     load_w(nxt, 4 * warp + t);
     pdl_wait();
     const __nv_bfloat16* xrow = pdl_coherent(x) + static_cast<std::size_t>(g) * K;
-    load_x(nxt, xrow, 4 * warp + t);
     float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int it = 0; it < ITERS; ++it) {
         const DfNvfp4Frag cur = nxt;
+        const int cc          = 4 * (warp + it * WARPS) + t;
         if (it + 1 < ITERS) {
             const int nc = 4 * (warp + (it + 1) * WARPS) + t;
             load_w(nxt, nc);
-            load_x(nxt, xrow, nc);
         }
-        df_decode_and_mma(cur, d);
+        df_decode_and_mma_stream(cur, xrow, cc, d);
     }
 
     const int ep_row0  = tile * 16 + g;
@@ -2308,17 +2349,14 @@ __global__ __launch_bounds__(WARPS * 32, 4) void dflash_nvfp4_xr_kernel(
         float d[4]     = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int it = 0; it < ITERS; ++it) {
-            DfNvfp4Frag f;
-            f.r0 = cur.r0;
-            f.r1 = cur.r1;
+            const DfNvfp4Chunk r0 = cur.r0;
+            const DfNvfp4Chunk r1 = cur.r1;
             if (it + 1 < ITERS) {
                 load_w(cur.r0, cur.r1, tile, 4 * (warp + (it + 1) * WARPS) + t);
             } else if (j + 1 < TILES) {
                 load_w(cur.r0, cur.r1, tile + 1, 4 * warp + t);
             }
-#pragma unroll
-            for (int i = 0; i < 16; ++i) f.x[i] = xf[it][i];
-            df_decode_and_mma(f, d);
+            df_decode_and_mma_xreg(r0, r1, xf[it], d);
         }
         const int ep_row0 = tile * 16 + g;
         const float sc0   = __ldg(row_scale2 + ep_row0);
@@ -2432,21 +2470,22 @@ __global__ __launch_bounds__(WARPS * 32, 3) void dflash_nvfp4_mt_kernel(
     for (int j = 0; j < TILES; ++j) d[j][0] = d[j][1] = d[j][2] = d[j][3] = 0.f;
 #pragma unroll 1
     for (int it = 0; it < ITERS; ++it) {
-        DfNvfp4Frag f[TILES];
+        DfNvfp4Chunk wc[TILES][2];
+        std::uint32_t xc[16];
 #pragma unroll
         for (int j = 0; j < TILES; ++j) {
-            f[j].r0 = wn[j][0];
-            f[j].r1 = wn[j][1];
-#pragma unroll
-            for (int i = 0; i < 16; ++i) f[j].x[i] = xn[i];
+            wc[j][0] = wn[j][0];
+            wc[j][1] = wn[j][1];
         }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) xc[i] = xn[i];
         if (it + 1 < ITERS) {
             const int nc = 4 * (warp + (it + 1) * WARPS) + t;
             load_w(wn, nc);
             load_x(xn, xrow, nc);
         }
 #pragma unroll
-        for (int j = 0; j < TILES; ++j) df_decode_and_mma(f[j], d[j]);
+        for (int j = 0; j < TILES; ++j) df_decode_and_mma_xreg(wc[j][0], wc[j][1], xc, d[j]);
     }
 
 #pragma unroll

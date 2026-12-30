@@ -341,6 +341,7 @@ void WorkspaceBuffer::initialize(const Workspace& w, cudaStream_t stream) {
   // gr_down_ksplit's tile counters (the first 256 bytes) must start at zero.
   if (w.gr_down_ws != nullptr) CUDA_CHECK(cudaMemsetAsync(w.gr_down_ws, 0, kernels::kGrDownKsCounterBytes, stream));
   if (w.moe_decode.router_done != nullptr) CUDA_CHECK(cudaMemsetAsync(w.moe_decode.router_done, 0, sizeof(uint32_t), stream));
+  if (w.moe_decode.down_done != nullptr) CUDA_CHECK(cudaMemsetAsync(w.moe_decode.down_done, 0, (dims::kHidden / 16) * sizeof(uint32_t), stream));
 }
 
 WorkspaceBuffer::WorkspaceBuffer(const WorkspaceOptions& options) {

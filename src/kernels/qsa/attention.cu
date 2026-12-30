@@ -2485,6 +2485,739 @@ __global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_quad_sparse_k8v
     }
 }
 
+// ================================================================================================
+// Wave 32D: 8-Token (Oct) INT8 Tensor Core QSA Sparse & Dense Prefill on existing K8V8 E4M3 cache.
+//   - 8 warps = 256 threads/CTA, 1 warp = 1 query token (8 Q-heads), kv_tile = 32 keys.
+//   - Upfront parallel 32 KB union bitmap (covers up to 128K ctx, 4104 max unique blocks) -> zero
+//     serial thread-0 merge inside inner loop.
+//   - Constant-scale on-the-fly E4M3 -> INT8 key unpack via single HFMA2(raw, 72.5625h, 1152.0h)
+//     (zero kscales() reduction because kv_append already normalizes every K row absmax to 448).
+//   - Q preloaded permanently in 16 regs qb[8][2]; biased 0x4B400000 mma_s8 (zero I2F!).
+//   - In-register warp-shuffle online softmax + movmatrix.m8n8.trans -> PV (mma_f16_f16acc with
+//     exact 256.0h-scaled V unpack, avoiding FP16 underflow/NaN at P >= 4092).
+//   - Lossless -24.0 log2 tile-skip + cp.async double-overlap.
+//   - Exact SMEM: Sparse = 50,032 B <= 50,176 B (2 CTAs/SM), Dense = 33,280 B (2 CTAs/SM).
+// ================================================================================================
+
+constexpr int kI8OctWarps     = 8;
+constexpr int kI8OctThreads   = kI8OctWarps * 32;
+constexpr int kI8OctMaxBlks   = 32768;  // 32 KB union bitmap -> up to 131,072 tokens (128K ctx)
+constexpr int kI8OctMaxUList  = 4104;   // >= 8 * (512 + 1), impossible to overflow for 8 tokens
+constexpr float kI8OctKDeq    = 256.0f / 72.5625f;
+
+__device__ __forceinline__ std::uint32_t oct_e4m3x4_to_s8x4(std::uint32_t word) {
+    const std::uint32_t u_lo   = detail::prmt_b32(word, 0u, 0x1404u);
+    const std::uint32_t raw_lo = (u_lo & 0x80008000u) | ((u_lo >> 1) & 0x3F803F80u);
+    const std::uint32_t u_hi   = detail::prmt_b32(word, 0u, 0x3424u);
+    const std::uint32_t raw_hi = (u_hi & 0x80008000u) | ((u_hi >> 1) & 0x3F803F80u);
+    const std::uint32_t k_mul  = 0x54895489u;  // (72.5625h, 72.5625h) = 127 * 256 / 448
+    const std::uint32_t k_add  = 0x64806480u;  // (1152.0h, 1152.0h) = 1024 + 128
+    const __half2 q_lo         = __hfma2(*reinterpret_cast<const __half2*>(&raw_lo),
+                                         *reinterpret_cast<const __half2*>(&k_mul),
+                                         *reinterpret_cast<const __half2*>(&k_add));
+    const __half2 q_hi         = __hfma2(*reinterpret_cast<const __half2*>(&raw_hi),
+                                         *reinterpret_cast<const __half2*>(&k_mul),
+                                         *reinterpret_cast<const __half2*>(&k_add));
+    const std::uint32_t packed = detail::prmt_b32(*reinterpret_cast<const std::uint32_t*>(&q_lo),
+                                                  *reinterpret_cast<const std::uint32_t*>(&q_hi),
+                                                  0x6420u);
+    return packed ^ 0x80808080u;
+}
+
+__device__ __forceinline__ std::uint32_t oct_movmatrix_trans(std::uint32_t x) {
+    std::uint32_t r;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(r) : "r"(x));
+    return r;
+}
+
+__device__ __forceinline__ void oct_cp_async_16(void* smem_dst, const void* gmem_src, int src_bytes) {
+    const std::uint32_t dst_addr = smem_addr(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst_addr), "l"(gmem_src), "r"(src_bytes)
+                 : "memory");
+}
+
+__device__ __forceinline__ void oct_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void oct_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void oct_unpack_k_raw_to_i8(const std::uint8_t* s_k_raw,
+                                                       std::int8_t* s_k_i8, int tid) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int idx   = tid + j * kI8OctThreads;  // 0..511 (32 keys * 16 chunks of 16B)
+        const int key   = idx >> 4;
+        const int chunk = idx & 15;
+        const uint4 raw = *reinterpret_cast<const uint4*>(s_k_raw + key * 256 + chunk * 16);
+        uint4 out;
+        out.x = oct_e4m3x4_to_s8x4(raw.x);
+        out.y = oct_e4m3x4_to_s8x4(raw.y);
+        out.z = oct_e4m3x4_to_s8x4(raw.z);
+        out.w = oct_e4m3x4_to_s8x4(raw.w);
+        const int swz_chunk = chunk ^ (key & 7);
+        *reinterpret_cast<uint4*>(s_k_i8 + key * 256 + swz_chunk * 16) = out;
+    }
+}
+
+__device__ __forceinline__ void oct_load_v_raw_regs(const std::uint8_t* s_v_raw,
+                                                    uint4& vr0, uint4& vr1, int tid) {
+    const int idx0 = tid;
+    const int idx1 = tid + kI8OctThreads;
+    vr0 = *reinterpret_cast<const uint4*>(s_v_raw + idx0 * 16);
+    vr1 = *reinterpret_cast<const uint4*>(s_v_raw + idx1 * 16);
+}
+
+__device__ __forceinline__ void oct_unpack_v_regs_to_f16(uint4 vr0, uint4 vr1,
+                                                         __half* s_v_f16, int tid) {
+    auto unpack_one = [&](const uint4& raw, int idx) {
+        const int key   = idx >> 4;   // 0..31
+        const int chunk = idx & 15;   // 0..15 (each 16 E4M3 -> 2 chunks of 8 halves)
+        const std::uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+        uint4 h0, h1;
+        h0.x = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[0]));
+        h0.y = f16x2_from_e4m3x2_hi_sw(w[0]);
+        h0.z = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[1]));
+        h0.w = f16x2_from_e4m3x2_hi_sw(w[1]);
+        h1.x = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[2]));
+        h1.y = f16x2_from_e4m3x2_hi_sw(w[2]);
+        h1.z = f16x2_from_e4m3x2(static_cast<std::uint16_t>(w[3]));
+        h1.w = f16x2_from_e4m3x2_hi_sw(w[3]);
+        const int c0 = (chunk * 2) ^ (key & 7);
+        const int c1 = (chunk * 2 + 1) ^ (key & 7);
+        *reinterpret_cast<uint4*>(s_v_f16 + key * 256 + c0 * 8) = h0;
+        *reinterpret_cast<uint4*>(s_v_f16 + key * 256 + c1 * 8) = h1;
+    };
+    unpack_one(vr0, tid);
+    unpack_one(vr1, tid + kI8OctThreads);
+}
+
+__device__ __forceinline__ void oct_preload_q_i8(
+    const __nv_bfloat16* __restrict__ q, int tok, int tokens, int kv_head,
+    std::int8_t* s_q_i8, float* s_qsc_warp, unsigned (&qb)[8][2], int warp, int lane) {
+    std::int8_t* my_sq = s_q_i8 + warp * 8 * 256;
+#pragma unroll 1
+    for (int h = 0; h < 8; ++h) {
+        float values[8];
+        if (tok < tokens && h < qsa::kGroup) {
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(tok) * qsa::kHeads + kv_head * qsa::kGroup + h) * kD;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
+            normalized_hadamard_d256_inplace(values, lane);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = 0.0f;
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(values[r]));
+        amax = warp_max(amax);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        if (lane == 0) {
+            s_qsc_warp[h] = (amax / 127.0f) * kScaleLog2 * kI8OctKDeq;
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int d    = lane + 32 * r;
+            const int qval = __float2int_rn(values[r] * inv);
+            const int swz  = (d >> 4) ^ (h & 7);
+            my_sq[h * 256 + swz * 16 + (d & 15)] = static_cast<std::int8_t>(max(-127, min(127, qval)));
+        }
+    }
+    __syncwarp();
+    const int q_r = lane & 7;
+    const int q_c = (lane >> 3) & 1;
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const int swz_c = (2 * kk + q_c) ^ (q_r & 7);
+        ldmatrix_x2(qb[kk][0], qb[kk][1], smem_addr(my_sq + q_r * 256 + swz_c * 16));
+    }
+}
+
+struct OctDenseSharedLayout {
+    static constexpr int k_i8   = 0;                           // 32 * 256 * 1 = 8192
+    static constexpr int k_raw  = k_i8 + 8192;                 // 8192..16383
+    static constexpr int v_f16  = k_raw + 8192;                // 16384..32767 (upper 8K = v_raw)
+    static constexpr int v_raw  = v_f16 + 8192;                // 24576..32767
+    static constexpr int ksc    = v_f16 + 16384;               // 32768 (128 B)
+    static constexpr int vsc    = ksc + 128;                   // 32896 (128 B)
+    static constexpr int qsc    = vsc + 128;                   // 33024 (64 * 4 = 256 B)
+    static constexpr int bytes  = ((qsc + 256) + 15) & ~15;    // 33280 B (2 CTAs/SM)
+};
+static_assert(OctDenseSharedLayout::bytes <= 48 * 1024, "oct dense fits 48 KiB SMEM");
+
+struct OctSparseSharedLayout {
+    static constexpr int k_i8   = 0;                           // 0..8191
+    static constexpr int k_raw  = k_i8 + 8192;                 // 8192..16383
+    static constexpr int v_f16  = k_raw + 8192;                // 16384..32767 (upper 8K = v_raw)
+    static constexpr int v_raw  = v_f16 + 8192;                // 24576..32767
+    static constexpr int ulist  = v_f16 + 16384;               // 32768..49183 (4104 * 4 = 16416 B)
+    static constexpr int ksc    = ulist + kI8OctMaxUList * 4;  // 49184 (128 B)
+    static constexpr int vsc    = ksc + 128;                   // 49312 (128 B)
+    static constexpr int qsc    = vsc + 128;                   // 49440 (256 B)
+    static constexpr int pos    = qsc + 256;                   // 49696 (128 B)
+    static constexpr int qmask  = pos + 128;                   // 49824 (128 B)
+    static constexpr int wcnt   = qmask + 128;                 // 49952 (32 B)
+    static constexpr int ptok   = wcnt + 32;                   // 49984 (32 B)
+    static constexpr int nblks  = ptok + 32;                   // 50016 (4 B)
+    static constexpr int bytes  = ((nblks + 16) + 15) & ~15;   // 50032 B <= 50176 B (2 CTAs/SM!)
+};
+static_assert(OctSparseSharedLayout::bytes <= 50176, "oct sparse fits 2 CTAs/SM on SM86");
+
+template <bool IsSparse, typename StageNextFn>
+__device__ __forceinline__ void oct_i8tc_tile_compute(
+    const std::int8_t* s_k_i8, __half* s_v_f16, const std::uint8_t* s_v_raw,
+    const float* s_ksc, const float* s_vsc, const float* s_qsc_warp,
+    const int* s_pos, const int* s_qmask,
+    const unsigned (&qb)[8][2], float (&o)[16][4],
+    float& m0, float& m1, float& l0, float& l1, float& u_run,
+    int p_tok, bool tok_valid, int dense_base, int tile_idx,
+    int warp, int lane, int gid, int t4, int tid,
+    bool has_next_k, StageNextFn&& stage_next_k_fn) {
+    unsigned kmask_bits = 0u;
+    bool active_sub0 = false, active_sub1 = false;
+    if constexpr (IsSparse) {
+        const int wbit = 1 << warp;
+        if (tok_valid) {
+            const int p0 = s_pos[gid];
+            const int p1 = s_pos[gid + 8];
+            const int p2 = s_pos[16 + gid];
+            const int p3 = s_pos[16 + gid + 8];
+            if (p0 >= 0 && p0 <= p_tok && (s_qmask[gid] & wbit)) kmask_bits |= 1u;
+            if (p1 >= 0 && p1 <= p_tok && (s_qmask[gid + 8] & wbit)) kmask_bits |= 2u;
+            if (p2 >= 0 && p2 <= p_tok && (s_qmask[16 + gid] & wbit)) kmask_bits |= 4u;
+            if (p3 >= 0 && p3 <= p_tok && (s_qmask[16 + gid + 8] & wbit)) kmask_bits |= 8u;
+        }
+        active_sub0 = (__any_sync(kFullWarpMask, (kmask_bits & 3u) != 0u) != 0);
+        active_sub1 = (__any_sync(kFullWarpMask, (kmask_bits & 12u) != 0u) != 0);
+    } else {
+        if (tok_valid) {
+            if (dense_base + gid <= p_tok) kmask_bits |= 1u;
+            if (dense_base + gid + 8 <= p_tok) kmask_bits |= 2u;
+            if (dense_base + 16 + gid <= p_tok) kmask_bits |= 4u;
+            if (dense_base + 16 + gid + 8 <= p_tok) kmask_bits |= 8u;
+        }
+        active_sub0 = tok_valid && (dense_base <= p_tok);
+        active_sub1 = tok_valid && (dense_base + 16 <= p_tok);
+    }
+
+    float s0[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float s1[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+
+    const int ld_r = lane & 15;
+    const int ld_c = (lane >> 4) & 1;
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        if (sub == 0 ? !active_sub0 : !active_sub1) continue;
+        const int r = sub * 16 + ld_r;
+        int acc[4];
+        {
+            unsigned a0, a1, a2, a3;
+            const int swz = (0 + ld_c) ^ (r & 7);
+            ldmatrix_x4(a0, a1, a2, a3, smem_addr(s_k_i8 + r * 256 + swz * 16));
+            mma_s8_bias(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, qb[0][0], qb[0][1]);
+        }
+#pragma unroll
+        for (int kk = 1; kk < 8; ++kk) {
+            unsigned a0, a1, a2, a3;
+            const int swz = (2 * kk + ld_c) ^ (r & 7);
+            ldmatrix_x4(a0, a1, a2, a3, smem_addr(s_k_i8 + r * 256 + swz * 16));
+            mma_s8(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, qb[kk][0], qb[kk][1]);
+        }
+        const float qsc0   = s_qsc_warp[2 * t4];
+        const float qsc1   = s_qsc_warp[2 * t4 + 1];
+        const float ksc_lo = s_ksc[sub * 16 + gid];
+        const float ksc_hi = s_ksc[sub * 16 + gid + 8];
+        if (kmask_bits & (1u << (2 * sub + 0))) {
+            const float sc00 = ksc_lo * qsc0;
+            const float sc01 = ksc_lo * qsc1;
+            s0[2 * sub + 0]  = fmaf(__int_as_float(acc[0]), sc00, -12582912.0f * sc00);
+            s1[2 * sub + 0]  = fmaf(__int_as_float(acc[1]), sc01, -12582912.0f * sc01);
+        }
+        if (kmask_bits & (1u << (2 * sub + 1))) {
+            const float sc10 = ksc_hi * qsc0;
+            const float sc11 = ksc_hi * qsc1;
+            s0[2 * sub + 1]  = fmaf(__int_as_float(acc[2]), sc10, -12582912.0f * sc10);
+            s1[2 * sub + 1]  = fmaf(__int_as_float(acc[3]), sc11, -12582912.0f * sc11);
+        }
+    }
+
+    float trm0 = fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s0[2], s0[3]));
+    float trm1 = fmaxf(fmaxf(s1[0], s1[1]), fmaxf(s1[2], s1[3]));
+    trm0       = fmaxf(trm0, __shfl_xor_sync(kFullWarpMask, trm0, 4));
+    trm0       = fmaxf(trm0, __shfl_xor_sync(kFullWarpMask, trm0, 8));
+    trm0       = fmaxf(trm0, __shfl_xor_sync(kFullWarpMask, trm0, 16));
+    trm1       = fmaxf(trm1, __shfl_xor_sync(kFullWarpMask, trm1, 4));
+    trm1       = fmaxf(trm1, __shfl_xor_sync(kFullWarpMask, trm1, 8));
+    trm1       = fmaxf(trm1, __shfl_xor_sync(kFullWarpMask, trm1, 16));
+
+    const bool no_active = (!active_sub0 && !active_sub1);
+    const bool lane_skip =
+        no_active || (tile_idx > 0 && m0 > -1e29f && m1 > -1e29f &&
+                      (trm0 - m0) < -24.0f && (trm1 - m1) < -24.0f);
+    const bool warp_skip = (__all_sync(kFullWarpMask, lane_skip) != 0);
+
+    unsigned pb0_s0 = 0u, pb1_s0 = 0u, pb0_s1 = 0u, pb1_s1 = 0u;
+    float alpha_out0 = 1.0f, alpha_out1 = 1.0f;
+
+    if (!warp_skip) {
+        const float m0_new = fmaxf(m0, trm0);
+        const float m1_new = fmaxf(m1, trm1);
+        const float a0     = (m0_new == -INFINITY) ? 1.0f : exp2_approx(m0 - m0_new);
+        const float a1     = (m1_new == -INFINITY) ? 1.0f : exp2_approx(m1 - m1_new);
+
+        float p0[4], p1[4];
+        float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            p0[i] = (s0[i] == -INFINITY) ? 0.0f : exp2_approx(s0[i] - m0_new);
+            p1[i] = (s1[i] == -INFINITY) ? 0.0f : exp2_approx(s1[i] - m1_new);
+            sum0 += p0[i];
+            sum1 += p1[i];
+        }
+        sum0 += __shfl_xor_sync(kFullWarpMask, sum0, 4);
+        sum0 += __shfl_xor_sync(kFullWarpMask, sum0, 8);
+        sum0 += __shfl_xor_sync(kFullWarpMask, sum0, 16);
+        sum1 += __shfl_xor_sync(kFullWarpMask, sum1, 4);
+        sum1 += __shfl_xor_sync(kFullWarpMask, sum1, 8);
+        sum1 += __shfl_xor_sync(kFullWarpMask, sum1, 16);
+
+        l0 = l0 * a0 + sum0;
+        l1 = l1 * a1 + sum1;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        const float vs0 = (kmask_bits & 1u) ? s_vsc[gid] : 0.0f;
+        const float vs1 = (kmask_bits & 2u) ? s_vsc[gid + 8] : 0.0f;
+        const float vs2 = (kmask_bits & 4u) ? s_vsc[16 + gid] : 0.0f;
+        const float vs3 = (kmask_bits & 8u) ? s_vsc[16 + gid + 8] : 0.0f;
+        float u_tile    = fmaxf(fmaxf(vs0, vs1), fmaxf(vs2, vs3));
+        u_tile          = fmaxf(u_tile, __shfl_xor_sync(kFullWarpMask, u_tile, 4));
+        u_tile          = fmaxf(u_tile, __shfl_xor_sync(kFullWarpMask, u_tile, 8));
+        u_tile          = fmaxf(u_tile, __shfl_xor_sync(kFullWarpMask, u_tile, 16));
+        const float u_new = fmaxf(u_run, u_tile);
+        const float inv_u = (u_new > 0.0f) ? (1.0f / u_new) : 0.0f;
+        const float u_rat = (u_new > 0.0f) ? (u_run * inv_u) : 1.0f;
+        alpha_out0        = a0 * u_rat;
+        alpha_out1        = a1 * u_rat;
+        u_run             = u_new;
+
+        auto pack_h2 = [](float x, float y) -> unsigned {
+            const __half2 h = __floats2half2_rn(x, y);
+            return *reinterpret_cast<const unsigned*>(&h);
+        };
+        const float sc_v[4] = {vs0 * inv_u, vs1 * inv_u, vs2 * inv_u, vs3 * inv_u};
+        const unsigned h00  = pack_h2(p0[0] * sc_v[0], p1[0] * sc_v[0]);
+        const unsigned h01  = pack_h2(p0[1] * sc_v[1], p1[1] * sc_v[1]);
+        const unsigned h10  = pack_h2(p0[2] * sc_v[2], p1[2] * sc_v[2]);
+        const unsigned h11  = pack_h2(p0[3] * sc_v[3], p1[3] * sc_v[3]);
+        pb0_s0              = oct_movmatrix_trans(h00);
+        pb1_s0              = oct_movmatrix_trans(h01);
+        pb0_s1              = oct_movmatrix_trans(h10);
+        pb1_s1              = oct_movmatrix_trans(h11);
+    }
+
+    const int all_skip_pv = __syncthreads_and(warp_skip);
+
+    oct_cp_async_wait<0>();
+
+    if (has_next_k) {
+        stage_next_k_fn();
+    }
+
+    if (!all_skip_pv) {
+        uint4 vr0, vr1;
+        oct_load_v_raw_regs(s_v_raw, vr0, vr1, tid);
+        __syncthreads();
+        oct_unpack_v_regs_to_f16(vr0, vr1, s_v_f16, tid);
+        __syncthreads();
+
+        if (!warp_skip) {
+            const int v_k  = (lane & 7) + (((lane >> 4) & 1) << 3);
+            const int v_dc = (lane >> 3) & 1;
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                o[dt][0] *= alpha_out0;
+                o[dt][1] *= alpha_out1;
+                o[dt][2] *= alpha_out0;
+                o[dt][3] *= alpha_out1;
+
+                const int c_swz0 = (dt * 2 + v_dc) ^ (v_k & 7);
+                unsigned a0, a1, a2, a3;
+                ldmatrix_x4_t(a0, a1, a2, a3, smem_addr(s_v_f16 + v_k * 256 + c_swz0 * 8));
+                unsigned d0 = 0u, d1 = 0u;
+                mma_f16_f16acc(d0, d1, a0, a1, a2, a3, pb0_s0, pb1_s0);
+
+                if (active_sub1) {
+                    const int v_k1   = 16 + v_k;
+                    const int c_swz1 = (dt * 2 + v_dc) ^ (v_k1 & 7);
+                    ldmatrix_x4_t(a0, a1, a2, a3, smem_addr(s_v_f16 + v_k1 * 256 + c_swz1 * 8));
+                    mma_f16_f16acc(d0, d1, a0, a1, a2, a3, pb0_s1, pb1_s1, d0, d1);
+                }
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d0));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1));
+                o[dt][0] += f0.x;
+                o[dt][1] += f0.y;
+                o[dt][2] += f1.x;
+                o[dt][3] += f1.y;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void oct_epilogue_store(
+    float* s_o_base, const float (&o)[16][4],
+    float l0, float l1, float u_run, int tok, int tokens, int kv_head,
+    const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ out,
+    bool apply_h64, int warp, int lane, int gid, int t4) {
+    if (tok >= tokens) return;
+    float* my_so     = s_o_base + warp * kOStride;
+    const float inv0 = (l0 > 0.0f) ? (u_run / l0) : 0.0f;
+    const float inv1 = (l1 > 0.0f) ? (u_run / l1) : 0.0f;
+#pragma unroll 1
+    for (int h2 = 0; h2 < qsa::kGroup; h2 += 2) {
+        const int grp = h2 >> 1;
+        if (t4 == grp) {
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                my_so[dt * 16 + gid]     = o[dt][0] * inv0;
+                my_so[dt * 16 + gid + 8] = o[dt][2] * inv0;
+            }
+        }
+        __syncwarp();
+        {
+            float values[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = my_so[lane + 32 * r];
+            store_output_row<QsaKvFormat::K8V8>(values, tok, kv_head * qsa::kGroup + h2, qkv, out, lane, apply_h64);
+        }
+        __syncwarp();
+        if (t4 == grp) {
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                my_so[dt * 16 + gid]     = o[dt][1] * inv1;
+                my_so[dt * 16 + gid + 8] = o[dt][3] * inv1;
+            }
+        }
+        __syncwarp();
+        {
+            float values[8];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = my_so[lane + 32 * r];
+            store_output_row<QsaKvFormat::K8V8>(values, tok, kv_head * qsa::kGroup + h2 + 1, qkv, out, lane, apply_h64);
+        }
+        __syncwarp();
+    }
+}
+
+__global__ __launch_bounds__(kI8OctThreads, 2) void qsa_attention_oct_dense_k8v8_i8tc_kernel(
+    KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ positions, std::int32_t tokens,
+    __nv_bfloat16* __restrict__ out, bool apply_h64) {
+    static_assert(kHalfGroup);
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    auto* s_k_i8  = reinterpret_cast<std::int8_t*>(smem + OctDenseSharedLayout::k_i8);
+    auto* s_k_raw = reinterpret_cast<std::uint8_t*>(smem + OctDenseSharedLayout::k_raw);
+    auto* s_v_f16 = reinterpret_cast<__half*>(smem + OctDenseSharedLayout::v_f16);
+    auto* s_v_raw = reinterpret_cast<std::uint8_t*>(smem + OctDenseSharedLayout::v_raw);
+    auto* s_ksc   = reinterpret_cast<float*>(smem + OctDenseSharedLayout::ksc);
+    auto* s_vsc   = reinterpret_cast<float*>(smem + OctDenseSharedLayout::vsc);
+    auto* s_qsc   = reinterpret_cast<float*>(smem + OctDenseSharedLayout::qsc);
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int gid     = lane >> 2;
+    const int t4      = lane & 3;
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int cta_x   = static_cast<int>(gridDim.x - 1 - blockIdx.x);
+    const int t0      = cta_x * 8;
+    const int tok     = t0 + warp;
+    const bool valid  = tok < tokens;
+    const int p_tok   = valid ? positions[tok] : -1;
+
+    int max_p = -1;
+    for (int i = 0; i < 8; ++i) {
+        if (t0 + i < tokens) max_p = max(max_p, positions[t0 + i]);
+    }
+    const int dense_total = max_p + 1;
+    const int num_tiles   = (dense_total + 31) >> 5;
+
+    unsigned qb[8][2];
+    oct_preload_q_i8(q, tok, tokens, kv_head, s_k_i8, s_qsc + warp * 8, qb, warp, lane);
+    __syncthreads();
+
+    const auto* k_plane  = static_cast<const std::uint8_t*>(cache.k);
+    const auto* v_plane  = static_cast<const std::uint8_t*>(cache.v);
+    const auto* ks_plane = static_cast<const __half*>(cache.k_scale);
+    const auto* vs_plane = static_cast<const __half*>(cache.v_scale);
+
+    auto stage_k_dense = [&](int tile) {
+        const int base = tile * 32;
+        const int page = paged_kv_physical_page(base);
+        const int off0 = base & kPagedKVPageMask;
+        if (tid < 32) {
+            const int kp = base + tid;
+            if (kp < dense_total) {
+                const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off0 + tid);
+                s_ksc[tid]            = __half2float(ks_plane[si]);
+                s_vsc[tid]            = __half2float(vs_plane[si]);
+            } else {
+                s_ksc[tid] = 0.0f;
+                s_vsc[tid] = 0.0f;
+            }
+        }
+#pragma unroll 1
+        for (int j = 0; j < 2; ++j) {
+            const int idx   = tid + j * kI8OctThreads;
+            const int key   = idx >> 4;
+            const int chunk = idx & 15;
+            const int kp    = base + key;
+            const std::int64_t coff =
+                kv_cache_fp8_code_index<Geometry>(page, kv_head, chunk * 16, off0 + key);
+            oct_cp_async_16(s_k_raw + key * 256 + chunk * 16, k_plane + coff,
+                            (kp < dense_total) ? 16 : 0);
+        }
+        oct_cp_async_commit();
+    };
+
+    auto stage_v_dense = [&](int tile) {
+        const int base = tile * 32;
+        const int page = paged_kv_physical_page(base);
+        const int off0 = base & kPagedKVPageMask;
+#pragma unroll 1
+        for (int j = 0; j < 2; ++j) {
+            const int idx   = tid + j * kI8OctThreads;
+            const int key   = idx >> 4;
+            const int chunk = idx & 15;
+            const int kp    = base + key;
+            const std::int64_t coff =
+                kv_cache_fp8_code_index<Geometry>(page, kv_head, chunk * 16, off0 + key);
+            oct_cp_async_16(s_v_raw + key * 256 + chunk * 16, v_plane + coff,
+                            (kp < dense_total) ? 16 : 0);
+        }
+        oct_cp_async_commit();
+    };
+
+    float o[16][4] = {};
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f, u_run = 0.0f;
+
+    if (num_tiles > 0) stage_k_dense(0);
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        oct_cp_async_wait<0>();
+        oct_unpack_k_raw_to_i8(s_k_raw, s_k_i8, tid);
+        __syncthreads();
+        stage_v_dense(tile);
+        oct_i8tc_tile_compute<false>(
+            s_k_i8, s_v_f16, s_v_raw, s_ksc, s_vsc, s_qsc + warp * 8,
+            nullptr, nullptr, qb, o, m0, m1, l0, l1, u_run,
+            p_tok, valid, tile * 32, tile, warp, lane, gid, t4, tid,
+            (tile + 1 < num_tiles), [&]() { stage_k_dense(tile + 1); });
+    }
+
+    __syncthreads();
+    oct_epilogue_store(reinterpret_cast<float*>(smem), o, l0, l1, u_run, tok, tokens, kv_head, qkv,
+                       out, apply_h64, warp, lane, gid, t4);
+}
+
+__global__ __launch_bounds__(kI8OctThreads, 2) void qsa_attention_oct_sparse_k8v8_i8tc_kernel(
+    KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
+    const std::int32_t* __restrict__ counts, std::int32_t tokens,
+    __nv_bfloat16* __restrict__ out, bool apply_h64) {
+    static_assert(kHalfGroup);
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    auto* s_bmap  = reinterpret_cast<std::uint32_t*>(smem + OctSparseSharedLayout::k_i8);
+    auto* s_k_i8  = reinterpret_cast<std::int8_t*>(smem + OctSparseSharedLayout::k_i8);
+    auto* s_k_raw = reinterpret_cast<std::uint8_t*>(smem + OctSparseSharedLayout::k_raw);
+    auto* s_v_f16 = reinterpret_cast<__half*>(smem + OctSparseSharedLayout::v_f16);
+    auto* s_v_raw = reinterpret_cast<std::uint8_t*>(smem + OctSparseSharedLayout::v_raw);
+    auto* s_ulist = reinterpret_cast<std::uint32_t*>(smem + OctSparseSharedLayout::ulist);
+    auto* s_ksc   = reinterpret_cast<float*>(smem + OctSparseSharedLayout::ksc);
+    auto* s_vsc   = reinterpret_cast<float*>(smem + OctSparseSharedLayout::vsc);
+    auto* s_qsc   = reinterpret_cast<float*>(smem + OctSparseSharedLayout::qsc);
+    auto* s_pos   = reinterpret_cast<int*>(smem + OctSparseSharedLayout::pos);
+    auto* s_qmask = reinterpret_cast<int*>(smem + OctSparseSharedLayout::qmask);
+    auto* s_wcnt  = reinterpret_cast<int*>(smem + OctSparseSharedLayout::wcnt);
+    auto* s_ptok  = reinterpret_cast<int*>(smem + OctSparseSharedLayout::ptok);
+    auto* s_nblks = reinterpret_cast<int*>(smem + OctSparseSharedLayout::nblks);
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int gid     = lane >> 2;
+    const int t4      = lane & 3;
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int cta_x   = static_cast<int>(gridDim.x - 1 - blockIdx.x);
+    const int t0      = cta_x * 8;
+    const int tok     = t0 + warp;
+    const bool valid  = tok < tokens;
+    const int p_tok   = valid ? positions[tok] : -1;
+
+    if (tid < 8) {
+        s_ptok[tid] = (t0 + tid < tokens) ? positions[t0 + tid] : -1;
+    }
+    __syncthreads();
+    int max_p = -1;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) max_p = max(max_p, s_ptok[i]);
+    const int max_blk   = (max_p >= 0) ? (max_p >> 2) : -1;
+    const int num_words = (max_blk >= 0) ? ((max_blk >> 2) + 1) : 0;
+
+    for (int wi = tid; wi < num_words; wi += kI8OctThreads) s_bmap[wi] = 0u;
+    __syncthreads();
+
+    if (valid) {
+        const KeyList kl    = make_key_list(p_tok, counts[tok]);
+        const unsigned wbit = 1u << warp;
+        if (kl.dense) {
+            const int end_blk = p_tok >> 2;
+            for (int b = lane; b <= end_blk; b += 32) {
+                atomicOr(&s_bmap[b >> 2], wbit << ((b & 3) * 8));
+            }
+        } else {
+            const int nb_sel          = kl.selected_keys >> 2;
+            const std::int32_t* r_sel = selected + static_cast<std::int64_t>(tok) * qsa::kTopBlocks;
+            for (int i = lane; i < nb_sel; i += 32) {
+                const int b = r_sel[i];
+                atomicOr(&s_bmap[b >> 2], wbit << ((b & 3) * 8));
+            }
+            if (lane == 0 && ((p_tok + 1) & 3) != 0) {
+                const int tb = (p_tok + 1) >> 2;
+                atomicOr(&s_bmap[tb >> 2], wbit << ((tb & 3) * 8));
+            }
+        }
+    }
+    __syncthreads();
+
+    int n_u_blks        = 0;
+    const auto* bmap_u8 = reinterpret_cast<const std::uint8_t*>(s_bmap);
+    const int total_blks = max_blk + 1;
+    for (int base = 0; base < total_blks; base += kI8OctThreads) {
+        const int b            = base + tid;
+        const std::uint8_t qm  = (b < total_blks) ? bmap_u8[b] : 0u;
+        const bool active      = (qm != 0u);
+        const std::uint32_t wm = __ballot_sync(kFullWarpMask, active);
+        if (lane == 0) s_wcnt[warp] = __popc(wm);
+        __syncthreads();
+        int wbase = 0;
+        int wtot  = 0;
+#pragma unroll
+        for (int w = 0; w < kI8OctWarps; ++w) {
+            const int c = s_wcnt[w];
+            if (w < warp) wbase += c;
+            wtot += c;
+        }
+        if (active) {
+            const int pos_u = n_u_blks + wbase + __popc(wm & ((1u << lane) - 1u));
+            s_ulist[pos_u]  = (static_cast<std::uint32_t>(b) << 8) | static_cast<std::uint32_t>(qm);
+        }
+        n_u_blks += wtot;
+        __syncthreads();
+    }
+    if (tid == 0) *s_nblks = n_u_blks;
+    __syncthreads();
+
+    unsigned qb[8][2];
+    oct_preload_q_i8(q, tok, tokens, kv_head, s_k_i8, s_qsc + warp * 8, qb, warp, lane);
+    __syncthreads();
+
+    const int n_blks     = *s_nblks;
+    const int num_tiles  = (n_blks + 7) >> 3;
+    const auto* k_plane  = static_cast<const std::uint8_t*>(cache.k);
+    const auto* v_plane  = static_cast<const std::uint8_t*>(cache.v);
+    const auto* ks_plane = static_cast<const __half*>(cache.k_scale);
+    const auto* vs_plane = static_cast<const __half*>(cache.v_scale);
+
+    auto stage_k_sparse = [&](int tile) {
+        const int b0 = tile * 8;
+        if (tid < 32) {
+            const int bi = b0 + (tid >> 2);
+            if (bi < n_blks) {
+                const std::uint32_t entry = s_ulist[bi];
+                const int kp              = static_cast<int>(entry >> 8) * 4 + (tid & 3);
+                const int page            = paged_kv_physical_page(kp);
+                const int off             = kp & kPagedKVPageMask;
+                const std::int64_t si     = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
+                s_pos[tid]                = kp;
+                s_qmask[tid]              = static_cast<int>(entry & 0xFFu);
+                s_ksc[tid]                = __half2float(ks_plane[si]);
+                s_vsc[tid]                = __half2float(vs_plane[si]);
+            } else {
+                s_pos[tid]   = -1;
+                s_qmask[tid] = 0;
+                s_ksc[tid]   = 0.0f;
+                s_vsc[tid]   = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx   = tid + j * kI8OctThreads;
+            const int key   = idx >> 4;
+            const int chunk = idx & 15;
+            const int bi    = b0 + (key >> 2);
+            if (bi < n_blks) {
+                const int kp   = static_cast<int>(s_ulist[bi] >> 8) * 4 + (key & 3);
+                const int page = paged_kv_physical_page(kp);
+                const int off  = kp & kPagedKVPageMask;
+                const std::int64_t coff =
+                    kv_cache_fp8_code_index<Geometry>(page, kv_head, chunk * 16, off);
+                oct_cp_async_16(s_k_raw + key * 256 + chunk * 16, k_plane + coff, 16);
+            } else {
+                oct_cp_async_16(s_k_raw + key * 256 + chunk * 16, k_plane, 0);
+            }
+        }
+        oct_cp_async_commit();
+    };
+
+    auto stage_v_sparse = [&](int tile) {
+        const int b0 = tile * 8;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx   = tid + j * kI8OctThreads;
+            const int key   = idx >> 4;
+            const int chunk = idx & 15;
+            const int bi    = b0 + (key >> 2);
+            if (bi < n_blks) {
+                const int kp   = static_cast<int>(s_ulist[bi] >> 8) * 4 + (key & 3);
+                const int page = paged_kv_physical_page(kp);
+                const int off  = kp & kPagedKVPageMask;
+                const std::int64_t coff =
+                    kv_cache_fp8_code_index<Geometry>(page, kv_head, chunk * 16, off);
+                oct_cp_async_16(s_v_raw + key * 256 + chunk * 16, v_plane + coff, 16);
+            } else {
+                oct_cp_async_16(s_v_raw + key * 256 + chunk * 16, v_plane, 0);
+            }
+        }
+        oct_cp_async_commit();
+    };
+
+    float o[16][4] = {};
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f, u_run = 0.0f;
+
+    if (num_tiles > 0) stage_k_sparse(0);
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        oct_cp_async_wait<0>();
+        oct_unpack_k_raw_to_i8(s_k_raw, s_k_i8, tid);
+        __syncthreads();
+        stage_v_sparse(tile);
+        oct_i8tc_tile_compute<true>(
+            s_k_i8, s_v_f16, s_v_raw, s_ksc, s_vsc, s_qsc + warp * 8,
+            s_pos, s_qmask, qb, o, m0, m1, l0, l1, u_run,
+            p_tok, valid, 0, tile, warp, lane, gid, t4, tid,
+            (tile + 1 < num_tiles), [&]() { stage_k_sparse(tile + 1); });
+    }
+
+    __syncthreads();
+    oct_epilogue_store(reinterpret_cast<float*>(smem), o, l0, l1, u_run, tok, tokens, kv_head, qkv,
+                       out, apply_h64, warp, lane, gid, t4);
+}
+
 // Split-K merge: one CTA per (token, query head); thread d owns output dim d. Every split's
 // partial (empty splits wrote zeros) is loaded up front, independent of the split weights that
 // warp 0 forms meanwhile, so the kernel pays about two global-load latencies.
@@ -2616,12 +3349,24 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
     } else if constexpr (kHalfGroup && Format != QsaKvFormat::BF16) {
         constexpr int32_t kDenseMaxPos = qsa::kTopBlocks * qsa::kBlock + qsa::kBlock - 2;  // 2050
         if constexpr (Format == QsaKvFormat::K8V8) {
+            static const bool use_oct_i8tc = []() {
+                const char* e = std::getenv("QWENGINE_QSA_I8TC");
+                return (!e || !*e) ? true : (std::atoi(e) != 0);
+            }();
+            static std::once_flag oct_sparse_smem_once[16];
             int32_t offset = 0;
             if (first_pos >= 0 && first_pos <= kDenseMaxPos) {
                 const int32_t dense_avail = std::min(tokens, kDenseMaxPos - first_pos + 1);
                 const int32_t dense_n =
-                    (dense_avail == tokens) ? tokens : (dense_avail >= 256 ? (dense_avail & ~3) : 0);
-                if (dense_n >= 4) {
+                    (dense_avail == tokens) ? tokens : (dense_avail >= 256 ? (dense_avail & ~7) : 0);
+                if (use_oct_i8tc && dense_n >= 64) {
+                    const dim3 oct_grid(static_cast<unsigned>((dense_n + 7) / 8), qsa::kKvHeads, 1u);
+                    qsa_attention_oct_dense_k8v8_i8tc_kernel<<<oct_grid, dim3(kI8OctThreads),
+                                                               OctDenseSharedLayout::bytes, stream>>>(
+                        planes, q, qkv, positions, dense_n, out, apply_h64);
+                    CUDA_CHECK(cudaGetLastError());
+                    offset = dense_n;
+                } else if (dense_n >= 4) {
                     const dim3 quad_grid(static_cast<unsigned>((dense_n + 3) / 4), qsa::kKvHeads,
                                          1u);
                     qsa_attention_quad_dense_k8v8_kernel<<<quad_grid, dim3(kQuadThreads),
@@ -2645,6 +3390,23 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                 selected + static_cast<std::int64_t>(offset) * qsa::kTopBlocks;
             const int32_t* cnt_rem = counts + offset;
             __nv_bfloat16* out_rem = out + static_cast<std::int64_t>(offset) * qsa::kOutLd;
+            const bool oct_ctx_ok = (first_pos >= 0) && ((first_pos + tokens) <= kI8OctMaxBlks * qsa::kBlock);
+            if (use_oct_i8tc && oct_ctx_ok && rem >= 64) {
+                int cur_dev = 0;
+                (void)cudaGetDevice(&cur_dev);
+                std::call_once(oct_sparse_smem_once[cur_dev & 15], [&]() {
+                    CUDA_CHECK(cudaFuncSetAttribute(
+                        qsa_attention_oct_sparse_k8v8_i8tc_kernel,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        OctSparseSharedLayout::bytes));
+                });
+                const dim3 oct_grid(static_cast<unsigned>((rem + 7) / 8), qsa::kKvHeads, 1u);
+                qsa_attention_oct_sparse_k8v8_i8tc_kernel<<<oct_grid, dim3(kI8OctThreads),
+                                                            OctSparseSharedLayout::bytes, stream>>>(
+                    planes, q_rem, qkv_rem, pos_rem, sel_rem, cnt_rem, rem, out_rem, apply_h64);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
             if (rem >= 4) {
                 const dim3 quad_grid(static_cast<unsigned>((rem + 3) / 4), qsa::kKvHeads, 1u);
                 qsa_attention_quad_sparse_k8v8_kernel<<<quad_grid, dim3(kQuadThreads),

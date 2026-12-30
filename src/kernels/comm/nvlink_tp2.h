@@ -17,6 +17,8 @@ namespace qwengine::kernels {
 inline constexpr int kTp2RingSlots  = 4;
 inline constexpr int kTp2MaxFlags   = 256;
 inline constexpr int kTp2BcastWords = 4096;
+inline constexpr int kTp2Ll16MaxT   = 16;
+inline constexpr int kTp2Ll16U64PerTok = 1024;  // 256 threads x 4 x (u32 bf16x2 + u32 tag)
 
 // Per-rank view passed to kernels (value-copied into kernel args, CUDA-graph safe).
 struct Tp2RankComm {
@@ -26,6 +28,8 @@ struct Tp2RankComm {
     int max_tokens         = 0;
     __nv_bfloat16* ar_self[kTp2RingSlots]{};
     __nv_bfloat16* ar_peer[kTp2RingSlots]{};
+    std::uint64_t* ll16_self[kTp2RingSlots]{};
+    std::uint64_t* ll16_peer[kTp2RingSlots]{};
     std::uint32_t* flags_self = nullptr;  // [kTp2MaxFlags] on self GPU
     std::uint32_t* flags_peer = nullptr;  // [kTp2MaxFlags] on peer GPU
     std::uint32_t* step_seq   = nullptr;  // [1] monotonic step counter on self GPU

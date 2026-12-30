@@ -896,18 +896,36 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
             const bool tp2_moe = (ctx_.tp2 != nullptr && !mtp);
             for (int32_t r0 = 0; r0 < T; r0 += kChunk) {
                 const int32_t M = std::min(kChunk, T - r0);
+                const bool use_compact = !fused_router && ws.moe_decode.uexp != nullptr;
                 if (!fused_router) {
-                    k::moe_route_decode(ws.router + std::size_t(r0) * dims::kRouterStride,
-                                        dims::kRouterStride, M, ws.moe_decode.idx, ws.moe_decode.wts, s);
+                    if (use_compact) {
+                        k::moe_route_decode(ws.router + std::size_t(r0) * dims::kRouterStride,
+                                            dims::kRouterStride, M, ws.moe_decode, s);
+                    } else {
+                        k::moe_route_decode(ws.router + std::size_t(r0) * dims::kRouterStride,
+                                            dims::kRouterStride, M, ws.moe_decode.idx, ws.moe_decode.wts, s);
+                    }
                 }
-                k::moe_up_decode(ws.mix + std::size_t(r0) * dims::kHidden, M, ws.moe_decode.idx, exp,
-                                 ws.moe_decode.act, /*pdl=*/true, s);
+                if (use_compact) {
+                    k::moe_up_decode(ws.mix + std::size_t(r0) * dims::kHidden, M, exp,
+                                     ws.moe_decode, /*pdl=*/true, s);
+                } else {
+                    k::moe_up_decode(ws.mix + std::size_t(r0) * dims::kHidden, M, ws.moe_decode.idx, exp,
+                                     ws.moe_decode.act, /*pdl=*/true, s);
+                }
                 if (aux && r0 == 0) join_aux(s);
                 if (tp2_moe) {
-                    k::moe_down_combine_decode(ws.moe_decode.act, M, ws.moe_decode.idx, ws.moe_decode.wts,
-                                               exp, ws.y_shared + std::size_t(r0) * dims::kHidden,
-                                               ctx_.tp2->partial_buf(2 * l + 1) + std::size_t(r0) * dims::kHidden,
-                                               /*pdl=*/!ablate_mlp, s);
+                    if (use_compact) {
+                        k::moe_down_combine_decode(M, exp, ws.moe_decode,
+                                                   ws.y_shared + std::size_t(r0) * dims::kHidden,
+                                                   ctx_.tp2->partial_buf(2 * l + 1) + std::size_t(r0) * dims::kHidden,
+                                                   /*pdl=*/!ablate_mlp, s);
+                    } else {
+                        k::moe_down_combine_decode(ws.moe_decode.act, M, ws.moe_decode.idx, ws.moe_decode.wts,
+                                                   exp, ws.y_shared + std::size_t(r0) * dims::kHidden,
+                                                   ctx_.tp2->partial_buf(2 * l + 1) + std::size_t(r0) * dims::kHidden,
+                                                   /*pdl=*/!ablate_mlp, s);
+                    }
                 } else {
                     k::moe_down_combine_decode(ws.moe_decode.act, M, ws.moe_decode.idx, ws.moe_decode.wts,
                                                exp, ws.y_shared + std::size_t(r0) * dims::kHidden,

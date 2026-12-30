@@ -35,6 +35,20 @@ __device__ __forceinline__ std::uint32_t ld_relaxed_sys_u32(const std::uint32_t*
     return val;
 }
 
+__device__ __forceinline__ void st_relaxed_sys_u64(std::uint64_t* ptr, std::uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" : : "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ std::uint64_t ld_relaxed_sys_u64(const std::uint64_t* ptr) {
+    std::uint64_t val;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ std::uint64_t pack_ll16(std::uint32_t data, std::uint32_t tag) {
+    return (static_cast<std::uint64_t>(tag) << 32) | static_cast<std::uint64_t>(data);
+}
+
 __device__ __forceinline__ uint4 ld_nc_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -289,6 +303,240 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
     }
 }
 
+
+// Wave 32E-5A: 1-hop LL16 NVLink4 push AllReduce + GR write + RMSNorm + next_inject (T <= 8).
+// Eliminates the 2-hop flag+remote-read RTT: each thread pushes 4 atomic 64-bit {data, tag}
+// packets over NVLink4 to peer's local VRAM, overlaps flight with loading X & next_hc_norm,
+// then polls ONLY local L2/VRAM until peer's 4 packets arrive. 100% bit-exact (0.00e+00 diff).
+__global__ void __launch_bounds__(256)
+tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
+                                       std::uint64_t* __restrict__ ll16_self,
+                                       std::uint64_t* __restrict__ ll16_peer,
+                                       const std::uint32_t* __restrict__ step_seq, int flag_idx,
+                                       const float* __restrict__ inj, float* __restrict__ X,
+                                       const float* __restrict__ next_hc_norm,
+                                       const __nv_bfloat16* __restrict__ next_inject,
+                                       __nv_bfloat16* __restrict__ Xn, float* __restrict__ next_inj_out) {
+    __shared__ float s_sum[4][8];
+    __shared__ float s_inj[4][8];
+
+    const int t    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0   = tid * 8;
+
+    const std::uint32_t tag = (*step_seq) * 256u + static_cast<std::uint32_t>(flag_idx) + 1u;
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
+
+    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    st_relaxed_sys_u64(tx + 0 * 256, pack_ll16(a_raw.x, tag));
+    st_relaxed_sys_u64(tx + 1 * 256, pack_ll16(a_raw.y, tag));
+    st_relaxed_sys_u64(tx + 2 * 256, pack_ll16(a_raw.z, tag));
+    st_relaxed_sys_u64(tx + 3 * 256, pack_ll16(a_raw.w, tag));
+
+    const float4 iv   = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
+    const float is[4] = {iv.x, iv.y, iv.z, iv.w};
+    float* xb         = X + static_cast<std::size_t>(t) * kWidth + d0;
+    float4 x0_s[kStreams], x1_s[kStreams];
+    float4 n0_s[kStreams], n1_s[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float* xp       = xb + s * kH;
+        x0_s[s]         = *reinterpret_cast<float4*>(xp);
+        x1_s[s]         = *reinterpret_cast<float4*>(xp + 4);
+        const float* np = next_hc_norm + s * kH + d0;
+        n0_s[s]         = *reinterpret_cast<const float4*>(np);
+        n1_s[s]         = *reinterpret_cast<const float4*>(np + 4);
+    }
+    if (next_inject != nullptr && next_inj_out != nullptr) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+#pragma unroll
+            for (int r = 0; r < kStreams; ++r) {
+                const void* ip = next_inject + static_cast<std::size_t>(r) * kWidth + s * kH + d0;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(ip));
+            }
+        }
+    }
+
+    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    std::uint64_t r0, r1, r2, r3;
+    while (true) {
+        r0 = ld_relaxed_sys_u64(rx + 0 * 256);
+        if (static_cast<std::uint32_t>(r0 >> 32) == tag) break;
+    }
+    while (true) {
+        r1 = ld_relaxed_sys_u64(rx + 1 * 256);
+        if (static_cast<std::uint32_t>(r1 >> 32) == tag) break;
+    }
+    while (true) {
+        r2 = ld_relaxed_sys_u64(rx + 2 * 256);
+        if (static_cast<std::uint32_t>(r2 >> 32) == tag) break;
+    }
+    while (true) {
+        r3 = ld_relaxed_sys_u64(rx + 3 * 256);
+        if (static_cast<std::uint32_t>(r3 >> 32) == tag) break;
+    }
+
+    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
+                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    float a[8], b[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(b_raw, b);
+
+    const float y[8] = {a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3],
+                        a[4] + b[4], a[5] + b[5], a[6] + b[6], a[7] + b[7]};
+
+    float xv[4][8];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float* xp       = xb + s * kH;
+        const float4 x0 = x0_s[s];
+        const float4 x1 = x1_s[s];
+        const float w = is[s];
+        xv[s][0]      = fmaf(w, y[0], x0.x);
+        xv[s][1]      = fmaf(w, y[1], x0.y);
+        xv[s][2]      = fmaf(w, y[2], x0.z);
+        xv[s][3]      = fmaf(w, y[3], x0.w);
+        xv[s][4]      = fmaf(w, y[4], x1.x);
+        xv[s][5]      = fmaf(w, y[5], x1.y);
+        xv[s][6]      = fmaf(w, y[6], x1.z);
+        xv[s][7]      = fmaf(w, y[7], x1.w);
+        *reinterpret_cast<float4*>(xp)     = make_float4(xv[s][0], xv[s][1], xv[s][2], xv[s][3]);
+        *reinterpret_cast<float4*>(xp + 4) = make_float4(xv[s][4], xv[s][5], xv[s][6], xv[s][7]);
+    }
+    float ss[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss[s] = fmaf(xv[s][j], xv[s][j], ss[s]);
+    }
+    const float ss_red = warp_sum4(ss[0], ss[1], ss[2], ss[3], lane);
+    if ((lane & 7) == 0) s_sum[lane >> 3][warp] = ss_red;
+    __syncthreads();
+
+    if (warp == 0 && lane < kStreams) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) v += s_sum[lane][w];
+        s_sum[lane][0] = rsqrtf(v * (1.0f / float(kH)) + kEps);
+    }
+    __syncthreads();
+    const float rs[4] = {s_sum[0][0], s_sum[1][0], s_sum[2][0], s_sum[3][0]};
+
+    __nv_bfloat16* xnb = Xn + static_cast<std::size_t>(t) * kWidth + d0;
+    float inj_acc[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        const float4 n0   = n0_s[s];
+        const float4 n1   = n1_s[s];
+        const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
+        __nv_bfloat16 bv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            bv[j] = __float2bfloat16_rn(xv[s][j] * rs[s] * nw[j]);
+        }
+        *reinterpret_cast<uint4*>(xnb + s * kH) = *reinterpret_cast<const uint4*>(bv);
+
+        if (next_inject != nullptr && next_inj_out != nullptr) {
+#pragma unroll
+            for (int r = 0; r < kStreams; ++r) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(
+                    next_inject + static_cast<std::size_t>(r) * kWidth + s * kH + d0);
+                const __nv_bfloat16* ip = reinterpret_cast<const __nv_bfloat16*>(&iw);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    inj_acc[r] = fmaf(__bfloat162float(bv[j]), __bfloat162float(ip[j]), inj_acc[r]);
+                }
+            }
+        }
+    }
+
+    if (next_inject != nullptr && next_inj_out != nullptr) {
+        const float inj_red = warp_sum4(inj_acc[0], inj_acc[1], inj_acc[2], inj_acc[3], lane);
+        if ((lane & 7) == 0) s_inj[lane >> 3][warp] = inj_red;
+        __syncthreads();
+        if (warp == 0 && lane < kStreams) {
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) v += s_inj[lane][w];
+            next_inj_out[static_cast<std::size_t>(t) * 4 + lane] =
+                2.0f / (1.0f + expf(-v * 0.25f));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+tp2_fused_ar_gr_write_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
+                                  std::uint64_t* __restrict__ ll16_self,
+                                  std::uint64_t* __restrict__ ll16_peer,
+                                  const std::uint32_t* __restrict__ step_seq, int flag_idx,
+                                  const float* __restrict__ inj, float* __restrict__ X) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int d0  = tid * 8;
+
+    const std::uint32_t tag = (*step_seq) * 256u + static_cast<std::uint32_t>(flag_idx) + 1u;
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
+
+    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    st_relaxed_sys_u64(tx + 0 * 256, pack_ll16(a_raw.x, tag));
+    st_relaxed_sys_u64(tx + 1 * 256, pack_ll16(a_raw.y, tag));
+    st_relaxed_sys_u64(tx + 2 * 256, pack_ll16(a_raw.z, tag));
+    st_relaxed_sys_u64(tx + 3 * 256, pack_ll16(a_raw.w, tag));
+
+    const float4 iv   = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
+    const float is[4] = {iv.x, iv.y, iv.z, iv.w};
+    float* xb         = X + static_cast<std::size_t>(t) * kWidth + d0;
+    float4 x0_s[kStreams], x1_s[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float* xp = xb + s * kH;
+        x0_s[s]   = *reinterpret_cast<float4*>(xp);
+        x1_s[s]   = *reinterpret_cast<float4*>(xp + 4);
+    }
+
+    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    std::uint64_t r0, r1, r2, r3;
+    while (true) {
+        r0 = ld_relaxed_sys_u64(rx + 0 * 256);
+        if (static_cast<std::uint32_t>(r0 >> 32) == tag) break;
+    }
+    while (true) {
+        r1 = ld_relaxed_sys_u64(rx + 1 * 256);
+        if (static_cast<std::uint32_t>(r1 >> 32) == tag) break;
+    }
+    while (true) {
+        r2 = ld_relaxed_sys_u64(rx + 2 * 256);
+        if (static_cast<std::uint32_t>(r2 >> 32) == tag) break;
+    }
+    while (true) {
+        r3 = ld_relaxed_sys_u64(rx + 3 * 256);
+        if (static_cast<std::uint32_t>(r3 >> 32) == tag) break;
+    }
+    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
+                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    float a[8], b[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(b_raw, b);
+    const float y[8] = {a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3],
+                        a[4] + b[4], a[5] + b[5], a[6] + b[6], a[7] + b[7]};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        float* xp       = xb + s * kH;
+        const float4 x0 = x0_s[s];
+        const float4 x1 = x1_s[s];
+        const float w   = is[s];
+        *reinterpret_cast<float4*>(xp)     = make_float4(fmaf(w, y[0], x0.x), fmaf(w, y[1], x0.y),
+                                                         fmaf(w, y[2], x0.z), fmaf(w, y[3], x0.w));
+        *reinterpret_cast<float4*>(xp + 4) = make_float4(fmaf(w, y[4], x1.x), fmaf(w, y[5], x1.y),
+                                                         fmaf(w, y[6], x1.z), fmaf(w, y[7], x1.w));
+    }
+}
+
 __global__ void __launch_bounds__(256)
 tp2_allreduce_f32_kernel(const __nv_bfloat16* __restrict__ ar_self, const __nv_bfloat16* __restrict__ ar_peer,
                          std::uint32_t* __restrict__ flags_self,
@@ -404,10 +652,13 @@ Tp2Comm::Tp2Comm(int dev0, int dev1, int max_tokens) : max_tokens_(max_tokens) {
         ranks_[r].device      = devs[r];
         ranks_[r].peer_device = devs[1 - r];
         ranks_[r].max_tokens  = max_tokens;
-        const std::size_t ar_bytes = std::size_t(max_tokens) * kH * sizeof(__nv_bfloat16);
+        const std::size_t ar_bytes   = std::size_t(max_tokens) * kH * sizeof(__nv_bfloat16);
+        const std::size_t ll16_bytes = std::size_t(kTp2Ll16MaxT) * kTp2Ll16U64PerTok * sizeof(std::uint64_t);
         for (int s = 0; s < kTp2RingSlots; ++s) {
             CUDA_CHECK(cudaMalloc(&ranks_[r].ar_self[s], ar_bytes));
             CUDA_CHECK(cudaMemset(ranks_[r].ar_self[s], 0, ar_bytes));
+            CUDA_CHECK(cudaMalloc(&ranks_[r].ll16_self[s], ll16_bytes));
+            CUDA_CHECK(cudaMemset(ranks_[r].ll16_self[s], 0, ll16_bytes));
         }
         CUDA_CHECK(cudaMalloc(&ranks_[r].flags_self, kTp2MaxFlags * sizeof(std::uint32_t)));
         CUDA_CHECK(cudaMemset(ranks_[r].flags_self, 0, kTp2MaxFlags * sizeof(std::uint32_t)));
@@ -419,7 +670,10 @@ Tp2Comm::Tp2Comm(int dev0, int dev1, int max_tokens) : max_tokens_(max_tokens) {
         CUDA_CHECK(cudaMemset(ranks_[r].bcast_self, 0, kTp2BcastWords * sizeof(std::int32_t)));
     }
     for (int r = 0; r < 2; ++r) {
-        for (int s = 0; s < kTp2RingSlots; ++s) ranks_[r].ar_peer[s] = ranks_[1 - r].ar_self[s];
+        for (int s = 0; s < kTp2RingSlots; ++s) {
+            ranks_[r].ar_peer[s]   = ranks_[1 - r].ar_self[s];
+            ranks_[r].ll16_peer[s] = ranks_[1 - r].ll16_self[s];
+        }
         ranks_[r].flags_peer = ranks_[1 - r].flags_self;
         ranks_[r].bcast_peer = ranks_[1 - r].bcast_self;
         ranks_[r].argmax_keys_peer = ranks_[1 - r].argmax_keys_self;
@@ -432,7 +686,10 @@ Tp2Comm::~Tp2Comm() {
     cudaGetDevice(&orig_dev);
     for (int r = 0; r < 2; ++r) {
         if (cudaSetDevice(ranks_[r].device) != cudaSuccess) continue;
-        for (int s = 0; s < kTp2RingSlots; ++s) cudaFree(ranks_[r].ar_self[s]);
+        for (int s = 0; s < kTp2RingSlots; ++s) {
+            cudaFree(ranks_[r].ar_self[s]);
+            cudaFree(ranks_[r].ll16_self[s]);
+        }
         cudaFree(ranks_[r].flags_self);
         cudaFree(ranks_[r].step_seq);
         cudaFree(ranks_[r].argmax_keys_self);
@@ -459,6 +716,10 @@ void Tp2Comm::reset() {
         CUDA_CHECK(cudaSetDevice(ranks_[r].device));
         CUDA_CHECK(cudaMemset(ranks_[r].flags_self, 0, kTp2MaxFlags * sizeof(std::uint32_t)));
         CUDA_CHECK(cudaMemset(ranks_[r].step_seq, 0, sizeof(std::uint32_t)));
+        const std::size_t ll16_bytes = std::size_t(kTp2Ll16MaxT) * kTp2Ll16U64PerTok * sizeof(std::uint64_t);
+        for (int s = 0; s < kTp2RingSlots; ++s) {
+            CUDA_CHECK(cudaMemset(ranks_[r].ll16_self[s], 0, ll16_bytes));
+        }
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     CUDA_CHECK(cudaSetDevice(orig_dev));
@@ -475,9 +736,26 @@ void tp2_barrier(const Tp2RankComm& comm, int flag_idx, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+bool use_tp2_ll16() {
+    static const bool enabled = []() {
+        const char* e = std::getenv("QWENGINE_TP2_LL16");
+        return (!e || !*e) ? true : (std::atoi(e) != 0);
+    }();
+    return enabled;
+}
+}  // namespace
+
 void tp2_allreduce_gr_write(const Tp2RankComm& comm, int ar_idx, int T, const float* inj,
                             float* X, cudaStream_t stream) {
     const int slot = ar_idx & (kTp2RingSlots - 1);
+    if (T <= kTp2Ll16MaxT && use_tp2_ll16() && comm.ll16_self[slot] != nullptr) {
+        tp2_fused_ar_gr_write_ll16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq,
+            ar_idx, inj, X);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const bool single_launch = (T <= 256);
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
@@ -493,6 +771,13 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
                                  const __nv_bfloat16* next_inject, __nv_bfloat16* Xn,
                                  float* next_inj_out, cudaStream_t stream) {
     const int slot = ar_idx & (kTp2RingSlots - 1);
+    if (T <= kTp2Ll16MaxT && use_tp2_ll16() && comm.ll16_self[slot] != nullptr) {
+        tp2_fused_ar_gr_write_norm_ll16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq,
+            ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const bool single_launch = (T <= 256);
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
