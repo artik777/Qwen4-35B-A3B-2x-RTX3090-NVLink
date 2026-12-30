@@ -349,13 +349,42 @@ __global__ __launch_bounds__(256) void h64_bf16_kernel(
 }
 }  // namespace
 
+// 4 tokens/CTA (1 warp per token, zero __syncthreads) for K=256 gr_up -> 100% SM86 occupancy.
+__global__ __launch_bounds__(128) void int8_a8_quantize_h64_k256_4tok_kernel(
+    const __nv_bfloat16* __restrict__ input, std::int32_t tokens,
+    std::uint8_t* __restrict__ codes, float* __restrict__ scales) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int tok  = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (tok >= tokens) return;
+    const int off  = lane * 8;
+    const uint4 raw = load_vec<uint4>(input + static_cast<std::int64_t>(tok) * 256 + off);
+    const float2 a0 = bf16x2_bits_to_float2(raw.x);
+    const float2 a1 = bf16x2_bits_to_float2(raw.y);
+    const float2 a2 = bf16x2_bits_to_float2(raw.z);
+    const float2 a3 = bf16x2_bits_to_float2(raw.w);
+    float vals[8] = {a0.x, a0.y, a1.x, a1.y, a2.x, a2.y, a3.x, a3.y};
+    h64_inplace<8>(vals, lane);
+    float amax = 0.0F;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(vals[j]));
+    amax = warp_max(amax);
+    const float scale = amax > 0.0F ? (amax * (1.0F / 127.0F)) : 0.0F;
+    const float inv   = scale > 0.0F ? (1.0F / scale) : 0.0F;
+    const uint2 packed = make_uint2(
+        pack_s8x4(vals[0], vals[1], vals[2], vals[3], inv),
+        pack_s8x4(vals[4], vals[5], vals[6], vals[7], inv));
+    store_vec(codes + static_cast<std::int64_t>(tok) * 256 + off, packed);
+    if (lane == 0) scales[tok] = scale;
+}
+
 void launch_int8_a8_quantize_h64_token(const __nv_bfloat16* x, std::int32_t tokens,
                                        std::int32_t input_rows, Fp8A8Workspace workspace,
                                        cudaStream_t stream) {
     switch (input_rows) {
     case 256:
-        int8_a8_quantize_h64_token_kernel<256, 32><<<tokens, 32, 0, stream>>>(
-            x, workspace.codes, workspace.scales);
+        int8_a8_quantize_h64_k256_4tok_kernel<<<(tokens + 3) / 4, 128, 0, stream>>>(
+            x, tokens, workspace.codes, workspace.scales);
         break;
     case 512:
         int8_a8_quantize_h64_token_kernel<512, 64><<<tokens, 64, 0, stream>>>(
@@ -375,6 +404,10 @@ void launch_int8_a8_quantize_h64_token(const __nv_bfloat16* x, std::int32_t toke
         break;
     case 8192:
         int8_a8_quantize_h64_token_kernel<8192, 512><<<tokens, 512, 0, stream>>>(
+            x, workspace.codes, workspace.scales);
+        break;
+    case 10240:
+        int8_a8_quantize_h64_token_kernel<10240, 256><<<tokens, 256, 0, stream>>>(
             x, workspace.codes, workspace.scales);
         break;
     default:

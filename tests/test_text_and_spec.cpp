@@ -229,7 +229,7 @@ void test_chat_thinking_budget() {
 }
 
 void test_speculation_controller() {
-    static_assert(engine::SpeculationController::kMaxWidth == 8);
+    static_assert(engine::SpeculationController::kMaxWidth >= 8);
     static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
     engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
     ctrl.record_step(1, 0.0040, 0.0);

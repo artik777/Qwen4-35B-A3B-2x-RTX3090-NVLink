@@ -212,7 +212,8 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, int32_t first_pos = -1, bool apply_h64 = false,
-                   const int32_t* tree_pos0_dev = nullptr, const uint16_t* tree_anc = nullptr);
+                   const int32_t* tree_pos0_dev = nullptr, const uint16_t* tree_anc = nullptr,
+                   cudaEvent_t sparse_ready = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows

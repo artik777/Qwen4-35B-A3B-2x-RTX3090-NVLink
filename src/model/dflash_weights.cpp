@@ -73,7 +73,10 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
     expect(c.num_q_heads, kernels::kDflashQHeads, "num_attention_heads");
     expect(c.num_kv_heads, kernels::kDflashKvHeads, "num_key_value_heads");
     expect(c.head_dim, kernels::kDflashHeadDim, "head_dim");
-    expect(c.block_size, kernels::kDflashBlockSize, "block_size");
+    if (c.block_size != 8 && c.block_size != 16) {
+        throw std::runtime_error("DFlash2 config: block_size=" + std::to_string(c.block_size) +
+                                 ", expected 8 or 16");
+    }
     expect(c.selector_rank, kernels::kDflashSelectorRank, "selector_rank");
     expect(c.selector_top_k, kernels::kDflashSelectorTopK, "selector_top_k");
     expect(dc.value("conv_kernel_size", 2), kernels::kDflashConvTaps, "conv_kernel_size");
@@ -310,15 +313,21 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
             CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
             auto* codes  = fp8_base + it.code_off;
             auto* scales = reinterpret_cast<__nv_bfloat16*>(fp8_base + it.scale_off);
-            static const bool df_int8_cfg = [] {
-                const char* d = std::getenv("QWENGINE_DFLASH_INT8");
-                return d != nullptr && std::atoi(d) != 0;
+            static const int df_int8_mode = [] {
+                if (const char* d = std::getenv("QWENGINE_DFLASH_INT8"); d != nullptr && *d != '\0') {
+                    return std::atoi(d);
+                }
+                const char* dense = std::getenv("QWENGINE_DENSE_INT8");
+                return (dense != nullptr && std::atoi(dense) != 0) ? 1 : 0;
             }();
             static const bool df_h64_cfg = [] {
                 const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
                 return v == nullptr || std::atoi(v) != 0;
             }();
-            const bool use_int8 = df_int8_cfg && !dense_bf16 && ((it.n == 12288 && it.k == 2048) || (it.n == 2048 && (it.k == 6144 || it.k == 2048)) || (it.n == 2560 && it.k == 2048));
+            const bool is_batched_only_mlp_o =
+                (it.n == 12288 && it.k == 2048) || (it.n == 2048 && (it.k == 6144 || it.k == 2048));
+            const bool use_int8 = !dense_bf16 && ((it.k % 64) == 0) &&
+                                  (df_int8_mode == 1 || (df_int8_mode == 2 && is_batched_only_mlp_o));
             const bool use_h64  = use_int8 && df_h64_cfg;
             if (use_h64) {
                 kernels::quantize_bf16_to_int8_h64_row(d_src, it.n, it.k, codes, scales, stream);
@@ -375,6 +384,8 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
                                               : nullptr;
         L.kv_proj.n         = 2 * kernels::kDflashKvDim;
         L.kv_proj.k         = H;
+        L.kv_proj.is_int8   = L.qkv_proj.is_int8;
+        L.kv_proj.is_h64    = L.qkv_proj.is_h64;
     }
 
     const double secs =

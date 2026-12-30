@@ -91,7 +91,7 @@ class SpeculationController {
  public:
   static constexpr int kMaxWidth = 16;
   static constexpr int kMaxMtpDrafts = 3;
-  static constexpr int kMaxDflashDrafts = 14;
+  static constexpr int kMaxDflashDrafts = 15;
   static constexpr int kMaxModelDrafts = 15;
   static constexpr int kMaxLookupDrafts = 7;
   static constexpr std::array<int, 3> kLookupWindows{8, 4, 2};

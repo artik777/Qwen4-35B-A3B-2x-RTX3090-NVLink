@@ -928,8 +928,9 @@ constexpr int kKsRowTiles = kDownRows / kKsRowTile;
 constexpr int kKsWarps    = 4;                     // 128 K per warp
 constexpr int kKsSliceK   = kWidth / kKsSlices;    // 512
 constexpr int kKsWarpK    = kKsSliceK / kKsWarps;  // 128
-constexpr std::size_t kKsCounterBytes = 256;
-static_assert(kKsRowTiles * sizeof(unsigned) <= kKsCounterBytes);
+constexpr int kKsCounterStride        = 32;  // 128 B per tile (zero L2 cache-line false-sharing)
+constexpr std::size_t kKsCounterBytes = kGrDownKsCounterBytes;
+static_assert(kKsRowTiles * kKsCounterStride * sizeof(unsigned) <= kKsCounterBytes);
 static_assert(kKsWarpK == 128, "a lane quad holds one row's 128 codes in two 64-byte halves");
 
 [[maybe_unused]] __device__ __forceinline__ uint4 load_u4_cg(const std::uint8_t* p) {
@@ -941,14 +942,25 @@ static_assert(kKsWarpK == 128, "a lane quad holds one row's 128 codes in two 64-
 }
 
 __device__ __forceinline__ std::uint32_t s8x2_to_bf16x2_lo(std::uint32_t bits32) {
-    const float a          = __int2float_rn(static_cast<int>(static_cast<std::int8_t>(bits32 & 0xffu)));
-    const float b          = __int2float_rn(static_cast<int>(static_cast<std::int8_t>((bits32 >> 8) & 0xffu)));
-    const __nv_bfloat162 r = __floats2bfloat162_rn(a, b);
-    return *reinterpret_cast<const std::uint32_t*>(&r);
+    const std::uint32_t u = bits32 ^ 0x80808080u;
+    std::uint32_t b0, b1, out;
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7650;" : "=r"(b0) : "r"(u));
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7651;" : "=r"(b1) : "r"(u));
+    const std::uint32_t f0 = __float_as_uint(__uint_as_float(b0) - 8388736.0f);
+    const std::uint32_t f1 = __float_as_uint(__uint_as_float(b1) - 8388736.0f);
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(out) : "r"(f0), "r"(f1));
+    return out;
 }
 
 __device__ __forceinline__ std::uint32_t s8x2_to_bf16x2_hi(std::uint32_t bits32) {
-    return s8x2_to_bf16x2_lo(bits32 >> 16);
+    const std::uint32_t u = bits32 ^ 0x80808080u;
+    std::uint32_t b2, b3, out;
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7652;" : "=r"(b2) : "r"(u));
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7653;" : "=r"(b3) : "r"(u));
+    const std::uint32_t f2 = __float_as_uint(__uint_as_float(b2) - 8388736.0f);
+    const std::uint32_t f3 = __float_as_uint(__uint_as_float(b3) - 8388736.0f);
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(out) : "r"(f2), "r"(f3));
+    return out;
 }
 
 __device__ __forceinline__ void h64_u4_pair(uint4& x0, uint4& x1, int lane) {
@@ -1177,54 +1189,86 @@ gr_down_ksplit_kernel(const __nv_bfloat16* xn, int tokens, const std::uint8_t* _
             for (int i = 0; i < 4; ++i)
                 v[i] = ((acc[tm][i] + red[0][tm][lane][i]) + red[1][tm][lane][i]) + red[2][tm][lane][i];
             const int t0 = tm * 8 + 2 * lid;  // C fragment: rows gid / gid + 8, tokens t0 / t0 + 1
+            auto st_rel_f32 = [](float* p, float val) {
+                asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(val) : "memory");
+            };
             if (t0 < tokens) {
-                __stcg(dst + static_cast<std::int64_t>(t0) * kRLd + row0, v[0]);
-                __stcg(dst + static_cast<std::int64_t>(t0) * kRLd + row0 + 8, v[2]);
+                st_rel_f32(dst + static_cast<std::int64_t>(t0) * kRLd + row0, v[0]);
+                st_rel_f32(dst + static_cast<std::int64_t>(t0) * kRLd + row0 + 8, v[2]);
             }
             if (t0 + 1 < tokens) {
-                __stcg(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0, v[1]);
-                __stcg(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0 + 8, v[3]);
+                st_rel_f32(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0, v[1]);
+                st_rel_f32(dst + static_cast<std::int64_t>(t0 + 1) * kRLd + row0 + 8, v[3]);
             }
         }
         __threadfence();
     }
     __syncthreads();
-    if (threadIdx.x == 0) s_last = atomicAdd(counters + tile, 1u) == kKsSlices - 1;
+    if (threadIdx.x == 0) {
+        unsigned prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(counters + tile * kKsCounterStride)
+                     : "memory");
+        s_last = (prev == kKsSlices - 1);
+    }
     __syncthreads();
     if (!s_last) return;
-    __threadfence();
-    // Last CTA of the row tile: sum the 16 slice partials in slice order, scale, silu(v / 4). The
-    // element loop is unrolled to the tile's width so every partial load is in flight at once.
     constexpr int kElemsPerThread = kKsRowTile * TileTokens / (kKsWarps * 32);
     static_assert(kKsRowTile * TileTokens % (kKsWarps * 32) == 0);
-    const float* part[kElemsPerThread];
-    float sum[kElemsPerThread];
+    const std::int64_t slice_stride = static_cast<std::int64_t>(tokens) * kRLd;
+    if constexpr (kElemsPerThread == 1) {
+        const int i = static_cast<int>(threadIdx.x);
+        if (i < kKsRowTile * tokens) {
+            const int tok = i / kKsRowTile;
+            const int row = tile * kKsRowTile + (i % kKsRowTile);
+            const float* base = partials + static_cast<std::int64_t>(tok) * kRLd + row;
+            float vals[kKsSlices];
 #pragma unroll
-    for (int j = 0; j < kElemsPerThread; ++j) {
-        const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
-        const int tok = i / kKsRowTile;
-        part[j] = partials + static_cast<std::int64_t>(tok) * kRLd + tile * kKsRowTile + (i % kKsRowTile);
-        sum[j]  = 0.f;
-    }
+            for (int ks = 0; ks < kKsSlices; ++ks) {
+                asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(vals[ks]) : "l"(base + ks * slice_stride) : "memory");
+            }
+            float acc_sum = 0.f;
 #pragma unroll
-    for (int ks = 0; ks < kKsSlices; ++ks) {
+            for (int ks = 0; ks < kKsSlices; ++ks) acc_sum += vals[ks];
+            const float x = acc_sum * __bfloat162float(scales[row]) * 0.25f;
+            const float y = silu(x);
+            r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(y);
+        }
+    } else {
+        const float* part[kElemsPerThread];
+        float sum[kElemsPerThread];
 #pragma unroll
         for (int j = 0; j < kElemsPerThread; ++j) {
             const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
-            if (i < kKsRowTile * tokens)
-                sum[j] += __ldcg(part[j] + static_cast<std::int64_t>(ks) * tokens * kRLd);
+            const int tok = i / kKsRowTile;
+            part[j] = partials + static_cast<std::int64_t>(tok) * kRLd + tile * kKsRowTile + (i % kKsRowTile);
+            sum[j]  = 0.f;
+        }
+#pragma unroll
+        for (int ks = 0; ks < kKsSlices; ++ks) {
+#pragma unroll
+            for (int j = 0; j < kElemsPerThread; ++j) {
+                const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
+                if (i < kKsRowTile * tokens) {
+                    float val;
+                    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(part[j] + ks * slice_stride) : "memory");
+                    sum[j] += val;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kElemsPerThread; ++j) {
+            const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
+            if (i >= kKsRowTile * tokens) continue;
+            const int row = tile * kKsRowTile + (i % kKsRowTile);
+            const int tok = i / kKsRowTile;
+            const float x = sum[j] * __bfloat162float(scales[row]) * 0.25f;
+            const float y = silu(x);
+            r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(y);
         }
     }
-#pragma unroll
-    for (int j = 0; j < kElemsPerThread; ++j) {
-        const int i = static_cast<int>(threadIdx.x) + j * kKsWarps * 32;
-        if (i >= kKsRowTile * tokens) continue;
-        const int row = tile * kKsRowTile + (i % kKsRowTile);
-        const int tok = i / kKsRowTile;
-        const float v = sum[j] * __bfloat162float(scales[row]);
-        r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
-    }
-    if (threadIdx.x == 0) counters[tile] = 0u;
+    if (threadIdx.x == 0) counters[tile * kKsCounterStride] = 0u;
 }
 
 }  // namespace
@@ -1236,14 +1280,18 @@ std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens) {
 
 namespace {
 
-// Zero-SMEM, zero-barrier SM86 Tensor Core GR up [8192, 256] + 4-stream OutGrMix for T in 1..8.
+// SM86 Tensor Core GR up [8192, 256] + 4-stream OutGrMix for T in 1..8.
+// When H64=true, stages r[tokens][256] (4 KB) ONCE per CTA in SMEM with exact FP32 h64_inplace<8>,
+// cutting redundant H64 compute by 4x-8x and dropping REG from 102 -> ~52 (STACK:0, LOCAL:0).
 template <bool Int8 = false, bool H64 = false>
-__global__ void __launch_bounds__(128, 3)
+__global__ void __launch_bounds__(128, 4)
 gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
                       const std::uint8_t* __restrict__ codes,
                       const __nv_bfloat16* __restrict__ scales,
                       const __nv_bfloat16* __restrict__ xn_in,
                       __nv_bfloat16* __restrict__ mix_out) {
+    __shared__ __align__(16) __nv_bfloat16 s_r[H64 ? 8 : 1][H64 ? kRLd : 1];
+
     const int tile  = static_cast<int>(blockIdx.x);
     const int warp  = static_cast<int>(threadIdx.x) >> 5;
     const int lane  = static_cast<int>(threadIdx.x) & 31;
@@ -1263,6 +1311,24 @@ gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
     const __nv_bfloat16* r  = pdl_coherent(r_in);
     const __nv_bfloat16* xn = pdl_coherent(xn_in);
 
+    if constexpr (H64) {
+        for (int tok = warp; tok < tokens; tok += 4) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                r + static_cast<std::int64_t>(tok) * kRLd + lane * 8);
+            const auto* bp = reinterpret_cast<const __nv_bfloat16*>(&raw);
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = __bfloat162float(bp[j]);
+            h64_inplace<8>(v, lane);
+            __nv_bfloat16 out_b[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) out_b[j] = __float2bfloat16_rn(v[j]);
+            *reinterpret_cast<uint4*>(&s_r[tok][lane * 8]) =
+                *reinterpret_cast<const uint4*>(out_b);
+        }
+        __syncthreads();
+    }
+
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
 
 #pragma unroll
@@ -1276,12 +1342,11 @@ gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
         uint4 x0 = make_uint4(0u, 0u, 0u, 0u);
         uint4 x1 = make_uint4(0u, 0u, 0u, 0u);
         if (gid < tokens) {
-            const __nv_bfloat16* xp = r + static_cast<std::int64_t>(gid) * kRLd + b * 64 + 16 * lid;
+            const __nv_bfloat16* xp =
+                H64 ? (&s_r[gid][b * 64 + 16 * lid])
+                    : (r + static_cast<std::int64_t>(gid) * kRLd + b * 64 + 16 * lid);
             x0 = *reinterpret_cast<const uint4*>(xp);
             x1 = *reinterpret_cast<const uint4*>(xp + 8);
-        }
-        if constexpr (H64) {
-            h64_u4_pair(x0, x1, lane);
         }
         const std::uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
         const std::uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};

@@ -595,7 +595,7 @@ void PleStore::ensure_gather_pool() {
     if (!workers_.empty()) return;
     const unsigned hw       = std::thread::hardware_concurrency();
     // 8 hot workers match Threadripper 8-channel DDR4 without contending with 32 HTTP threads.
-    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 24U);
+    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 8U);
     pool_stop_.store(false, std::memory_order_relaxed);
     workers_.reserve(count);
     for (std::size_t w = 0; w < count; ++w) {
@@ -614,7 +614,7 @@ void PleStore::ensure_gather_pool() {
                         _mm_pause();
 #endif
                         if ((iter & 255) == 255) {
-                            if (std::chrono::steady_clock::now() - spin_start >= std::chrono::milliseconds(100)) {
+                            if (std::chrono::steady_clock::now() - spin_start >= std::chrono::milliseconds(25)) {
                                 break;
                             }
                         }
@@ -722,16 +722,33 @@ void PleStore::run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, s
         if (begin >= total) return;
         const std::size_t end = std::min(begin + chunk, total);
         gather_slice(ids, staging, begin, end);
-        job_done_.fetch_add(end - begin, std::memory_order_release);
+        if (job_done_.fetch_add(end - begin, std::memory_order_acq_rel) + (end - begin) == total) {
+            volatile std::uint32_t* flag = job_ready_flag_;
+            if (flag != nullptr) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *flag = job_ready_seq_;
+            }
+        }
     }
 }
 
 void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const NgramHistory& history,
-                                   std::uint8_t* staging) {
+                                   std::uint8_t* staging,
+                                   volatile std::uint32_t* ready_flag, std::uint32_t ready_seq) {
     if (async_active_) gather_tokens_finish();
-    if (T <= 0) return;
+    if (T <= 0) {
+        if (ready_flag != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ready_flag = ready_seq;
+        }
+        return;
+    }
     if (T > kAsyncTokensMaxT) {
         gather_tokens(tokens, T, history, staging);
+        if (ready_flag != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ready_flag = ready_seq;
+        }
         return;
     }
     const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
@@ -746,13 +763,20 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
 #endif
     }
     ngram_row_ids(params_, tokens, T, history, async_ids_);
-    dispatch_async(staging, n);
+    dispatch_async(staging, n, ready_flag, ready_seq);
 }
 
 void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
-                                 std::uint8_t* staging) {
+                                 std::uint8_t* staging,
+                                 volatile std::uint32_t* ready_flag, std::uint32_t ready_seq) {
     if (async_active_) gather_tokens_finish();
-    if (T <= 0) return;
+    if (T <= 0) {
+        if (ready_flag != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ready_flag = ready_seq;
+        }
+        return;
+    }
     if (T > kAsyncMaxT) {
         throw std::invalid_argument("PleStore::gather_rows_begin: more than 32 rows");
     }
@@ -770,13 +794,20 @@ void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory*
         ngram_row_ids(params_, tokens + t, 1, histories[t],
                       async_ids_ + static_cast<std::size_t>(t) * kNgramHeads);
     }
-    dispatch_async(staging, n);
+    dispatch_async(staging, n, ready_flag, ready_seq);
 }
 
 void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories,
-                                 int B, std::uint8_t* staging) {
+                                 int B, std::uint8_t* staging,
+                                 volatile std::uint32_t* ready_flag, std::uint32_t ready_seq) {
     if (async_active_) gather_tokens_finish();
-    if (B <= 0 || W <= 0) return;
+    if (B <= 0 || W <= 0) {
+        if (ready_flag != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *ready_flag = ready_seq;
+        }
+        return;
+    }
     if (B * W > kAsyncMaxT) {
         throw std::invalid_argument("PleStore::gather_seqs_begin: more than 32 rows");
     }
@@ -794,14 +825,17 @@ void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramH
         ngram_row_ids(params_, tokens + static_cast<std::size_t>(b) * W, W, histories[b],
                       async_ids_ + static_cast<std::size_t>(b) * W * kNgramHeads);
     }
-    dispatch_async(staging, n);
+    dispatch_async(staging, n, ready_flag, ready_seq);
 }
 
-void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n) {
-    job_ids_     = async_ids_;
-    job_staging_ = staging;
-    job_total_   = n;
-    job_chunk_   = std::max<std::size_t>(8, n / std::max<std::size_t>(1, workers_.size() * 4));
+void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n,
+                              volatile std::uint32_t* ready_flag, std::uint32_t ready_seq) {
+    job_ids_        = async_ids_;
+    job_staging_    = staging;
+    job_total_      = n;
+    job_chunk_      = std::max<std::size_t>(8, n / std::max<std::size_t>(1, workers_.size() * 4));
+    job_ready_flag_ = ready_flag;
+    job_ready_seq_  = ready_seq;
     job_advise_next_.store(0, std::memory_order_relaxed);
     job_next_.store(0, std::memory_order_relaxed);
     job_done_.store(0, std::memory_order_relaxed);
@@ -854,10 +888,12 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
 #endif
         }
         const std::size_t chunk = std::max<std::size_t>(64, n / (workers_.size() * 4));
-        job_ids_     = ids;
-        job_staging_ = staging;
-        job_total_   = n;
-        job_chunk_   = chunk;
+        job_ids_        = ids;
+        job_staging_    = staging;
+        job_total_      = n;
+        job_chunk_      = chunk;
+        job_ready_flag_ = nullptr;
+        job_ready_seq_  = 0;
         job_advise_next_.store(0, std::memory_order_relaxed);
         job_next_.store(0, std::memory_order_relaxed);
         job_done_.store(0, std::memory_order_relaxed);

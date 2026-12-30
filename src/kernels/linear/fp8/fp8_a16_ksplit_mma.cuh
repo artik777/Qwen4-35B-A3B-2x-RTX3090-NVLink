@@ -249,7 +249,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ks
             if (stage < kGroups) stage_activation(stage, k_begin + stage * kGroupK);
             cp_commit();
         }
-#pragma unroll
+#pragma unroll 2
         for (int group_index = 0; group_index < kGroups; ++group_index) {
             cp_wait<kStages - 2>();
             __syncthreads();

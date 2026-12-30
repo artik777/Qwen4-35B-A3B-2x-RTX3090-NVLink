@@ -1697,14 +1697,19 @@ void dflash_score_supplement_fp8(const __nv_bfloat16* x, std::int32_t rows,
                                  float* supp_logits, cudaStream_t stream) {
     if (rows <= 0) return;
     constexpr unsigned kBlocks = unsigned(kDflashMaxSupplement / 4);  // 128 CTAs x 4 warps = 512
-    if (rows <= 7) {
-        CUDA_CHECK(pdl_launch(dflash_score_supplement_fp8_kernel<7>, dim3(kBlocks), dim3(128), 0,
-                              stream, x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev,
-                              supp_logits, 0));
-    } else {
-        CUDA_CHECK(pdl_launch(dflash_score_supplement_fp8_kernel<8>, dim3(kBlocks), dim3(128), 0,
-                              stream, x, rows, lm_codes, lm_scales, supp_ids, supp_count_dev,
-                              supp_logits, 0));
+    for (std::int32_t r0 = 0; r0 < rows; r0 += 8) {
+        const std::int32_t m = (rows - r0 > 8) ? 8 : (rows - r0);
+        const __nv_bfloat16* xr = x + static_cast<std::size_t>(r0) * kDflashHidden;
+        float* sr = supp_logits + static_cast<std::size_t>(r0) * kDflashMaxSupplement;
+        if (m <= 7) {
+            CUDA_CHECK(pdl_launch(dflash_score_supplement_fp8_kernel<7>, dim3(kBlocks), dim3(128), 0,
+                                  stream, xr, m, lm_codes, lm_scales, supp_ids, supp_count_dev,
+                                  sr, 0));
+        } else {
+            CUDA_CHECK(pdl_launch(dflash_score_supplement_fp8_kernel<8>, dim3(kBlocks), dim3(128), 0,
+                                  stream, xr, m, lm_codes, lm_scales, supp_ids, supp_count_dev,
+                                  sr, 0));
+        }
     }
 }
 
@@ -1755,12 +1760,12 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
         CUDA_CHECK(pdl_launch(dflash_select_candidates_kernel<true>, dim3(1), dim3(512), 0, stream,
                               topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev,
                               frontier_dev, seq_dev, config, slots, drafts_out, dists_out,
-                              slot_base, 0, 0, kDflashDraftSlots));
+                              slot_base, 0, 0, slots));
     } else {
         CUDA_CHECK(pdl_launch(dflash_select_candidates_kernel<false>, dim3(1), dim3(512), 0,
                               stream, topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev,
                               frontier_dev, seq_dev, config, slots, drafts_out, dists_out,
-                              slot_base, 0, 0, kDflashDraftSlots));
+                              slot_base, 0, 0, slots));
     }
 }
 

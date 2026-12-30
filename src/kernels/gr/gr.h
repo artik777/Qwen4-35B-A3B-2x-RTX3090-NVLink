@@ -52,6 +52,7 @@ void gr_norm_down(const float* X, std::int32_t tokens, const float* hc_norm,
 // inject (optional, with inj): extra CTAs also form gr_norm's inj from Xn, bit-identical to
 // gr_norm's (pairs with gr_norm(split), which leaves inj out of the critical path).
 inline constexpr std::int32_t kGrDownKSplitMaxTokens = 160;
+inline constexpr std::size_t kGrDownKsCounterBytes   = 2048;  // 16 tiles x 128 B cache-line padded
 std::size_t gr_down_ksplit_workspace_bytes(std::int32_t max_tokens);
 // Zero-SMEM SM86 Tensor Core GR up [8192, 256] + fused 4-stream OutGrMix for T in 1..8.
 void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,

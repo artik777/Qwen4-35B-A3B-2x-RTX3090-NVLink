@@ -40,11 +40,17 @@ __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
 }
 
 __device__ __forceinline__ unsigned s8x2_to_bf16x2_bits(unsigned packed) {
-    const float lo = __int2float_rn(static_cast<std::int8_t>(packed & 0xffu));
-    const float hi = __int2float_rn(static_cast<std::int8_t>((packed >> 8) & 0xffu));
-    Fp8A16PairBits result;
-    result.pair = __floats2bfloat162_rn(lo, hi);
-    return result.bits;
+    // Bit-exact across all 65,536 (int8, int8) pairs: every int in [-128, 127] has 0x0000 in
+    // FP32 bits [15:0]. Uses fast ALU/FP32 PRMT+FADD instead of slow SM86 XU I2F.S8 + F2FP.
+    const unsigned u = packed ^ 0x8080u;
+    unsigned b0, b1;
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7650;" : "=r"(b0) : "r"(u));
+    asm("prmt.b32 %0, %1, 0x4b000000, 0x7651;" : "=r"(b1) : "r"(u));
+    const unsigned f0 = __float_as_uint(__uint_as_float(b0) - 8388736.0f);
+    const unsigned f1 = __float_as_uint(__uint_as_float(b1) - 8388736.0f);
+    unsigned out;
+    asm("prmt.b32 %0, %1, %2, 0x7632;" : "=r"(out) : "r"(f0), "r"(f1));
+    return out;
 }
 
 __device__ __forceinline__ int fp8_a16_shared_col_64(int row, int col) {

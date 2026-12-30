@@ -826,7 +826,8 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tre
     } else if (draft && mtp_) {
         enqueue_mtp(T, ws.X, s, transition_done);
     }
-    if (draft && dflash_) step_draft_confidence(dists_->next, out_dev_, k::kDflashDraftSlots, s);
+    const int32_t df_slots = dflash_ ? (rt_.dflash_weights().config().block_size - 1) : k::kDflashDraftSlots;
+    if (draft && dflash_) step_draft_confidence(dists_->next, out_dev_, df_slots, s);
     fwd.join_background(s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
 }
@@ -839,7 +840,8 @@ StepResult StepRunner::finish(double seconds, bool draft, int32_t dflash_drafts)
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(int32_t) * std::size_t(r.count));
-    const int32_t max_d = dflash_ ? (dflash_drafts > 0 ? dflash_drafts : k::kDflashDraftSlots) : kMtpDrafts;
+    const int32_t df_slots = dflash_ ? (rt_.dflash_weights().config().block_size - 1) : k::kDflashDraftSlots;
+    const int32_t max_d = dflash_ ? (dflash_drafts > 0 ? dflash_drafts : df_slots) : kMtpDrafts;
     r.mtp_count         = draft ? max_d : 0;
     if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(int32_t) * std::size_t(max_d));
     if (draft && dflash_) {
@@ -904,7 +906,8 @@ StepResult StepRunner::first_token(int32_t length) {
                                    cudaMemcpyDeviceToDevice, s));
         enqueue_mtp(1, x_ar_, s, /*transition_done=*/false);
     }
-    if (draft_dflash) step_draft_confidence(dists_->next, out_dev_, k::kDflashDraftSlots, s);
+    const int32_t df_slots = dflash_ ? (rt_.dflash_weights().config().block_size - 1) : k::kDflashDraftSlots;
+    if (draft_dflash) step_draft_confidence(dists_->next, out_dev_, df_slots, s);
     step_copy(out_mapped_, out_dev_, sizeof(StepOutDev), s);
     CUDA_CHECK(cudaStreamSynchronize(s));
     if constexpr (dims::kTpSize > 1) {
@@ -1035,7 +1038,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                                                       : in_host_->tokens[in_host_->tree_parent[p1]]);
             thist[j] = {h1, h2};
         }
-        rt_.ple_store().gather_rows_begin(in_host_->tokens, thist, T, rt_.ple_staging_host());
+        rt_.ple_store().gather_rows_begin(in_host_->tokens, thist, T, rt_.ple_staging_host(),
+                                          overlap_ple ? ple_ready_host_ : nullptr, ple_seq);
         if (overlap_ple) {
             ple_guard.started = true;
         } else {
@@ -1043,7 +1047,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         }
     } else if (overlap_ple) {
         rt_.ple_store().gather_tokens_begin(in_host_->tokens, T, rt_.ngram_history(),
-                                            rt_.ple_staging_host());
+                                            rt_.ple_staging_host(), ple_ready_host_, ple_seq);
         ple_guard.started = true;
     } else {
         rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
@@ -1086,12 +1090,13 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if constexpr (dims::kTpSize > 1) {
         if (auto* tp2 = rt_.tp2_worker()) tp2->wait();
     }
-    int32_t dflash_drafts = k::kDflashDraftSlots;
+    const int32_t df_slots = dflash_ ? (rt_.dflash_weights().config().block_size - 1) : k::kDflashDraftSlots;
+    int32_t dflash_drafts = df_slots;
     static const float chain_tau = [] {
         const char* v = std::getenv("QWENGINE_DFLASH_CHAIN_TAU");
         return v ? std::strtof(v, nullptr) : 0.0f;
     }();
-    if (dflash_ && draft && !dmtp_ && chain_tau > 0.0f &&
+    if (dflash_ && draft && !dmtp_ && df_slots <= k::kDflashDraftSlots && chain_tau > 0.0f &&
         rt_.options().max_context - (p0 + out_host_->licensed_count) >= 15) {
         float prod7 = 1.0f;
         for (int i = 0; i < k::kDflashDraftSlots; ++i) prod7 *= out_host_->draft_conf[i];

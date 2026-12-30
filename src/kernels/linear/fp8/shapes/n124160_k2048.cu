@@ -12,6 +12,9 @@ using Gemv = Fp8GemvSchedule<8, 2, 16, 4, Fp8CodeCache::EvictFirst, 2, 2>;
 template <int Tile>
 using KSplit = Fp8A16KSplitSchedule<(Tile <= 8 ? 8 : (Tile <= 24 ? 8 : 4)), Tile, Tile <= 8 ? 1 : 2,
                                     Fp8A16KSplitCache::Default, Fp8A16KSplitCache::EvictFirst>;
+using KSplit8Sm86 = Fp8A16KSplitSchedule<4, 8, 2, Fp8A16KSplitCache::Default,
+                                         Fp8A16KSplitCache::EvictFirst,
+                                         Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
 using Main128   = Fp8A16GemmSchedule<64, 128, 64, 64, 16, 2, 2>;
 using Tail64    = Fp8A16GemmSchedule<128, 64, 64, 64, 16, 2, 2>;
@@ -21,7 +24,11 @@ using Batched32 = Fp8A16GemmTile64x32K128;
 template <bool Int8 = false>
 void launch_small(const Fp8Call& call) {
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8>(call);
-    if (call.tokens <= 8) return launch_fp8_ksplit<Geometry, kKind, 8, KSplit<8>, Int8>(call);
+    if (call.tokens <= 8) {
+        if (!current_device_supports_cluster())
+            return launch_fp8_ksplit<Geometry, kKind, 8, KSplit8Sm86, Int8>(call);
+        return launch_fp8_ksplit<Geometry, kKind, 8, KSplit<8>, Int8>(call);
+    }
     if (call.tokens <= 16) return launch_fp8_ksplit<Geometry, kKind, 16, KSplit<16>, Int8>(call);
     if (call.tokens <= 24) return launch_fp8_ksplit<Geometry, kKind, 24, KSplit<24>, Int8>(call);
     if (call.tokens <= 32) return launch_fp8_ksplit<Geometry, kKind, 32, KSplit<32>, Int8>(call);
@@ -81,7 +88,7 @@ void launch_a8_int8_b64(const Fp8Call& call) {
 const Fp8ShapeEntry kFp8N124160K2048{
     124160, 2048, kKind,
     launch_a16<false>, nullptr, kFp8AutoNeverA8,
-    launch_a16<true>, launch_a8_int8_b64, 128,
+    launch_a16<true>, launch_a8_int8_b64, 64,
     nullptr, launch_a8_int8_h64,
     launch_fp8_a16_batched<launch_a16<false>, launch_a16<false>,
                            launch_fp8_a16_gemm_pdl<Geometry, kKind, Batched32>,

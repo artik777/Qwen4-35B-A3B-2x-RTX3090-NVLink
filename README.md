@@ -1,20 +1,20 @@
-# Qwen4-35B-A3B on 2× NVIDIA RTX 3090 NVLink (Pure C++20/CUDA `sm_86` · TP=2 + Hybrid DP=2 DFlash-2 · `1,071` C1 · `14.8K` Prefill · `4,195–4,310` C32 · `153/164` HumanEval)
+# Qwen4-35B-A3B on 2× NVIDIA RTX 3090 NVLink (Pure C++20/CUDA `sm_86` · TP=2 + Hybrid DP=2 DFlash-2 · `1,097` C1 · `15.0K` Prefill · `3,252–4,267` C32 · `152–153/164` HumanEval)
 
-> **Verified Production Release (`v2.0.0` · Unified `INT8_H64` + `SP-GR` + Hybrid `NVFP4/FP8` DP2-DFlash2 + `sm_86` PDL Fix + 8-CTA/SM GDN Batched + Direct P2P `T ≤ 512`, CUDA `13.5.79`, 2× RTX 3090 strictly capped at `250.00 W/card`, NVLink `NV4`):**
-> - 🏆 **Zero Quality Loss (`153 / 164` HumanEval-164 · `93.3%` · Uncensored / Code / Math PASS):** Verified live on `:8020` using the exact read-only NVIDIA ModelOpt QAD + Pi-adapter + surgical SVD abliteration weights (`Qwen4-35B-A3B-NVIDIA-QAD-SM86-pi-unc`) and Wave-7 on-policy DFlash-2 drafter (`qwen4-dflash2-dari-d10-w7-onpolicy`).
+> **Verified Production Release (`v2.1.0` · Wave 31A–D: Bit-Exact PRMT INT8 Codec + SMEM-Staged H64 GR + `5.68 us` NVLink AR + Worker-Published PLE + INT8-H64 DFlash-2 + `TM=32` Zero-Spill MoE + QSA Sparse Overlap + Fused `gdn_out_norm_a8` + Native `block=16` Support, CUDA `13.5.79`, 2× RTX 3090 strictly capped at `250.00 W/card`, NVLink `NV4`):**
+> - 🏆 **Zero Quality Loss (`152 / 164` HumanEval-164 C=1 & C=8 · `92.7%` · `153/164` per-kernel parity · Uncensored / Code / Math PASS):** Verified live on `:8020` using the exact read-only NVIDIA ModelOpt QAD + Pi-adapter + surgical SVD abliteration weights (`Qwen4-35B-A3B-NVIDIA-QAD-SM86-pi-unc`) and Wave-7 on-policy DFlash-2 drafter (`qwen4-dflash2-dari-d10-w7-onpolicy`).
+> - 🏆 **DeepSeek-Style 5-Pillar Live OpenAI HTTP Benchmark (`scripts/bench_5pillar.py`, completely diverse cold prompts, `cached=0`, `512` out, 3 rounds):**
+>   - **C1 Single-Stream:** **Code** **`559.9 tok/s`** (**+9.9%** vs v2.0, peak **`667.6`**, TTFT `20.9 ms`) · **Structured (JSON)** **`498.6 tok/s`** (**+4.1%**, peak **`708.8`**, TTFT `22.3 ms`) · **Prose** **`320.3 tok/s`** (**+4.8%**, peak **`380.3`**, TTFT `21.9 ms`) · `qwengine-bench coding-turn1`: **`1,097.3 tok/s`** (`coding-turn2`: **`795.0 tok/s`**, **+13.4%**)
+>   - **Cold Prefill (`cached=0`, `250 W/card`):** Engine `pp4096`: **`14,948–15,012 tok/s`** (peak **`15.7K`**) · `pp8192`: **`14,449 tok/s`** · `pp16384`: **`13,965 tok/s`** · Live HTTP **16K** **`13,825.3 tok/s`** (`1.108 s`, **+3.5%**) · **32K** **`13,335.9 tok/s`** (`2.302 s`)
+>   - **Cold Concurrency (`Barrier(N)`):** **C4-Code** `989.7` (peak `1,167.0`) · **C8-Code** **`1,477.4`** (peak `1,546.5`) · **C16-Code** `2,274.4` (peak `2,316.7`) · **C32-Code** **`3,251.8 tok/s`** (**+5.0%**, peak **`3,334.4`**) · **C32-Structured** **`3,136.0 tok/s`** (**+2.8%**, peak **`3,235.7`**) · **C32-Prose** `2,050.8` (peak `2,116.6`) · **C32-Mixed** `2,224.1`
 > - 🏆 **1-to-1 Head-to-Head vs Prior Optimized vLLM `D11` (`qwen4-fast-screen.py`, identical prompts, weights, drafter & `250.00 W/card` cap):**
->   - **`SWARM_C1`:** `484.7` → **`899.1 tok/s`** (peak **`918.0`**, **+85.5% / 1.86×**)
->   - **`SWARM_C4`:** `1,102.0` → **`1,329.7 tok/s`** (peak **`1,531.3`**, **+20.7%**)
->   - **`SWARM_C8`:** `1,628.0` → **`1,904.8 tok/s`** (peak **`2,041.5`**, **+17.0%**)
->   - **`SWARM_C16`:** `2,563.0` → **`3,157.3 tok/s`** (peak **`3,238.6`**, **+23.2%**)
->   - **`SWARM_C32`:** `3,002.5` → **`4,195.1 tok/s`** (peak **`4,310.3`**, **+39.7% / 1.40×**)
-> - 🏆 **5-Pillar Live OpenAI HTTP Benchmark (`scripts/bench_5pillar.py`, completely diverse cold prompts, `cached=0`, `512` out, 3 rounds):**
->   - **C1 Single-Stream:** **Code** `509.4 tok/s` (peak **`662.3`**, TTFT `21.9 ms`) · **Structured (JSON)** `479.1 tok/s` (peak **`631.0`**, TTFT `23.2 ms`) · **Prose** `305.7 tok/s` (peak `315.1`, TTFT `21.7 ms`) · `qwengine-bench coding-turn1`: **`1,042–1,071 tok/s`** (peak `1,108`)
->   - **Cold Prefill (`cached=0`, odd-chunk `SP-GR` aligned):** **4K** **`13,871.4 tok/s`** (`0.274 s`) · **8K** **`13,939.2 tok/s`** (`0.548 s`) · **16K** **`13,356.6 tok/s`** (`1.147 s`) · **32K** **`13,323.7 tok/s`** (`2.304 s`) · Engine `pp4096`: **`14,401–14,804 tok/s`**
->   - **Cold Concurrency (`Barrier(N)`):** **C4-Code** `1,082.8` (peak `1,220.8`) · **C8-Code** `1,427.5` (peak `1,518.6`) · **C16-Code** `2,388.9` (peak `2,467.1`) · **C32-Code** **`3,096.0`** (peak **`3,283.7`**) · **C32-Structured** **`3,051.9`** (peak **`3,165.3`**) · **C32-Prose** `2,051.3` · **C32-Mixed** `2,276.1` (peak `2,340.6`)
+>   - **C1:** `484.7` → **`937.1 tok/s`** (peak **`1,019.9`**, **+93.3% / 1.93×**)
+>   - **C4:** `1,102.0` → **`1,327.5 tok/s`** (peak **`1,455.0`**, **+20.5%**)
+>   - **C8:** `1,628.0` → **`1,999.3 tok/s`** (peak **`2,151.8`**, **+22.8%**)
+>   - **C16:** `2,563.0` → **`3,194.5 tok/s`** (peak **`3,241.0`**, **+24.6%**)
+>   - **C32:** `3,002.5` → **`4,249.0 tok/s`** (peak **`4,267.4`**, **+41.5% / 1.42×**)
 > - ⚡ **Zero-Dependency Native Binary (`qwengine-serve`):** Loads full TP=2 weights + Hybrid DP=2 DFlash-2 (`0.60 GiB`) + dual-GPU CUDA graphs in **`~9.2 s`**, fits cleanly inside **`12.5 GiB / 24 GiB`** per RTX 3090 (`32` concurrent VMM slots, `19.07 GiB` HugePage mmap PLE table in host RAM, zero Python/PyTorch/vLLM runtime overhead).
 
-## Architecture & Key Engineering Highlights (`v2.0.0`)
+## Architecture & Key Engineering Highlights (`v2.1.0`)
 
 This is a **complete, self-contained, reproducible C++20/CUDA (`sm_86`) release** for serving `Qwen4-35B-A3B` (35B MoE / 3B active + 19.07 GiB PLE + 5-layer DFlash-2) across **2× NVIDIA RTX 3090 over NVLink (`NV4`)** at **250.00 W/card**.
 

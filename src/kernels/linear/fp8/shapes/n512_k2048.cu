@@ -18,28 +18,38 @@ using C8   = Fp8SimtSchedule<1, 2, 16, 8, 1, Fp8SimtActivationAccess::TokenPacke
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 4>;
 using Tile16 = Fp8A16KSplitSchedule<8, 16, 2>;
 
+template <bool Int8 = false, bool H64 = false>
 void launch_tile(const Fp8Call& call) {
-    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv>(call);
-    if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2>(call);
-    if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4>(call);
-    if (call.tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8>(call);
-    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16>(call);
+    if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8, H64>(call);
+    if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2, false, Int8, H64>(call);
+    if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4, false, Int8, H64>(call);
+    if (call.tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8, false, Int8, H64>(call);
+    if constexpr (!H64) {
+        return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8>(call);
+    }
+    return launch_fp8_simt<Geometry, kKind, 8, C8, false, Int8, H64>(call);
 }
 
+template <bool Int8 = false>
 void launch_a16(const Fp8Call& call) {
-    launch_fp8_a16_narrow<Geometry, kKind, launch_tile>(call);
+    launch_fp8_a16_narrow<Geometry, kKind, launch_tile<Int8, false>, Int8>(call);
 }
 } // namespace
 
 const Fp8ShapeEntry kFp8N512K2048{
-    512, 2048, kKind, launch_a16,
+    512, 2048, kKind, launch_a16<false>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
-    256, nullptr, nullptr, kFp8AutoNeverA8, nullptr, nullptr,
+    256,
+    launch_a16<true>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8DefaultSchedule, Fp8MmaMode::Int8Block64>,
+    48,
+    launch_tile<true, true>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 32, Fp8A8GrDown32x64K128S3, Fp8MmaMode::Int8Token>,
     // Batched verify steps (the context kv_proj of B x W rows): at 17..32 rows a 4-CTA cluster
     // K-split, 128 CTAs instead of 16 32 x 32 GEMM tiles. In-model (CUPTI) at 32 rows: 5.6 us vs
     // 17.6-17.9 us; at 9..16 rows the 32-CTA K-split stays (6.1-6.4 us vs 9.3 us clustered).
-    launch_fp8_a16_batched<launch_a16, launch_a16,
+    launch_fp8_a16_batched<launch_a16<false>, launch_a16<false>,
                            launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
                            launch_fp8_ksplit<Geometry, kKind, 32, Fp8A16KSplitBatched<8, 32, 1, 4>>,
-                           launch_a16>};
+                           launch_a16<false>>};
 } // namespace qwengine::kernels::detail

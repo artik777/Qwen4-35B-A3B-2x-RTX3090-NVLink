@@ -234,6 +234,12 @@ void gdn_out_norm(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_
                   const float* w, __nv_bfloat16* out, std::int32_t tokens, cudaStream_t stream,
                   bool apply_h64 = false);
 
+// Fused gdn_out_norm + in-register H64 + per-token INT8 A8 quantize (eliminates ws.normed BF16
+// HBM write/read round-trip + separate int8_a8_quantize_h64_token_kernel<4096, 256> launch).
+void gdn_out_norm_a8(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int32_t z_ld,
+                     const float* w, std::uint8_t* a8_codes, float* a8_scales, std::int32_t tokens,
+                     cudaStream_t stream);
+
 // ---------------------------------------------------------------------------------------------
 // Batched (multi-sequence) decode/verify; see kernels/common/batch.h. B sequences x W rows
 // (1 <= W <= kMaxBatchWidth), row r = b*W + j; qkvz, ab, g, beta, conv_out and core use the row

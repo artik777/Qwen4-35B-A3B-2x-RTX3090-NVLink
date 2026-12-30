@@ -115,7 +115,9 @@ public:
     // immediately so minor page faults / DRAM gathers overlap with CUDA graph launch + Layer 0.
     // Call gather_tokens_finish() to help finish any remaining rows and wait for completion.
     void gather_tokens_begin(const std::int32_t* tokens, int T, const NgramHistory& history,
-                             std::uint8_t* staging);
+                             std::uint8_t* staging,
+                             volatile std::uint32_t* ready_flag = nullptr,
+                             std::uint32_t ready_seq            = 0);
     void gather_tokens_finish();
     static constexpr int max_async_tokens() noexcept { return kAsyncTokensMaxT; }
 
@@ -123,12 +125,16 @@ public:
     // hashes tokens[t] after histories[t]. Same staging layout [T][16][row_bytes()]; finish with
     // gather_tokens_finish().
     void gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
-                           std::uint8_t* staging);
+                           std::uint8_t* staging,
+                           volatile std::uint32_t* ready_flag = nullptr,
+                           std::uint32_t ready_seq            = 0);
     // Batched verify (B * W <= 32 rows, one async gather): rows b*W .. b*W+W-1 are sequence b's tokens
     // tokens[b*W ..] hashed in order after histories[b], as gather_tokens_begin hashes one
     // sequence's W tokens. Same staging layout; finish with gather_tokens_finish().
     void gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories, int B,
-                           std::uint8_t* staging);
+                           std::uint8_t* staging,
+                           volatile std::uint32_t* ready_flag = nullptr,
+                           std::uint32_t ready_seq            = 0);
 
 private:
     struct MappedFile {
@@ -156,7 +162,8 @@ private:
     void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
                         std::size_t chunk) noexcept;
     // Hands async_ids_[0, n) to the worker pool (the caller waited for stragglers).
-    void dispatch_async(std::uint8_t* staging, std::size_t n);
+    void dispatch_async(std::uint8_t* staging, std::size_t n,
+                        volatile std::uint32_t* ready_flag, std::uint32_t ready_seq);
 
     PleParams params_{};
     bool int4_                  = false;
@@ -184,6 +191,8 @@ private:
     std::uint8_t* job_staging_            = nullptr;
     std::size_t job_total_                = 0;
     std::size_t job_chunk_                = 64;
+    volatile std::uint32_t* job_ready_flag_ = nullptr;
+    std::uint32_t job_ready_seq_          = 0;
     std::atomic<std::size_t> job_advise_next_{0};
     std::atomic<std::size_t> job_next_{0};
     std::atomic<std::size_t> job_done_{0};

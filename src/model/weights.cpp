@@ -1279,9 +1279,31 @@ void ModelWeights::build_draft_head(const std::vector<std::int32_t>& vocab, cuda
     CUDA_CHECK(cudaMemcpyAsync(d_voc, vocab.data(), std::size_t(rows) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
     const auto& lh = lm_head_full();
-    gather_fp8_rows(lh.codes, lh.scales, d_voc, rows, kHidden, codes, scales, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    draft_head_  = {codes, scales, nullptr, rows, kHidden};
+    const bool df_int8_cfg = [] {
+        if (const char* d = std::getenv("QWENGINE_DFLASH_INT8"); d != nullptr && *d != '\0') {
+            return std::atoi(d) == 1;
+        }
+        const char* dense = std::getenv("QWENGINE_DENSE_INT8");
+        return dense != nullptr && std::atoi(dense) != 0;
+    }();
+    const bool df_h64_cfg = [] {
+        const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool use_int8 = df_int8_cfg && df_h64_cfg && !lh.is_int8 &&
+                          (rows == 8192 || rows == 16384 || rows == 32768 || rows == 49152);
+    if (use_int8) {
+        DeviceBuffer tmp_bf16(std::uint64_t(rows) * std::uint64_t(kHidden) * sizeof(__nv_bfloat16));
+        auto* d_bf16 = static_cast<__nv_bfloat16*>(tmp_bf16.p);
+        gather_fp8_rows_to_bf16(lh.codes, lh.scales, d_voc, rows, kHidden, d_bf16, stream);
+        kernels::quantize_bf16_to_int8_h64_row(d_bf16, rows, kHidden, codes, scales, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        draft_head_ = {codes, scales, nullptr, rows, kHidden, true, true};
+    } else {
+        gather_fp8_rows(lh.codes, lh.scales, d_voc, rows, kHidden, codes, scales, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        draft_head_ = {codes, scales, nullptr, rows, kHidden};
+    }
     draft_vocab_ = d_voc;
 }
 

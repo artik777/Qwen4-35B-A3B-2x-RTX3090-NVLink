@@ -66,16 +66,16 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
     const LinearShape df_fp8[] = {
         {2048, 10240, LinearEpilogue::StoreBf16, df_ctx},
         {512, 2048, LinearEpilogue::StoreBf16, df_ctx},
-        {2560, 2048, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
-        {12288, 2048, LinearEpilogue::SwiGlu, kernels::kDflashBlockSize},
-        {2048, 6144, LinearEpilogue::StoreBf16, kernels::kDflashBlockSize},
+        {2560, 2048, LinearEpilogue::StoreBf16, kernels::kDflashMaxBlockSize},
+        {12288, 2048, LinearEpilogue::SwiGlu, kernels::kDflashMaxBlockSize},
+        {2048, 6144, LinearEpilogue::StoreBf16, kernels::kDflashMaxBlockSize},
     };
     for (const auto& s : df_fp8) {
       best = std::max(best, kernels::linear_fp8_workspace_bytes(s.n, s.k, s.rows));
       if (o.dense_bf16) best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
     }
     best = std::max(best, kernels::linear_bf16_workspace_bytes(
-                              256, 2048, LinearEpilogue::StoreF32, kernels::kDflashDraftSlots));
+                              256, 2048, LinearEpilogue::StoreF32, kernels::kDflashMaxDraftSlots));
   }
   if (o.has_dmtp) {
     const LinearShape dm_fp8[] = {
@@ -104,10 +104,11 @@ std::size_t linear_ws_bytes(const WorkspaceOptions& o) {
       best = std::max(best, kernels::linear_bf16_workspace_bytes(s.n, s.k, s.ep, s.rows));
     }
   }
-  // Reserve 2 x 2 MiB disjoint tail slices for aux_stream / bg_stream (slice_linear_ws)
-  // so main-stream linear_bf16 retains its full >= 32 MiB cuBLASLt workspace for 17 <= T <= 64.
+  // Reserve disjoint tail slices for aux_stream (2 MiB for T<=64, 32 MiB for T>64) and
+  // bg_stream (6 MiB at ALL T so concurrent DFlash2 context fc [2048,10240] INT8-H64 never
+  // aliases main-stream linear_ws during C32 batched verify).
   if (T > 64) best += (std::size_t(32) << 20);
-  return best ? (align_up(best) + (std::size_t(4) << 20)) : 0;
+  return best ? (align_up(best) + (std::size_t(8) << 20)) : 0;
 }
 
 Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* total) {
@@ -246,7 +247,7 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_ctx_kv_rows = static_cast<int32_t>(df_ctx_kv_rows);
     w.dflash_ctx_kv = c.take<__nv_bfloat16>(df_ctx_kv_rows * 2 * kernels::kDflashKvDim);
     constexpr std::size_t B = kernels::kDflashMaxBlockSize;
-    constexpr std::size_t S = kernels::kDflashDraftSlots;
+    constexpr std::size_t S = kernels::kDflashMaxDraftSlots;
     w.dflash_x = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_n = c.take<__nv_bfloat16>(B * kernels::kDflashHidden);
     w.dflash_conv_proj = c.take<__nv_bfloat16>(B * 512);
@@ -261,8 +262,8 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_mlp_h = c.take<__nv_bfloat16>(B * 6144);
     w.dflash_attn_ws =
         static_cast<float*>(c.bytes(kernels::dflash_attn_workspace_bytes(kernels::kDflashMaxBlockSize)));
-    w.dflash_topk_ws =
-        static_cast<unsigned long long*>(c.bytes(kernels::dflash_topk_workspace_bytes()));
+    w.dflash_topk_ws = static_cast<unsigned long long*>(
+        c.bytes(kernels::dflash_topk_workspace_bytes(kernels::kDflashMaxDraftSlots)));
     w.dflash_topk_vals = c.take<float>(S * kernels::kDflashSelectorTopK);
     w.dflash_topk_ids = c.take<int32_t>(S * kernels::kDflashSelectorTopK);
     w.dflash_g = c.take<float>(S * kernels::kDflashSelectorRank);
@@ -338,7 +339,7 @@ void WorkspaceBuffer::initialize(const Workspace& w, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(w.r, 0, std::size_t(w.options.max_tokens) *
                             dims::kGrLowRankPadded * sizeof(__nv_bfloat16), stream));
   // gr_down_ksplit's tile counters (the first 256 bytes) must start at zero.
-  if (w.gr_down_ws != nullptr) CUDA_CHECK(cudaMemsetAsync(w.gr_down_ws, 0, 256, stream));
+  if (w.gr_down_ws != nullptr) CUDA_CHECK(cudaMemsetAsync(w.gr_down_ws, 0, kernels::kGrDownKsCounterBytes, stream));
   if (w.moe_decode.router_done != nullptr) CUDA_CHECK(cudaMemsetAsync(w.moe_decode.router_done, 0, sizeof(uint32_t), stream));
 }
 

@@ -2158,7 +2158,8 @@ __global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_quad_sparse_k8v
     const int g        = lane >> 2;
     const int c        = lane & 3;
     const int kv_head  = static_cast<int>(blockIdx.y);
-    const int t0       = static_cast<int>(blockIdx.x) * 4;
+    const int cta_x    = static_cast<int>(gridDim.x - 1 - blockIdx.x);
+    const int t0       = cta_x * 4;
 
     if (thread < 4) {
         const int tk = t0 + thread;
@@ -2196,6 +2197,7 @@ __global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_quad_sparse_k8v
     if (thread < 9) {
         sstate[thread] = (thread >= 5) ? -QuadSparseSharedLayout::kSelCache : 0;
     }
+    if (thread < 2) su_cur[thread] = 1.0f;
     __syncthreads();
 
     float o[8][4]    = {};
@@ -2597,12 +2599,14 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             const int32_t* positions, const int32_t* selected, const int32_t* counts,
             int32_t tokens, int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
             cudaStream_t stream, int32_t first_pos, bool apply_h64,
-            const int32_t* tree_pos0_dev, const uint16_t* tree_anc) {
+            const int32_t* tree_pos0_dev, const uint16_t* tree_anc,
+            cudaEvent_t sparse_ready) {
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
     const dim3 grid(static_cast<unsigned>(tokens), qsa::kKvHeads, static_cast<unsigned>(splits));
     constexpr int kAttnSmem =
         Format == QsaKvFormat::K8V8 ? SharedLayoutK8V8::bytes : SharedLayout::bytes;
     if (splits > 1) {
+        if (sparse_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, sparse_ready, 0));
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true>, grid, dim3(kThreads),
                               kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
                               splits, part_o, part_ml, out, false, tree_pos0_dev, tree_anc));
@@ -2628,7 +2632,11 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                 }
             }
             const int32_t rem = tokens - offset;
-            if (rem <= 0) return;
+            if (rem <= 0) {
+                if (sparse_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, sparse_ready, 0));
+                return;
+            }
+            if (sparse_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, sparse_ready, 0));
             const __nv_bfloat16* q_rem =
                 q + static_cast<std::int64_t>(offset) * qsa::kHeads * kD;
             const __nv_bfloat16* qkv_rem = qkv + static_cast<std::int64_t>(offset) * qsa::kQkvLd;
@@ -2662,6 +2670,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                                   static_cast<const std::uint16_t*>(nullptr)));
             return;
         }
+        if (sparse_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, sparse_ready, 0));
         if (tokens >= 2) {
             const dim3 pair_grid(static_cast<unsigned>((tokens + 1) / 2), qsa::kKvHeads, 1u);
             qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
@@ -2674,6 +2683,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                                   tree_pos0_dev, tree_anc));
         }
     } else {
+        if (sparse_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, sparse_ready, 0));
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
                               kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
                               1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out, apply_h64,
@@ -2737,7 +2747,8 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream, int32_t first_pos, bool apply_h64,
-                   const int32_t* tree_pos0_dev, const uint16_t* tree_anc) {
+                   const int32_t* tree_pos0_dev, const uint16_t* tree_anc,
+                   cudaEvent_t sparse_ready) {
     if (tokens <= 0) return;
     int cur_dev = 0; (void)cudaGetDevice(&cur_dev);
     std::call_once(g_attention_attributes_once[cur_dev & 15], [] {
@@ -2782,19 +2793,19 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
     if (cache.format == QsaKvFormat::K8V4) {
         launch<QsaKvFormat::K8V4>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream, first_pos, apply_h64,
-                                  tree_pos0_dev, tree_anc);
+                                  tree_pos0_dev, tree_anc, sparse_ready);
     } else if (cache.format == QsaKvFormat::K8V8) {
         launch<QsaKvFormat::K8V8>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream, first_pos, apply_h64,
-                                  tree_pos0_dev, tree_anc);
+                                  tree_pos0_dev, tree_anc, sparse_ready);
     } else if (cache.format == QsaKvFormat::K4V4) {
         launch<QsaKvFormat::K4V4>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream, first_pos, apply_h64,
-                                  tree_pos0_dev, tree_anc);
+                                  tree_pos0_dev, tree_anc, sparse_ready);
     } else {
         launch<QsaKvFormat::BF16>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream, first_pos, apply_h64,
-                                  tree_pos0_dev, tree_anc);
+                                  tree_pos0_dev, tree_anc, sparse_ready);
     }
 }
 

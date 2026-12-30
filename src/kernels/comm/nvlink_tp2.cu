@@ -1,4 +1,5 @@
 #include "kernels/comm/nvlink_tp2.h"
+#include "kernels/common/warp.cuh"
 #include "kernels/common/hadamard.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include <algorithm>
@@ -25,6 +26,12 @@ __device__ __forceinline__ void st_release_sys_u32(std::uint32_t* ptr, std::uint
 __device__ __forceinline__ std::uint32_t ld_acquire_sys_u32(const std::uint32_t* ptr) {
     std::uint32_t val;
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ std::uint32_t ld_relaxed_sys_u32(const std::uint32_t* ptr) {
+    std::uint32_t val;
+    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr));
     return val;
 }
 
@@ -63,7 +70,6 @@ __global__ void tp2_barrier_kernel(std::uint32_t* __restrict__ flags_self,
                                    const std::uint32_t* __restrict__ step_seq, int flag_idx) {
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, seq);
         while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
             __nanosleep(40);
@@ -155,7 +161,6 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
     const int d0   = tid * 8;
 
     if (do_barrier && tid == 0 && blockIdx.x == 0) {
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
@@ -165,19 +170,34 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
     float* xb         = X + static_cast<std::size_t>(t) * kWidth + d0;
     float4 x0_s[kStreams], x1_s[kStreams];
+    float4 n0_s[kStreams], n1_s[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        float* xp = xb + s * kH;
-        x0_s[s]   = *reinterpret_cast<float4*>(xp);
-        x1_s[s]   = *reinterpret_cast<float4*>(xp + 4);
+        float* xp       = xb + s * kH;
+        x0_s[s]         = *reinterpret_cast<float4*>(xp);
+        x1_s[s]         = *reinterpret_cast<float4*>(xp + 4);
+        const float* np = next_hc_norm + s * kH + d0;
+        n0_s[s]         = *reinterpret_cast<const float4*>(np);
+        n1_s[s]         = *reinterpret_cast<const float4*>(np + 4);
+    }
+    if (next_inject != nullptr && next_inj_out != nullptr) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+#pragma unroll
+            for (int r = 0; r < kStreams; ++r) {
+                const void* ip = next_inject + static_cast<std::size_t>(r) * kWidth + s * kH + d0;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(ip));
+            }
+        }
     }
 
     if (do_barrier) {
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
-            while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(40);
+            while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+                __nanosleep(16);
             }
+            (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
         __syncthreads();
     }
@@ -207,13 +227,15 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
         xv[s][7]      = fmaf(w, y[7], x1.w);
         *reinterpret_cast<float4*>(xp) = make_float4(xv[s][0], xv[s][1], xv[s][2], xv[s][3]);
         *reinterpret_cast<float4*>(xp + 4) = make_float4(xv[s][4], xv[s][5], xv[s][6], xv[s][7]);
-        float acc = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc = fmaf(xv[s][j], xv[s][j], acc);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-        if (lane == 0) s_sum[s][warp] = acc;
     }
+    float ss[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss[s] = fmaf(xv[s][j], xv[s][j], ss[s]);
+    }
+    const float ss_red = warp_sum4(ss[0], ss[1], ss[2], ss[3], lane);
+    if ((lane & 7) == 0) s_sum[lane >> 3][warp] = ss_red;
     __syncthreads();
 
     if (warp == 0 && lane < kStreams) {
@@ -229,9 +251,8 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
     float inj_acc[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        const float* np  = next_hc_norm + s * kH + d0;
-        const float4 n0  = *reinterpret_cast<const float4*>(np);
-        const float4 n1  = *reinterpret_cast<const float4*>(np + 4);
+        const float4 n0  = n0_s[s];
+        const float4 n1  = n1_s[s];
         const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
         __nv_bfloat16 bv[8];
 #pragma unroll
@@ -255,20 +276,15 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
     }
 
     if (next_inject != nullptr && next_inj_out != nullptr) {
-#pragma unroll
-        for (int r = 0; r < kStreams; ++r) {
-            float v = inj_acc[r];
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-            if (lane == 0) s_inj[r][warp] = v;
-        }
+        const float inj_red = warp_sum4(inj_acc[0], inj_acc[1], inj_acc[2], inj_acc[3], lane);
+        if ((lane & 7) == 0) s_inj[lane >> 3][warp] = inj_red;
         __syncthreads();
         if (warp == 0 && lane < kStreams) {
             float v = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) v += s_inj[lane][w];
-            // Block inject weight in Qwen4 GR: 2.0 * sigmoid(dot) (matches gr_norm_kernel).
-            next_inj_out[static_cast<std::size_t>(t) * 4 + lane] = 2.0f / (1.0f + expf(-v * 0.25f));
+            next_inj_out[static_cast<std::size_t>(t) * 4 + lane] =
+                2.0f / (1.0f + expf(-v * 0.25f));
         }
     }
 }
@@ -322,7 +338,6 @@ __global__ void tp2_scatter_logits_half_kernel(const float* __restrict__ src,
 __global__ void tp2_signal_only_kernel(std::uint32_t* __restrict__ flags_peer,
                                        const std::uint32_t* __restrict__ step_seq, int flag_idx) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 }
@@ -344,7 +359,6 @@ __global__ void tp2_bcast_send_kernel(const std::int32_t* __restrict__ src,
     for (int i = threadIdx.x; i < n_words; i += blockDim.x) peer_buf[i] = src[i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 }
@@ -704,7 +718,6 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
     const int ts  = t_off + b;
 
     if (do_barrier && tid == 0 && b == 0) {
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
@@ -775,7 +788,6 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
     const int ts   = t_off + b;
 
     if (do_barrier && tid == 0 && b == 0) {
-        __threadfence_system();
         st_release_sys_u32(flags_peer + flag_idx, *step_seq);
     }
 
@@ -826,13 +838,15 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
         xv[s][7]        = fmaf(w, y[7], x1.w);
         *reinterpret_cast<float4*>(xp)     = make_float4(xv[s][0], xv[s][1], xv[s][2], xv[s][3]);
         *reinterpret_cast<float4*>(xp + 4) = make_float4(xv[s][4], xv[s][5], xv[s][6], xv[s][7]);
-        float acc = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc = fmaf(xv[s][j], xv[s][j], acc);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-        if (lane == 0) s_sum[s][warp] = acc;
     }
+    float ss[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss[s] = fmaf(xv[s][j], xv[s][j], ss[s]);
+    }
+    const float ss_red = warp_sum4(ss[0], ss[1], ss[2], ss[3], lane);
+    if ((lane & 7) == 0) s_sum[lane >> 3][warp] = ss_red;
     __syncthreads();
 
     if (warp == 0 && lane < kStreams) {

@@ -45,7 +45,8 @@ inline constexpr std::int32_t kDflashTopkTiles       = 64;
 inline constexpr std::int32_t kDflashMaxSupplement   = 512;
 
 // Workspace bytes for split-K sliding-window attention partials (FP32 [B][16][32][132]).
-inline constexpr std::int32_t kDflashMaxBlockSize = 16;
+inline constexpr std::int32_t kDflashMaxBlockSize  = 16;
+inline constexpr std::int32_t kDflashMaxDraftSlots = kDflashMaxBlockSize - 1;
 
 [[nodiscard]] constexpr std::size_t dflash_attn_workspace_bytes(
     std::int32_t max_b = kDflashBlockSize) noexcept {
@@ -53,9 +54,10 @@ inline constexpr std::int32_t kDflashMaxBlockSize = 16;
            kDflashAttnSplitStride * sizeof(float);
 }
 
-// Workspace bytes for 2-stage top-16 extraction (uint64_t [7][64][16]).
-[[nodiscard]] constexpr std::size_t dflash_topk_workspace_bytes() noexcept {
-    return std::size_t(kDflashDraftSlots) * kDflashTopkTiles * kDflashSelectorTopK *
+// Workspace bytes for 2-stage top-16 extraction (uint64_t [max_s][64][16]).
+[[nodiscard]] constexpr std::size_t dflash_topk_workspace_bytes(
+    std::int32_t max_s = kDflashDraftSlots) noexcept {
+    return std::size_t(max_s) * kDflashTopkTiles * kDflashSelectorTopK *
            sizeof(unsigned long long);
 }
 

@@ -29,7 +29,7 @@ using C8   = Fp8SimtSchedule<2, 4, 8, 8, 1, Fp8SimtActivationAccess::TokenPacked
                              Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 4>;
 using Tile8  = Fp8A16KSplitSchedule<4, 8, 2, Fp8A16KSplitCache::Default,
                                     Fp8A16KSplitCache::EvictFirst,
-                                    Fp8A16KSplitActivationStage::ActiveOnly, 4>;
+                                    Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 using Tile16 = Fp8A16KSplitSchedule<8, 16, 1, Fp8A16KSplitCache::Default,
                                     Fp8A16KSplitCache::Streaming,
                                     Fp8A16KSplitActivationStage::ActiveOnly, 2>;

@@ -764,7 +764,8 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
 
   const auto t0 = std::chrono::steady_clock::now();
   if (host_ple) {
-    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host());
+    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host(),
+                                      vple_ready_host_, ple_seq);
     ple_guard.started = true;
   } else {
     rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_run) * W * io::kNgramHeads);
@@ -995,7 +996,8 @@ double BatchRunner::prefill_batch(std::span<const BatchPrefillEntry> entries, in
 
   const auto t0 = std::chrono::steady_clock::now();
   if (host_ple) {
-    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host());
+    rt_.ple_store().gather_seqs_begin(vin_host_->tokens, W, hist, B_run, rt_.ple_staging_host(),
+                                      vple_ready_host_, ple_seq);
     ple_guard.started = true;
   } else {
     rt_.ple_store().note_lookups(static_cast<std::uint64_t>(B_run) * W * io::kNgramHeads);

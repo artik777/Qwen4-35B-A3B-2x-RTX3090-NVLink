@@ -1,4 +1,6 @@
 #include "model/step_kernels.h"
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -728,11 +730,70 @@ void step_greedy_draft_advance(const float* logits, int32_t vocab, const int32_t
   CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void gather_fp8_rows_to_bf16_kernel(const uint8_t* __restrict__ src_codes,
+                                               const __nv_bfloat16* __restrict__ src_scales,
+                                               const int32_t* __restrict__ vocab, int32_t k,
+                                               __nv_bfloat16* __restrict__ dst_bf16) {
+  const int32_t row = int32_t(blockIdx.x);
+  const int32_t src = vocab[row];
+  const float scale = __bfloat162float(src_scales[src]);
+  const uint8_t* srow = src_codes + int64_t(src) * k;
+  __nv_bfloat16* drow = dst_bf16 + int64_t(row) * k;
+  for (int32_t c = int32_t(threadIdx.x); c < k; c += int32_t(blockDim.x)) {
+    const __half h = __half(__nv_cvt_fp8_to_halfraw(srow[c], __NV_E4M3));
+    drow[c]        = __float2bfloat16(__half2float(h) * scale);
+  }
+}
+
 void gather_fp8_rows(const uint8_t* src_codes, const __nv_bfloat16* src_scales, const int32_t* vocab,
                      int32_t rows, int32_t k, uint8_t* dst_codes, __nv_bfloat16* dst_scales,
                      cudaStream_t s) {
   if (k % 16 != 0) throw std::invalid_argument("gather_fp8_rows: k must be a multiple of 16");
   gather_rows_kernel<<<rows, 128, 0, s>>>(src_codes, src_scales, vocab, k, dst_codes, dst_scales);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_fp8_rows_to_bf16(const uint8_t* src_codes, const __nv_bfloat16* src_scales,
+                             const int32_t* vocab, int32_t rows, int32_t k, __nv_bfloat16* dst_bf16,
+                             cudaStream_t s) {
+  if (k % 16 != 0) throw std::invalid_argument("gather_fp8_rows_to_bf16: k must be a multiple of 16");
+  gather_fp8_rows_to_bf16_kernel<<<rows, 256, 0, s>>>(src_codes, src_scales, vocab, k, dst_bf16);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(256)
+shared_gate_dot_k2048_kernel(const __nv_bfloat16* __restrict__ x,
+                             const __nv_bfloat16* __restrict__ w_row, int32_t T,
+                             float* __restrict__ out) {
+  const int32_t t = int32_t(blockIdx.x) * 8 + int32_t(threadIdx.x >> 5);
+  const int32_t lane = int32_t(threadIdx.x) & 31;
+  if (t >= T) return;
+  const uint4* xp = reinterpret_cast<const uint4*>(x + int64_t(t) * dims::kHidden);
+  const uint4* wp = reinterpret_cast<const uint4*>(w_row);
+  float acc = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int idx = lane + i * 32;
+    const uint4 xv = xp[idx];
+    const uint4 wv = __ldg(wp + idx);
+    const std::uint32_t xa[4] = {xv.x, xv.y, xv.z, xv.w};
+    const std::uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xa[j]));
+      const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[j]));
+      acc = fmaf(xf.x, wf.x, acc);
+      acc = fmaf(xf.y, wf.y, acc);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  if (lane == 0) out[t] = acc;
+}
+
+void step_shared_gate_dot_k2048(const __nv_bfloat16* x, const __nv_bfloat16* w_row, int32_t T,
+                                float* out, cudaStream_t s) {
+  shared_gate_dot_k2048_kernel<<<(T + 7) / 8, 256, 0, s>>>(x, w_row, T, out);
   CUDA_CHECK(cudaGetLastError());
 }
 
