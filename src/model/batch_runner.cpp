@@ -517,8 +517,9 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
   } else {
     enqueue_drafting(bio, B, W, batched_draft_, s);
   }
-  step_batch_draft_confidence(dists_local_, k::kDflashDraftSlots, vout_dev_, B, s);
-  step_batch_scatter_dists(dists_local_, k::kDflashDraftSlots, vin_dev_, B, s);
+  const int32_t drafted = std::clamp(W - 1, 1, k::kDflashDraftSlots);
+  step_batch_draft_confidence(dists_local_, drafted, vout_dev_, B, s);
+  step_batch_scatter_dists(dists_local_, drafted, vin_dev_, B, s);
   fwd.join_background(s);
   step_copy(vout_mapped_, vout_dev_, sizeof(BatchVerifyOutDev), s);
 }
@@ -620,10 +621,11 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
     };
     if (W >= 1) {
       warm_one(W);
-      if (B >= 17 && W >= 6) {
+      if (B >= 16 && W >= 6) {
         warm_one(4);
         warm_one(3);
-      } else if (B == 16 && W >= 6) {
+      } else if (B == 8 && W >= 6) {
+        warm_one(6);
         warm_one(4);
       }
     }
@@ -672,9 +674,12 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
   ta.B = B;
   ta.W = W;
   bool all_greedy = true;
+  struct DirtySupp { int32_t b; std::size_t bytes; };
+  DirtySupp dirty_supps[kBatchMaxRows];
+  int32_t dirty_supp_n = 0;
   for (int32_t b = 0; b < B; ++b) {
     const BatchVerifyEntry& e = entries[std::size_t(b)];
-    rt_.bind_slot(e.slot);
+    rt_.bind_slot_local(e.slot);
     const int32_t p0 = rt_.position();
     if (p0 + W + 1 > rt_.options().max_context) {
       throw std::length_error("batched verify exceeds the context capacity");
@@ -713,11 +718,15 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
       stage[0]       = int32_t(supp.size());
       std::copy(supp.begin(), supp.end(), stage + 4);
       const std::size_t bytes = align_up16(sizeof(int32_t) * (4 + supp.size()));
-      step_copy(supp_dev_ + std::size_t(b) * kSuppStride,
-                supp_mapped_ + std::size_t(b) * kSuppStride, bytes, s);
+      dirty_supps[dirty_supp_n++] = {b, bytes};
       up.assign(supp.begin(), supp.end());
       supp_valid_[std::size_t(b)] = true;
     }
+  }
+  for (int32_t i = 0; i < dirty_supp_n; ++i) {
+    const int32_t db = dirty_supps[i].b;
+    step_copy(supp_dev_ + std::size_t(db) * kSuppStride,
+              supp_mapped_ + std::size_t(db) * kSuppStride, dirty_supps[i].bytes, s);
   }
   static const bool pad_env = [] {
     const char* v = std::getenv("QWENGINE_PAD_BATCH_GRAPHS");
@@ -851,21 +860,22 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
       }
     }
   }
+  const int32_t drafted = std::clamp(W - 1, 1, S);
   for (int32_t b = 0; b < B; ++b) {
     const BatchVerifyEntry& e = entries[std::size_t(b)];
     const StepOutDev& o       = vout_host_->out[b];
     StepResult& r             = res.results[b];
-    r.mtp_count = S;
-    std::memcpy(r.mtp_drafts, o.mtp_drafts, sizeof(int32_t) * S);
-    std::memcpy(r.mtp_conf, o.draft_conf, sizeof(float) * S);
-    std::memcpy(r.mtp_conf_expected, o.draft_conf_expected, sizeof(float) * S);
+    r.mtp_count = drafted;
+    std::memcpy(r.mtp_drafts, o.mtp_drafts, sizeof(int32_t) * std::size_t(drafted));
+    std::memcpy(r.mtp_conf, o.draft_conf, sizeof(float) * std::size_t(drafted));
+    std::memcpy(r.mtp_conf_expected, o.draft_conf_expected, sizeof(float) * std::size_t(drafted));
     r.seconds = secs;
     int32_t processed[kStepMaxTokens];
     processed[0] = e.anchor;
     for (int32_t j = 0; j < r.accepted; ++j) processed[j + 1] = r.licensed[j];
-    rt_.bind_slot(e.slot);
+    rt_.bind_slot_local(e.slot);
     rt_.commit(std::span<const int32_t>(processed, std::size_t(r.accepted + 1)));
-    steps_.set_last_drafts(e.slot, std::span<const int32_t>(r.mtp_drafts, std::size_t(S)));
+    steps_.set_last_drafts(e.slot, std::span<const int32_t>(r.mtp_drafts, std::size_t(drafted)));
   }
   return res;
 }

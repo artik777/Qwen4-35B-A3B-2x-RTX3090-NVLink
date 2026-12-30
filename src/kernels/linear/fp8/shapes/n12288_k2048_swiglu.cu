@@ -39,5 +39,16 @@ const Fp8ShapeEntry kFp8N12288K2048SwiGlu{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8DefaultSchedule, Fp8MmaMode::Int8Block64>,
     48,
     launch_fp8_a16_chunks<4, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 48, Fp8A8Tile64x128K64S3, Fp8MmaMode::Int8Token>};
+    [](const Fp8Call& call) {
+        if (call.tokens <= 48) {
+            launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 48, Fp8A8Tile64x128K64S3,
+                          Fp8MmaMode::Int8Token>(call);
+        } else if (call.tokens <= 64) {
+            launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 0, Fp8A8Tile64x128K64S3,
+                          Fp8MmaMode::Int8Token>(call);
+        } else {
+            launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 0, Fp8A8Tile128x128K64S3,
+                          Fp8MmaMode::Int8Token>(call);
+        }
+    }};
 } // namespace qwengine::kernels::detail

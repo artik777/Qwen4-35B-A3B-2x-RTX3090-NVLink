@@ -580,8 +580,14 @@ ModelRuntime::~ModelRuntime() {
 }
 
 void ModelRuntime::bind_slot(int32_t slot) {
+    if (slot == active_slot_) return;
+    bind_slot_local(slot);
+    if (tp2_worker_) tp2_worker_->bind_slot(slot);
+}
+
+void ModelRuntime::bind_slot_local(int32_t slot) {
     if (slot < 0 || slot >= slot_count()) {
-        throw std::out_of_range("ModelRuntime::bind_slot: slot out of range");
+        throw std::out_of_range("ModelRuntime::bind_slot_local: slot out of range");
     }
     if (slot == active_slot_) return;
     // Save active slot scalars and DFlash2 supplement.
@@ -604,7 +610,6 @@ void ModelRuntime::bind_slot(int32_t slot) {
     SequenceSlot& dst         = slots_[static_cast<std::size_t>(active_slot_)];
     state_                    = dst.state.get();
     forward_->set_state(*state_);
-    if (tp2_worker_) tp2_worker_->bind_slot(slot);
     history_                  = dst.history;
     position_                 = dst.position;
     rope_delta_               = dst.rope_delta;

@@ -70,7 +70,7 @@ const Fp8ShapeEntry kFp8N512K2048SwiGlu{
     256,
     launch_a16_shared_up<true>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Block64>,
-    256,
+    48,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GroupedSchedule, Fp8MmaMode::Int8Token>,
     // Batched steps: 9..32 rows split K over a 4-CTA cluster (16 rows 8.4 -> 3.4 us, 32 rows

@@ -562,8 +562,10 @@ __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int3
 
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
   if (bytes % 16 != 0) throw std::invalid_argument("step_copy: size must be a multiple of 16");
-  CUDA_CHECK(kernels::pdl_launch(copy16_kernel, dim3(1), dim3(32), 0, s, static_cast<int4*>(dst),
-                                 static_cast<const int4*>(src), int(bytes / 16)));
+  const int n = int(bytes / 16);
+  const unsigned threads = (n <= 32) ? 32u : 256u;
+  CUDA_CHECK(kernels::pdl_launch(copy16_kernel, dim3(1), dim3(threads), 0, s, static_cast<int4*>(dst),
+                                 static_cast<const int4*>(src), n));
 }
 
 void step_finish_single(const StepInDev* in, StepOutDev* out, cudaStream_t s) {

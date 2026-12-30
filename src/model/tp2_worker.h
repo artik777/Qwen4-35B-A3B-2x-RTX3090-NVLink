@@ -284,7 +284,10 @@ private:
     BatchVerifyInDev* bvin_dev_     = nullptr;
     int32_t* bcommitted_r1_         = nullptr;
     const void* captured_bin_host_  = nullptr;
-    const void* captured_bvin_host_ = nullptr;
+    const void* captured_bvin_host_          = nullptr;
+    const BatchVerifyInDev* cached_bvin_dev_ = nullptr;
+    const void* cached_vple_ready_host_      = nullptr;
+    const uint32_t* cached_vple_ready_dev_   = nullptr;
     std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kBatchMaxRows + 1>, 2>
         batch_step_graphs_{};
     std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>,

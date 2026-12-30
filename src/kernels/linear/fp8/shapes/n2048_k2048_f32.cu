@@ -73,7 +73,7 @@ const Fp8ShapeEntry kFp8N2048K2048F32{
     256,
     launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, true>,
     launch_a8_2048<Fp8MmaMode::Int8Block64>,
-    256,
+    48,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
     launch_a8_2048<Fp8MmaMode::Int8Token>,
     // Batched steps: 128 row tiles leave this one-wave K-split latency-bound (16 groups of K in

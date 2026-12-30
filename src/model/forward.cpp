@@ -371,7 +371,7 @@ bool Forward::lm_head_q4_active(int32_t rows) const noexcept {
                             (ctx_.weights->lm_head_q4().q != nullptr);
     return enabled && !ctx_.dense_bf16 && has_screen &&
            ctx_.ws->head4_xpack != nullptr &&
-           rows >= 1 && rows < 64;
+           rows >= 1 && rows <= 64;
 }
 
 void Forward::lm_head_local_head4r(const __nv_bfloat16* mix, int32_t rows,
@@ -394,13 +394,16 @@ void Forward::lm_head(const __nv_bfloat16* mix, int32_t rows, float* logits, cud
                       bool batched) {
     if (rows > ctx_.ws->options.logit_rows) throw std::invalid_argument("lm_head: too many rows");
     const BatchedDenseScope batched_scope(batched_dense_, batched);
+    const Fp8Weight& lh = (rows >= 64 && ctx_.weights->lm_head_int8().codes != nullptr)
+                              ? ctx_.weights->lm_head_int8()
+                              : ctx_.weights->lm_head();
     if (ctx_.tp2 != nullptr) {
-        dense(mix, rows, ctx_.weights->lm_head(), k::linear_store_f32(ctx_.ws->logits_half), s);
+        dense(mix, rows, lh, k::linear_store_f32(ctx_.ws->logits_half), s);
         float* full_dst = ctx_.tp2_full_logits_r0 ? ctx_.tp2_full_logits_r0 : logits;
         k::tp2_gather_logits_half(*ctx_.tp2, /*flag_idx=*/80, rows, dims::kLocalVocab, dims::kVocab,
                                   ctx_.ws->logits_half, full_dst, s);
     } else {
-        dense(mix, rows, ctx_.weights->lm_head(), k::linear_store_f32(logits), s);
+        dense(mix, rows, lh, k::linear_store_f32(logits), s);
     }
 }
 
@@ -813,7 +816,14 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         const char* v = std::getenv("QWENGINE_MOE_PREFILL_MIN_T");
         return v ? std::atoi(v) : (k::kMoeGroupedMaxTokens + 1);
     }();
-    if (io.pass == Pass::Prefill || T >= moe_prefill_min_t) {
+    static const int32_t moe_batch_prefill_min_t = [] {
+        const char* v = std::getenv("QWENGINE_MOE_BATCH_PREFILL_MIN_T");
+        return v ? std::atoi(v) : 48;
+    }();
+    const int32_t eff_moe_prefill_min_t =
+        (io.batch != nullptr) ? std::min(moe_prefill_min_t, moe_batch_prefill_min_t)
+                              : moe_prefill_min_t;
+    if (io.pass == Pass::Prefill || T >= eff_moe_prefill_min_t) {
         const bool split_router256 = (T > 256) && !ctx_.dense_bf16;
         const int32_t router_ld    = split_router256 ? dims::kExperts : dims::kRouterStride;
         const float* shared_gate_p =
@@ -1051,11 +1061,13 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
         const int32_t t_off          = ctx_.tp2->rank * T_half;
         float* X_half                = ws.X + std::size_t(t_off) * dims::kStreamHidden;
         __nv_bfloat16* mix_half      = ws.mix + std::size_t(t_off) * dims::kHidden;
-        static const bool fused_gr_peer = [] {
+        static const int fused_gr_peer_max_t = [] {
             const char* v = std::getenv("QWENGINE_FUSED_GR_PEER");
-            return v != nullptr && std::atoi(v) != 0;
+            if (v == nullptr) return 512;
+            const int x = std::atoi(v);
+            return x <= 0 ? 0 : (x == 1 ? 1000000 : x);
         }();
-        if (fused_gr_peer && !ctx_.dense_bf16) {
+        if (io.T <= fused_gr_peer_max_t && !ctx_.dense_bf16) {
             __nv_bfloat16* peer_mix_half = ctx_.tp2->mix_peer + std::size_t(t_off) * dims::kHidden;
             gr_read(L.attn_gr, X_half, T_half, mix_half, s, skip_attn_gr_norm, io.batch != nullptr,
                     peer_mix_half);
@@ -1091,11 +1103,13 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pa
         const int32_t t_off          = ctx_.tp2->rank * T_half;
         float* X_half                = ws.X + std::size_t(t_off) * dims::kStreamHidden;
         __nv_bfloat16* mix_half      = ws.mix + std::size_t(t_off) * dims::kHidden;
-        static const bool fused_gr_peer_m = [] {
+        static const int fused_gr_peer_m_max_t = [] {
             const char* v = std::getenv("QWENGINE_FUSED_GR_PEER");
-            return v != nullptr && std::atoi(v) != 0;
+            if (v == nullptr) return 512;
+            const int x = std::atoi(v);
+            return x <= 0 ? 0 : (x == 1 ? 1000000 : x);
         }();
-        if (fused_gr_peer_m && !ctx_.dense_bf16) {
+        if (io.T <= fused_gr_peer_m_max_t && !ctx_.dense_bf16) {
             __nv_bfloat16* peer_mix_half = ctx_.tp2->mix_peer + std::size_t(t_off) * dims::kHidden;
             gr_read(L.mlp_gr, X_half, T_half, mix_half, s, /*skip_norm=*/true, io.batch != nullptr,
                     peer_mix_half);
@@ -1153,7 +1167,7 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
         }();
         const bool can_sp_gr =
             sp_gr_env && ctx_.tp2 != nullptr && ctx_.tp2->mix_peer != nullptr &&
-            ctx_.tp2->x_peer != nullptr && io.T >= 128 && (io.T & 1) == 0 && !gr_read_hook_ &&
+            ctx_.tp2->x_peer != nullptr && io.T >= 96 && (io.T & 1) == 0 && !gr_read_hook_ &&
             !ctx_.ablation && (io.pass != Pass::Prefill || !after_layer);
         bool have_attn_norm = false;
         for (int32_t l = 0; l < dims::kLayers; ++l) {

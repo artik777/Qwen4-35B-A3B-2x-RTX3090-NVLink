@@ -44,7 +44,7 @@ const Fp8ShapeEntry kFp8N512K2048{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8DefaultSchedule, Fp8MmaMode::Int8Block64>,
     48,
     launch_tile<true, true>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 32, Fp8A8GrDown32x64K128S3, Fp8MmaMode::Int8Token>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 256, Fp8A8GrDown32x64K128S3, Fp8MmaMode::Int8Token>,
     // Batched verify steps (the context kv_proj of B x W rows): at 17..32 rows a 4-CTA cluster
     // K-split, 128 CTAs instead of 16 32 x 32 GEMM tiles. In-model (CUPTI) at 32 rows: 5.6 us vs
     // 17.6-17.9 us; at 9..16 rows the 32-CTA K-split stays (6.1-6.4 us vs 9.3 us clustered).

@@ -109,9 +109,10 @@ tp2_fused_ar_gr_write_kernel(const __nv_bfloat16* __restrict__ ar_self, const __
                 __threadfence_system();
                 st_release_sys_u32(flags_peer + flag_idx, seq);
             }
-            while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(40);
+            while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+                __nanosleep(16);
             }
+            (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
         __syncthreads();
     }
@@ -592,9 +593,10 @@ tp2_allreduce_f32_kernel(const __nv_bfloat16* __restrict__ ar_self, const __nv_b
                 __threadfence_system();
                 st_release_sys_u32(flags_peer + flag_idx, seq);
             }
-            while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(40);
+            while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+                __nanosleep(16);
             }
+            (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
         __syncthreads();
     }
@@ -800,7 +802,7 @@ void tp2_allreduce_gr_write(const Tp2RankComm& comm, int ar_idx, int T, const fl
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const bool single_launch = (T <= 256);
+    const bool single_launch = (T <= 128);
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
@@ -828,7 +830,7 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    const bool single_launch = (T <= 256);
+    const bool single_launch = (T <= 128);
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
@@ -855,7 +857,7 @@ void tp2_allreduce_bf16_ll16(const Tp2RankComm& comm, int ar_idx, int T, __nv_bf
 
 void tp2_allreduce_f32(const Tp2RankComm& comm, int ar_idx, int T, float* dst, cudaStream_t stream) {
     const int slot = ar_idx & (kTp2RingSlots - 1);
-    const bool single_launch = (T <= 256);
+    const bool single_launch = (T <= 128);
     if (!single_launch) {
         tp2_barrier(comm, ar_idx, stream);
     }
@@ -1080,9 +1082,10 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
     if (do_barrier) {
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
-            while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(40);
+            while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+                __nanosleep(16);
             }
+            (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
         __syncthreads();
     }
@@ -1157,9 +1160,10 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
     if (do_barrier) {
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
-            while (ld_acquire_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(40);
+            while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
+                __nanosleep(16);
             }
+            (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
         __syncthreads();
     }

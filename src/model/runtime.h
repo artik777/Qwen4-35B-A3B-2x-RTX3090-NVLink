@@ -170,6 +170,7 @@ public:
     [[nodiscard]] int32_t slot_count() const noexcept { return static_cast<int32_t>(slots_.size()); }
     [[nodiscard]] int32_t active_slot() const noexcept { return active_slot_; }
     void bind_slot(int32_t slot);
+    void bind_slot_local(int32_t slot);
     // Slot `slot`'s state (the bound slot's is state()); its address never changes.
     [[nodiscard]] ModelState& slot_state(int32_t slot) {
         return *slots_.at(static_cast<std::size_t>(slot)).state;

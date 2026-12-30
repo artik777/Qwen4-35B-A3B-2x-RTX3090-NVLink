@@ -2714,25 +2714,27 @@ void Engine::Impl::step_decode_batch(std::span<ActiveRequest* const> members) {
         const char* v = std::getenv("QWENGINE_ADAPTIVE_BATCH_W");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (adaptive_w && B >= 13 && wmax >= 6) {
+    if (adaptive_w && B >= 5 && wmax >= 6) {
         const Clock::time_point now = Clock::now();
         if (batch_w_last_t_ == Clock::time_point{} ||
             seconds_between(batch_w_last_t_, now) > 0.25) {
-            batch_w_tier_  = 6;
+            batch_w_tier_  = (B >= 13) ? 6 : wmax;
             batch_tok_ema_ = 3.10f;
             batch_cap_ema_ = 0.25f;
         }
         batch_w_last_t_ = now;
-        if (B >= 17) {
+        if (B >= 16) {
             wmax = std::min(wmax, batch_w_tier_);
-        } else if (batch_w_tier_ <= 4) {
-            wmax = std::min(wmax, 4);
+        } else if (B >= 13) {
+            if (batch_w_tier_ <= 4) wmax = std::min(wmax, 4);
+        } else {
+            wmax = std::min(wmax, std::max(4, batch_w_tier_));
         }
     }
     if (wmax > 1) {
         // Every row of a verify step needs room: p0 + W + 1 <= max_context.
         for (ActiveRequest* ar : members) {
-            rt_->bind_slot(ar->slot);
+            rt_->bind_slot_local(ar->slot);
             wmax = std::min(wmax, rt_->options().max_context - rt_->position() - 1);
         }
     }
@@ -2957,7 +2959,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         }
         bstats_.last_end = t_end;
     }
-    if (B >= 13 && r.W >= 3) {
+    if (B >= 5 && r.W >= 3) {
         std::uint64_t sum_tok = 0;
         std::uint64_t sum_cap = 0;
         for (std::size_t b = 0; b < B; ++b) {
@@ -2968,14 +2970,23 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         const float cap_frac = float(sum_cap) / float(B);
         batch_tok_ema_       = 0.65f * batch_tok_ema_ + 0.35f * mean_tok;
         batch_cap_ema_       = 0.65f * batch_cap_ema_ + 0.35f * cap_frac;
-        if (batch_w_tier_ == 6) {
+        if (batch_w_tier_ >= 8) {
+            if (batch_tok_ema_ < 4.20f && batch_cap_ema_ < 0.20f) {
+                batch_w_tier_  = 6;
+                batch_tok_ema_ = 3.20f;
+                batch_cap_ema_ = 0.25f;
+            }
+        } else if (batch_w_tier_ == 6) {
             if (batch_tok_ema_ < 2.80f && batch_cap_ema_ < 0.22f) {
                 batch_w_tier_  = 4;
                 batch_tok_ema_ = 2.40f;
                 batch_cap_ema_ = 0.24f;
+            } else if (B < 13 && batch_cap_ema_ > 0.48f) {
+                batch_w_tier_  = 8;
+                batch_tok_ema_ = 4.60f;
             }
         } else if (batch_w_tier_ == 4) {
-            if (B >= 17 && batch_tok_ema_ < 2.32f && batch_cap_ema_ < 0.22f) {
+            if (B >= 16 && batch_tok_ema_ < 2.32f && batch_cap_ema_ < 0.22f) {
                 batch_w_tier_  = 3;
                 batch_cap_ema_ = 0.25f;
             } else if (batch_cap_ema_ > 0.46f) {

@@ -36,7 +36,7 @@ const Fp8ShapeEntry kFp8N256K8192{
     kFp8AutoNeverA8,
     launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, GemmSmall, Gemm, 256, true>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Int8Block64>,
-    256,
+    48,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallRow16Schedule, 256, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Int8Token>};
 } // namespace qwengine::kernels::detail

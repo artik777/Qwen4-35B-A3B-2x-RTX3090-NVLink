@@ -1036,20 +1036,25 @@ void Tp2Worker::do_batch_verify() {
             st->ensure_capacity(std::min(st->capacity(), a.ensure_caps[b]));
         }
     }
-    void* vin_dev_alias = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
-    const auto* vin_mapped_r1 = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
-    const uint32_t* vple_ready_r1 = nullptr;
-    if (a.vple_ready_host != nullptr) {
-        void* fl_alias = nullptr;
-        CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
-        vple_ready_r1 = static_cast<const uint32_t*>(fl_alias);
-    }
     if (captured_bvin_host_ != a.vin_host_ptr) {
         for (auto& b0 : batch_verify_graphs_) {
             for (auto& b1 : b0) for (auto& g : b1) g.reset();
         }
+        void* vin_dev_alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
+        cached_bvin_dev_    = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
         captured_bvin_host_ = a.vin_host_ptr;
+    }
+    const auto* vin_mapped_r1 = cached_bvin_dev_;
+    const uint32_t* vple_ready_r1 = nullptr;
+    if (a.vple_ready_host != nullptr) {
+        if (cached_vple_ready_host_ != a.vple_ready_host) {
+            void* fl_alias = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
+            cached_vple_ready_dev_  = static_cast<const uint32_t*>(fl_alias);
+            cached_vple_ready_host_ = a.vple_ready_host;
+        }
+        vple_ready_r1 = cached_vple_ready_dev_;
     }
     const std::size_t bank = a.prefill_only ? 2u : (a.sharded_greedy ? 1u : 0u);
     auto& graph            = batch_verify_graphs_[bank][std::size_t(a.B)][std::size_t(a.W)];
@@ -1077,20 +1082,25 @@ void Tp2Worker::do_batch_verify() {
 
 void Tp2Worker::do_warmup_batch_verify() {
     const auto& a = bverify_args_;
-    void* vin_dev_alias = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
-    const auto* vin_mapped_r1 = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
-    const uint32_t* vple_ready_r1 = nullptr;
-    if (a.vple_ready_host != nullptr) {
-        void* fl_alias = nullptr;
-        CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
-        vple_ready_r1 = static_cast<const uint32_t*>(fl_alias);
-    }
     if (captured_bvin_host_ != a.vin_host_ptr) {
         for (auto& b0 : batch_verify_graphs_) {
             for (auto& b1 : b0) for (auto& g : b1) g.reset();
         }
+        void* vin_dev_alias = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&vin_dev_alias, const_cast<void*>(a.vin_host_ptr), 0));
+        cached_bvin_dev_    = static_cast<const BatchVerifyInDev*>(vin_dev_alias);
         captured_bvin_host_ = a.vin_host_ptr;
+    }
+    const auto* vin_mapped_r1 = cached_bvin_dev_;
+    const uint32_t* vple_ready_r1 = nullptr;
+    if (a.vple_ready_host != nullptr) {
+        if (cached_vple_ready_host_ != a.vple_ready_host) {
+            void* fl_alias = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&fl_alias, const_cast<void*>(a.vple_ready_host), 0));
+            cached_vple_ready_dev_  = static_cast<const uint32_t*>(fl_alias);
+            cached_vple_ready_host_ = a.vple_ready_host;
+        }
+        vple_ready_r1 = cached_vple_ready_dev_;
     }
     const std::size_t bank = a.prefill_only ? 2u : (a.sharded_greedy ? 1u : 0u);
     auto& graph            = batch_verify_graphs_[bank][std::size_t(a.B)][std::size_t(a.W)];
