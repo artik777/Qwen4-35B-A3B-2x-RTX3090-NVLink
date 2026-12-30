@@ -73,3 +73,7 @@ Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
   (src/kernels/comm/nvlink_tp2.{h,cu}, src/kernels/moe/moe_prefill.cu, src/model/{forward,runtime,state,tp2_worker,weights,workspace}.*).
   Two-half context-parallel prefill scheduling concept ("D3") inspired by bpx03/QEngine
   (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus, MIT License.
+- Added Wave 39A Fused-Conv+Gating WY32 kVTile=16 128-CTA GDN Prefill (src/kernels/gdn/prefill.cu)
+  and Wave 40 clean-room 2-bit Binary Tensor-Core LM head (src/kernels/head/lm_head_b1.{h,cu},
+  tests/test_head_b1.cu) using sm_86 mma.sync.aligned.m16n8k256.b1.xor.popc (1,136 TOPS) with
+  2-plane activation packing (T=1..32 single-pass) and exact GPU FP8 top-32 rescoring.

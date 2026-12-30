@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/head/lm_head_b1.h"
 #include "kernels/head/lm_head_q4.h"
 
 // Device-resident weights of Qwen4-35B-A3B loaded directly from a Hugging Face safetensors
@@ -160,6 +161,7 @@ public:
     [[nodiscard]] const Fp8Weight& lm_head_int8() const noexcept { return lm_head_int8_; }
     [[nodiscard]] const Fp8Weight& lm_head_full() const noexcept { return lm_head_full_.codes ? lm_head_full_ : lm_head_; }
     [[nodiscard]] const kernels::LmHeadQ4Weight& lm_head_q4() const noexcept { return lm_head_q4_; }
+    [[nodiscard]] const kernels::LmHeadB1Weight& lm_head_b1() const noexcept { return lm_head_b1_; }
     [[nodiscard]] const MixerWeights& mixer() const noexcept { return mixer_; }
     [[nodiscard]] const PleWeights& ple() const noexcept { return ple_; }
     [[nodiscard]] const MtpWeights& mtp() const noexcept { return mtp_; }
@@ -181,7 +183,7 @@ public:
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
-        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes + lm_head_q4_buf_.bytes + cp_peer_dense_.bytes;
+        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes + lm_head_q4_buf_.bytes + lm_head_b1_buf_.bytes + cp_peer_dense_.bytes;
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
@@ -198,6 +200,8 @@ private:
     Fp8Weight lm_head_full_;
     DeviceBuffer lm_head_q4_buf_;
     kernels::LmHeadQ4Weight lm_head_q4_;
+    DeviceBuffer lm_head_b1_buf_;
+    kernels::LmHeadB1Weight lm_head_b1_;
     DeviceBuffer cp_peer_dense_;
     std::array<LayerWeights, dims::kLayers> peer_layers_{};
     std::array<const void*, dims::kLayers> peer_expert_raw_{};

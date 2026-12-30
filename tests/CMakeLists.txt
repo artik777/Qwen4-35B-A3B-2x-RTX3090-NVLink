@@ -127,3 +127,8 @@ target_link_libraries(test_head4r PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME head4r COMMAND test_head4r)
+
+add_executable(test_head_b1 test_head_b1.cu)
+qwengine_cuda_target(test_head_b1)
+qwengine_internal_includes(test_head_b1)
+target_link_libraries(test_head_b1 PRIVATE qwengine_kernels_head qwengine_core)

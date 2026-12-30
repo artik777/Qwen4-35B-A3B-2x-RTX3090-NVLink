@@ -718,14 +718,29 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         }();
         if (head4r_cfg && !options.dense_bf16 && w.lm_head_.codes != nullptr &&
             !w.lm_head_.is_int8 && (w.lm_head_.n & 15) == 0 && w.lm_head_.k == 2048) {
-            const std::size_t q_bytes = (kernels::lm_head_q4_q_bytes(w.lm_head_.n, w.lm_head_.k) + 255u) & ~std::size_t(255u);
-            const std::size_t total_b = kernels::lm_head_q4_bytes(w.lm_head_.n, w.lm_head_.k);
-            w.lm_head_q4_buf_ = DeviceBuffer(total_b);
-            auto* q_ptr = static_cast<uint4*>(w.lm_head_q4_buf_.p);
-            auto* s_ptr = reinterpret_cast<__nv_bfloat16*>(static_cast<std::uint8_t*>(w.lm_head_q4_buf_.p) + q_bytes);
-            kernels::quantize_fp8_to_lm_head_q4(w.lm_head_.codes, w.lm_head_.scales,
-                                                w.lm_head_.n, w.lm_head_.k, q_ptr, s_ptr, stream);
-            w.lm_head_q4_ = kernels::LmHeadQ4Weight{q_ptr, s_ptr, w.lm_head_.n, w.lm_head_.k};
+            static const bool use_b1 = [] {
+                const char* v = std::getenv("QWENGINE_HEAD_B1");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (use_b1 && w.lm_head_.k == 2048) {
+                const std::size_t p_bytes = (kernels::lm_head_b1_planes_bytes(w.lm_head_.n, w.lm_head_.k) + 255u) & ~std::size_t(255u);
+                const std::size_t total_b = kernels::lm_head_b1_bytes(w.lm_head_.n, w.lm_head_.k);
+                w.lm_head_b1_buf_ = DeviceBuffer(total_b);
+                auto* p_ptr = static_cast<uint4*>(w.lm_head_b1_buf_.p);
+                auto* s_ptr = reinterpret_cast<__half2*>(static_cast<std::uint8_t*>(w.lm_head_b1_buf_.p) + p_bytes);
+                kernels::quantize_fp8_to_lm_head_b1(w.lm_head_.codes, w.lm_head_.scales,
+                                                    w.lm_head_.n, w.lm_head_.k, p_ptr, s_ptr, stream);
+                w.lm_head_b1_ = kernels::LmHeadB1Weight{p_ptr, s_ptr, w.lm_head_.n, w.lm_head_.k};
+            } else {
+                const std::size_t q_bytes = (kernels::lm_head_q4_q_bytes(w.lm_head_.n, w.lm_head_.k) + 255u) & ~std::size_t(255u);
+                const std::size_t total_b = kernels::lm_head_q4_bytes(w.lm_head_.n, w.lm_head_.k);
+                w.lm_head_q4_buf_ = DeviceBuffer(total_b);
+                auto* q_ptr = static_cast<uint4*>(w.lm_head_q4_buf_.p);
+                auto* s_ptr = reinterpret_cast<__nv_bfloat16*>(static_cast<std::uint8_t*>(w.lm_head_q4_buf_.p) + q_bytes);
+                kernels::quantize_fp8_to_lm_head_q4(w.lm_head_.codes, w.lm_head_.scales,
+                                                    w.lm_head_.n, w.lm_head_.k, q_ptr, s_ptr, stream);
+                w.lm_head_q4_ = kernels::LmHeadQ4Weight{q_ptr, s_ptr, w.lm_head_.n, w.lm_head_.k};
+            }
         }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));

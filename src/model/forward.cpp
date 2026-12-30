@@ -7,6 +7,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/head/lm_head_b1.h"
 #include "kernels/head/lm_head_q4.h"
 #include "kernels/linear/fp8/fp8_a8.h"
 #include "kernels/loop/loop_ops.h"
@@ -366,16 +367,24 @@ bool Forward::lm_head_q4_active(int32_t rows) const noexcept {
         const char* v = std::getenv("QWENGINE_HEAD4R");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    return enabled && !ctx_.dense_bf16 &&
-           ctx_.weights->lm_head_q4().q != nullptr &&
+    const bool has_screen = (ctx_.weights->lm_head_b1().planes != nullptr) ||
+                            (ctx_.weights->lm_head_q4().q != nullptr);
+    return enabled && !ctx_.dense_bf16 && has_screen &&
            ctx_.ws->head4_xpack != nullptr &&
            rows >= 1 && rows < 64;
 }
 
 void Forward::lm_head_local_head4r(const __nv_bfloat16* mix, int32_t rows,
                                    std::uint64_t* argmax_keys, cudaStream_t s) {
-    const auto& q4 = ctx_.weights->lm_head_q4();
     const auto& lw = ctx_.weights->lm_head();
+    const auto& b1 = ctx_.weights->lm_head_b1();
+    if (b1.planes != nullptr) {
+        k::lm_head_b1_screen_rescore_argmax(b1, lw.codes, lw.scales, mix, rows,
+                                            ctx_.ws->head4_xpack, ctx_.ws->head4_cand_v,
+                                            ctx_.ws->head4_cand_i, argmax_keys, s);
+        return;
+    }
+    const auto& q4 = ctx_.weights->lm_head_q4();
     k::lm_head_q4_screen_rescore_argmax(q4, lw.codes, lw.scales, mix, rows,
                                         ctx_.ws->head4_xpack, ctx_.ws->head4_cand_v,
                                         ctx_.ws->head4_cand_i, argmax_keys, s);
