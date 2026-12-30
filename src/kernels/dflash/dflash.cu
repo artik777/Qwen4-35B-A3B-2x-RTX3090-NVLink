@@ -1089,6 +1089,49 @@ __launch_bounds__(256) __global__
 
 // kBatched: row r belongs to draft block r / rows_per_entry, whose supplement ids / count are
 // at supp_ids / supp_count_dev + block * supp_stride (supp_logits rows stay global).
+__launch_bounds__(256) __global__
+    void dflash_topk16_stage1_sharded_kernel(const float* __restrict__ logits,
+                                             std::int32_t local_vocab, std::int32_t id_offset,
+                                             std::int32_t tile_offset, std::int32_t num_tiles,
+                                             unsigned long long* __restrict__ tile_ws_dst) {
+    pdl_trigger();
+    const int local_tile = static_cast<int>(blockIdx.x);
+    const int tile       = tile_offset + local_tile;
+    const int row        = static_cast<int>(blockIdx.y);
+    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    pdl_wait();
+
+    const float* row_ptr = pdl_coherent(logits) + static_cast<std::int64_t>(row) * local_vocab;
+    const int tile_len   = (local_vocab + num_tiles - 1) / num_tiles;
+    const int t_begin    = local_tile * tile_len;
+    const int t_end      = min(local_vocab, t_begin + tile_len);
+
+    unsigned long long top16 = 0ull;
+    for (int base = t_begin + warp * 32; base < t_end; base += 256) {
+        const int v = base + lane;
+        const unsigned long long key =
+            (v < t_end) ? score_id_order_key(row_ptr[v], id_offset + v) : 0ull;
+        const unsigned long long thresh = __shfl_sync(0xffffffffu, top16, 15);
+        if (__any_sync(0xffffffffu, key > thresh)) {
+            const bool any_lo = (__ballot_sync(0xffffffffu, key > thresh) & 0xFFFFu) != 0u;
+            if (any_lo) top16 = warp_merge_top16(top16, key, lane);
+            const unsigned long long hi_key = __shfl_xor_sync(0xffffffffu, key, 16);
+            const unsigned long long thresh2 = __shfl_sync(0xffffffffu, top16, 15);
+            const bool any_hi = (__ballot_sync(0xffffffffu, hi_key > thresh2) & 0xFFFFu) != 0u;
+            if (any_hi) top16 = warp_merge_top16(top16, hi_key, lane);
+        }
+    }
+
+    __shared__ unsigned long long smem[8][16];
+    const unsigned long long merged = block_reduce_top16_8warps(smem, top16, warp, lane);
+    if (warp == 0 && lane < 16) {
+        tile_ws_dst[(static_cast<std::int64_t>(row) * kDflashTopkTiles + tile) *
+                        kDflashSelectorTopK +
+                    lane] = merged;
+    }
+}
+
 template <bool kBatched = false>
 __launch_bounds__(256) __global__
     void dflash_topk16_stage2_kernel(const unsigned long long* __restrict__ tile_ws,
@@ -1728,6 +1771,15 @@ void dflash_topk16_stage1(const float* logits, std::int32_t rows, std::int32_t v
                           unsigned long long* tile_ws, cudaStream_t stream) {
     CUDA_CHECK(pdl_launch(dflash_topk16_stage1_kernel, dim3(kDflashTopkTiles, unsigned(rows)),
                           dim3(256), 0, stream, logits, vocab, tile_ws));
+}
+
+void dflash_topk16_stage1_sharded(const float* logits, std::int32_t rows,
+                                  std::int32_t local_vocab, std::int32_t id_offset,
+                                  std::int32_t tile_offset, std::int32_t num_tiles,
+                                  unsigned long long* tile_ws_dst, cudaStream_t stream) {
+    CUDA_CHECK(pdl_launch(dflash_topk16_stage1_sharded_kernel,
+                          dim3(unsigned(num_tiles), unsigned(rows)), dim3(256), 0, stream, logits,
+                          local_vocab, id_offset, tile_offset, num_tiles, tile_ws_dst));
 }
 
 void dflash_topk16_stage2(const unsigned long long* tile_ws, std::int32_t rows,
@@ -2610,6 +2662,95 @@ void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t n, std
             src, n, k, codes, scales, row_scale2);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int K_SLICE, int K_FULL, int WARPS>
+__global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kslice_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, const float* __restrict__ row_scale2, int N,
+    int k_offset, __nv_bfloat16* __restrict__ out) {
+    constexpr int CB_FULL = K_FULL / 2;
+    constexpr int SB_FULL = K_FULL / 16;
+    constexpr int ITERS   = (K_SLICE / 128) / WARPS;
+    static_assert((K_SLICE / 128) % WARPS == 0);
+
+    __shared__ float red[WARPS][4][32];
+    const int tile = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    const int row0          = tile * 16 + g;
+    const std::uint8_t* w0  = codes + static_cast<std::size_t>(row0) * CB_FULL + (k_offset >> 1);
+    const std::uint8_t* ws0 = scales + static_cast<std::size_t>(row0) * SB_FULL + (k_offset >> 4);
+
+    auto load_w = [&](DfNvfp4Frag& f, int c) {
+        f.r0.q = df_ld_nvfp4_u4(w0 + 16 * c);
+        f.r0.s = df_ld_nvfp4_s2(ws0 + 2 * c);
+        f.r1.q = df_ld_nvfp4_u4(w0 + 8 * CB_FULL + 16 * c);
+        f.r1.s = df_ld_nvfp4_s2(ws0 + 8 * SB_FULL + 2 * c);
+    };
+    pdl_trigger();
+    DfNvfp4Frag nxt;
+    load_w(nxt, 4 * warp + t);
+    pdl_wait();
+    const __nv_bfloat16* xrow = pdl_coherent(x) + static_cast<std::size_t>(g) * K_SLICE;
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const DfNvfp4Frag cur = nxt;
+        const int cc          = 4 * (warp + it * WARPS) + t;
+        if (it + 1 < ITERS) {
+            const int nc = 4 * (warp + (it + 1) * WARPS) + t;
+            load_w(nxt, nc);
+        }
+        df_decode_and_mma_stream(cur, xrow, cc, d);
+    }
+
+    const int ep_row0  = tile * 16 + g;
+    const float sc0    = __ldg(row_scale2 + ep_row0);
+    const float sc1    = __ldg(row_scale2 + ep_row0 + 8);
+    red[warp][0][lane] = d[0] * sc0;
+    red[warp][1][lane] = d[1] * sc0;
+    red[warp][2][lane] = d[2] * sc1;
+    red[warp][3][lane] = d[3] * sc1;
+    __syncthreads();
+
+    if (warp != 0) return;
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        s[0] += red[w][0][lane];
+        s[1] += red[w][1][lane];
+        s[2] += red[w][2][lane];
+        s[3] += red[w][3][lane];
+    }
+    const int tok0                                        = 2 * t;
+    const int tok1                                        = tok0 + 1;
+    out[static_cast<std::size_t>(tok0) * N + ep_row0]     = __float2bfloat16_rn(s[0]);
+    out[static_cast<std::size_t>(tok1) * N + ep_row0]     = __float2bfloat16_rn(s[1]);
+    out[static_cast<std::size_t>(tok0) * N + ep_row0 + 8] = __float2bfloat16_rn(s[2]);
+    out[static_cast<std::size_t>(tok1) * N + ep_row0 + 8] = __float2bfloat16_rn(s[3]);
+}
+
+void dflash_mlp_nvfp4_tp2(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
+                          const std::uint8_t* gu_scales, const float* gu_s2,
+                          const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
+                          const float* dn_s2, int tp_rank, __nv_bfloat16* mid_h,
+                          __nv_bfloat16* partial_out, cudaStream_t stream) {
+    constexpr int H      = kDflashHidden;  // 2048
+    constexpr int I      = 6144;   // 6144
+    constexpr int I_HALF = I / 2;          // 3072
+    const int gu_row_off = tp_rank * (2 * I_HALF);
+    CUDA_CHECK(pdl_launch(dflash_nvfp4_b8_kernel<H, 4, true>, dim3(unsigned((2 * I_HALF) / 16)),
+                          dim3(128), 0, stream, x,
+                          gu_codes + static_cast<std::size_t>(gu_row_off) * (H / 2),
+                          gu_scales + static_cast<std::size_t>(gu_row_off) * (H / 16),
+                          gu_s2 + gu_row_off, 2 * I_HALF, mid_h));
+    CUDA_CHECK(pdl_launch(dflash_nvfp4_b8_kslice_kernel<I_HALF, I, 4>, dim3(unsigned(H / 16)),
+                          dim3(128), 0, stream, mid_h, dn_codes, dn_scales, dn_s2, H,
+                          tp_rank * I_HALF, partial_out));
 }
 
 void dflash_mlp_nvfp4(const __nv_bfloat16* x, const std::uint8_t* gu_codes,

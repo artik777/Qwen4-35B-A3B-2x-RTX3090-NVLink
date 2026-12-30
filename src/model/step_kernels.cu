@@ -330,6 +330,7 @@ __launch_bounds__(256) __global__
       const int32_t produced = a + 1;
       out->licensed_count = produced;
       out->bcast_commit[0] = produced;
+      out->bcast_commit[5] = terminal;
       out->accepted = a;
       out->anchor = terminal;
       out->length = in->length + produced;
@@ -925,6 +926,7 @@ __global__ void greedy_accept_from_targets_kernel(
   const int32_t produced = a + 1;
   out->licensed_count = produced;
   out->bcast_commit[0] = produced;
+  out->bcast_commit[5] = terminal;
   out->accepted = a;
   out->anchor = terminal;
   out->length = in->length + produced;

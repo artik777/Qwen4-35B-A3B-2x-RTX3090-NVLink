@@ -779,6 +779,65 @@ quant_bf16_to_int8_tok_k2048_kernel(const __nv_bfloat16* __restrict__ x,
     if (tid == 0) x_scale[t] = sc;
 }
 
+// Fused top-8 routing + per-token symmetric INT8 activation quantization for W4A8 MoE prefill:
+//   x BF16 [T][2048] -> x_i8 INT8 [T][2048] + x_scale FP32 [T] + top-8 (idx, wts, counts).
+// Eliminates separate prefill_topk_kernel launch (40 launches/chunk) and hides warp 0 routing
+// behind x[t] INT8 quantization stores. 100% bit-exact to unfused topk + quant_tok.
+__global__ void __launch_bounds__(128)
+prefill_topk_and_quant_i8_tok_k2048_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const float* __restrict__ logits, int ld,
+                                           int* __restrict__ idx, float* __restrict__ wts,
+                                           int* __restrict__ counts,
+                                           std::int8_t* __restrict__ x_i8,
+                                           float* __restrict__ x_scale) {
+    __shared__ float s_amax[4];
+    const int t    = static_cast<int>(blockIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col  = tid * 16;
+
+    const __nv_bfloat16* rp = x + static_cast<std::size_t>(t) * kHidden + col;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(rp);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(rp + 8);
+    const std::uint32_t raw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float f[16];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float2 p = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[i]));
+        f[2 * i]     = p.x;
+        f[2 * i + 1] = p.y;
+        amax         = fmaxf(amax, fmaxf(fabsf(p.x), fabsf(p.y)));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (lane == 0) s_amax[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < 4 ? s_amax[lane] : 0.0f;
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        if (lane == 0) {
+            s_amax[0]  = m;
+            x_scale[t] = m > 0.0f ? (m * (1.0f / 127.0f)) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float m   = s_amax[0];
+    const float inv = m > 0.0f ? (127.0f / m) : 0.0f;
+    const uint4 packed = make_uint4(
+        pack_s8x4_moe(f[0], f[1], f[2], f[3], inv),
+        pack_s8x4_moe(f[4], f[5], f[6], f[7], inv),
+        pack_s8x4_moe(f[8], f[9], f[10], f[11], inv),
+        pack_s8x4_moe(f[12], f[13], f[14], f[15], inv));
+    *reinterpret_cast<uint4*>(x_i8 + static_cast<std::size_t>(t) * kHidden + col) = packed;
+
+    if (warp == 0) {
+        warp_topk8_256(logits + static_cast<std::int64_t>(t) * ld, t, lane, idx, wts, counts);
+    }
+}
+
 // SM86 FP16-acc MoE GEMM: TM=64, TN=128, BK=64, 8 warps (256 threads), AS=3, WS=2, per-chunk scales.
 // SMEM = 43,008 B (42 KiB) -> 2 CTAs/SM (16 warps/SM) with Carveout=100, cp_wait<1>(),
 // STACK:0, K=128 flush in Mode::Up, __expf, double-buffered per-kk B decode.
@@ -1683,12 +1742,20 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
         const unsigned char* w_stage = w_smem + w_rd;
         const unsigned char* wr0     = w_stage + w_row0_off;
         const unsigned char* wr1     = w_stage + w_row1_off;
-        const std::uint32_t sc0 = *reinterpret_cast<const std::uint32_t*>(wr0 + 32) & 0x7F7F7F7Fu;
-        const std::uint32_t sc1 = *reinterpret_cast<const std::uint32_t*>(wr1 + 32) & 0x7F7F7F7Fu;
+        // Clear any 0x7F E4M3FN NaN byte branchlessly so float2_from_e4m3x2 is 100% finite.
+        auto clean_e4m3x4 = [](std::uint32_t w) -> std::uint32_t {
+            w &= 0x7F7F7F7Fu;
+            // Byte b == 0x7F iff ((b + 1) & 0x80) != 0 since MSB is already 0.
+            const std::uint32_t nan_msb = (w + 0x01010101u) & 0x80808080u;
+            const std::uint32_t nan_msk = nan_msb - (nan_msb >> 7);
+            return w & ~nan_msk;
+        };
+        const std::uint32_t sc0 = clean_e4m3x4(*reinterpret_cast<const std::uint32_t*>(wr0 + 32));
+        const std::uint32_t sc1 = clean_e4m3x4(*reinterpret_cast<const std::uint32_t*>(wr1 + 32));
 
         // 4-lane split: c=0,1 compute smax & inv for nt=0; c=2,3 compute for nt=1.
         const std::uint32_t my_sc   = (c < 2) ? sc0 : sc1;
-        const float my_smax         = e4m3_pos_to_f32_safe(max_u8x4(my_sc));
+        const float my_smax         = float2_from_e4m3x2(static_cast<std::uint16_t>(max_u8x4(my_sc))).x;
         const float my_inv          = my_smax > 0.0f ? (20.0f * __frcp_rn(my_smax)) : 0.0f;
         const float sm0_e           = __shfl_sync(0xffffffffu, my_smax, sm0_e_src);
         const float sm0_o           = __shfl_sync(0xffffffffu, my_smax, sm0_o_src);
@@ -1703,16 +1770,18 @@ __global__ void __launch_bounds__(256, 2) wgemm_i8_kernel(const GemmW4A8Args g) 
         const float m_lo1 = (c & 1) ? 3.0f : 0.5f;
         const float m_lo2 = (c & 1) ? 4.0f : 1.0f;
         const float m_lo3 = (c & 1) ? 6.0f : 1.5f;
+        const std::uint32_t pair_sel = (c < 2) ? 0x4420u : 0x4431u;
 
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const std::uint32_t sc_nt = (nt == 0) ? sc0 : sc1;
             const float inv_nt        = (nt == 0) ? inv0 : inv1;
             const unsigned char* wr   = (nt == 0) ? wr0 : wr1;
+            const std::uint32_t sc_pair = detail::prmt_b32(sc_nt, 0u, pair_sel);
+            const float2 sc_f2          = float2_from_e4m3x2(static_cast<std::uint16_t>(sc_pair));
 #pragma unroll
             for (int lkk = 0; lkk < 2; ++lkk) {
-                const int sb_idx = lkk * 2 + (c >> 1);
-                const float r    = e4m3_pos_to_f32_safe((sc_nt >> (sb_idx * 8)) & 0xFFu) * inv_nt;
+                const float r = ((lkk == 0) ? sc_f2.x : sc_f2.y) * inv_nt;
                 const std::uint32_t lut = e2m1_lut_u8x4(m_lo0, m_lo1, m_lo2, m_lo3, r);
                 const std::uint32_t l0_lo = __shfl_sync(0xffffffffu, lut, quad_base | 0);
                 const std::uint32_t l0_hi = __shfl_sync(0xffffffffu, lut, quad_base | 1);
@@ -3280,6 +3349,21 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
     const int max_tiles = moe_max_tiles_for(T, tm);
     const bool use_sm86_f16acc =
         (T <= 256) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
+    static const bool use_w4a8_cfg = [] {
+        const char* v = std::getenv("QWENGINE_MOE_W4A8");
+        return v ? (std::atoi(v) != 0) : true;
+    }();
+    static const int w4a8_min_t_cfg = [] {
+        const char* v = std::getenv("QWENGINE_MOE_W4A8_MIN_T");
+        return v ? std::atoi(v) : 257;
+    }();
+    static const bool use_pertok_cfg = [] {
+        const char* v = std::getenv("QWENGINE_MOE_W4A8_PERTOK");
+        return v ? (std::atoi(v) != 0) : true;
+    }();
+    const bool use_sm86_w4a8_fused =
+        use_w4a8_cfg && use_pertok_cfg && (T >= w4a8_min_t_cfg) && (T > 256) &&
+        (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     if (use_sm86_f16acc) {
         const std::size_t xf_b =
@@ -3288,6 +3372,14 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
         auto* x_scale = reinterpret_cast<float*>(ws.fp4_buf + xf_b);
         prefill_topk_and_quant_k2048_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
             x, router_logits, router_ld, ws.idx, ws.wts, ws.counts, x_f16, x_scale);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (use_sm86_w4a8_fused) {
+        const std::size_t xi_b =
+            align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::int8_t));
+        auto* x_i8      = reinterpret_cast<std::int8_t*>(ws.fp4_buf);
+        auto* x_scale_t = reinterpret_cast<float*>(ws.fp4_buf + xi_b);
+        prefill_topk_and_quant_i8_tok_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
+            x, router_logits, router_ld, ws.idx, ws.wts, ws.counts, x_i8, x_scale_t);
         CUDA_CHECK(cudaGetLastError());
     } else {
         prefill_topk_kernel<<<(T + 7) / 8, 256, 0, stream>>>(router_logits, router_ld, T, ws.idx,
@@ -3446,8 +3538,10 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
                 return v ? (std::atoi(v) != 0) : true;
             }();
             if (use_pertok) {
-                quant_bf16_to_int8_tok_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
-                    x, x_i8, x_scale_t, T);
+                if (!use_sm86_w4a8_fused) {
+                    quant_bf16_to_int8_tok_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
+                        x, x_i8, x_scale_t, T);
+                }
             } else {
                 quant_bf16_to_int8_blk64_k2048_kernel<<<static_cast<unsigned>(T), 128, 0, stream>>>(
                     x, x_i8, x_scale_t, T);

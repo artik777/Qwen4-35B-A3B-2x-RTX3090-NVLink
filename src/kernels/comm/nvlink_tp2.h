@@ -97,6 +97,11 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
 // Plain AllReduce sum in-place into dst (FP32 [T, 2048]) from comm.partial_buf(ar_idx).
 void tp2_allreduce_f32(const Tp2RankComm& comm, int ar_idx, int T, float* dst, cudaStream_t stream);
 
+// Plain 1-hop LL16 NVLink4 AllReduce sum from comm.partial_buf(ar_idx) -> dst (BF16 [T, 2048])
+// on both ranks (T <= kTp2Ll16MaxT; falls back to barrier+reduce for larger T).
+void tp2_allreduce_bf16_ll16(const Tp2RankComm& comm, int ar_idx, int T, __nv_bfloat16* dst,
+                             cudaStream_t stream);
+
 // Rank 1 copies its [T, local_vocab] logits slice directly into Rank 0's [T, full_vocab]
 // at column offset `local_vocab` over NVLink4, then signals `flag_idx`.
 // Rank 0 waits on `flag_idx`.

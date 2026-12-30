@@ -148,6 +148,7 @@ struct ForwardContext {
     const ModelWeights* weights          = nullptr;
     const kernels::Tp2RankComm* tp2      = nullptr;
     float* tp2_full_logits_r0            = nullptr;
+    unsigned long long* tp2_dflash_topk_ws_r0 = nullptr;  // Rank 0 ws.dflash_topk_ws
     ModelState* state                    = nullptr;
     Workspace* ws                        = nullptr;
     const uint8_t* ple_rows              = nullptr;  // device-visible staged FP8 n-gram rows
@@ -248,7 +249,12 @@ public:
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s);
+                            cudaStream_t s, bool tp2_sharded = false);
+    // True when TP=2 C1 DFlash-2 sharding (MLP + draft_head across both GPUs) is active.
+    [[nodiscard]] bool dflash_tp2_shard_active() const noexcept;
+    // Rank 1 lockstep partner for dflash_draft_block when dflash_tp2_shard_active() is true.
+    void dflash_draft_block_r1(const int32_t* anchor_dev, const int32_t* pos0_dev,
+                               const int32_t* add_count_dev, bool use_draft_head, cudaStream_t s);
     void dflash_draft_block_chained(const int32_t* anchor_dev, const int32_t* prefix_drafts_dev,
                                     const uint32_t* seq_dev,
                                     const kernels::SamplingConfig* sampling_cfg,
@@ -306,7 +312,8 @@ private:
                                  const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                                  kernels::DraftDistribution* dists_out, bool use_draft_head,
                                  const BatchStepIo* batch, int32_t entry, const int32_t* supp_ids,
-                                 const int32_t* supp_count, cudaStream_t s);
+                                 const int32_t* supp_count, cudaStream_t s,
+                                 bool tp2_sharded = false);
     void dense(const __nv_bfloat16* x, int32_t T, const Fp8Weight& w,
                const kernels::LinearEpilogueParams& ep, cudaStream_t s);
     void dense(const __nv_bfloat16* x, int32_t T, const Bf16Weight& w,
@@ -324,6 +331,7 @@ private:
     bool batched_dense_   = false;
     bool sp_gr_           = false;
     bool xn_a8_prequant_  = false;
+    bool inj_deferred_        = false;
     bool mix_h64_valid_   = false;
     void rs_gr_write_norm_prequant(int ar_idx, int32_t T, const float* inj_half, float* X_half,
                                    const GrWeights& next_gr, cudaStream_t s,

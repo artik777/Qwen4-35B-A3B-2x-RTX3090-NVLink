@@ -199,6 +199,10 @@ void dflash_score_supplement_bf16(const __nv_bfloat16* x, std::int32_t rows,
 // `(supp_logits[row][j], supp_ids[j])` into the exact global-ID top-16.
 void dflash_topk16_stage1(const float* logits, std::int32_t rows, std::int32_t vocab,
                           unsigned long long* tile_ws, cudaStream_t stream);
+void dflash_topk16_stage1_sharded(const float* logits, std::int32_t rows,
+                                  std::int32_t local_vocab, std::int32_t id_offset,
+                                  std::int32_t tile_offset, std::int32_t num_tiles,
+                                  unsigned long long* tile_ws_dst, cudaStream_t stream);
 void dflash_topk16_stage2(const unsigned long long* tile_ws, std::int32_t rows,
                           const std::int32_t* id_map, float* out_vals, std::int32_t* out_ids,
                           cudaStream_t stream, const float* supp_logits = nullptr,
@@ -241,6 +245,11 @@ void dflash_mlp_nvfp4(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
                       const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
                       const float* dn_s2, __nv_bfloat16* mid_h, __nv_bfloat16* out,
                       cudaStream_t stream);
+void dflash_mlp_nvfp4_tp2(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
+                          const std::uint8_t* gu_scales, const float* gu_s2,
+                          const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
+                          const float* dn_s2, int tp_rank, __nv_bfloat16* mid_h,
+                          __nv_bfloat16* partial_out, cudaStream_t stream);
 
 // Register-direct NVFP4 B=8 DFlash2 linear [8, 2048] -> [8, n] BF16 (e.g. o_proj [2048, 2048]).
 void dflash_linear_nvfp4_b8(const __nv_bfloat16* x, const std::uint8_t* codes,

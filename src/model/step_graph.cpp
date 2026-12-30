@@ -239,6 +239,40 @@ void StepRunner::warmup_graphs() {
                         ta.use_graph      = true;
                         ta.async_ple      = async_ple_;
                         ta.sharded_greedy = greedy_mode && !logit_diagnostics_;
+                        ta.draft          = draft_en;
+                        ta.dflash_use_draft_head = rt_.options().dflash_use_draft_head;
+                        ta.in_host_ptr    = in_host_;
+                        ta.ple_ready_host = async_ple_ ? const_cast<const uint32_t*>(ple_ready_host_) : nullptr;
+                        tp2->warmup_step(ta);
+                    }
+                }
+            }
+        }
+        const char* tm_env = std::getenv("QWENGINE_TREE_MODE");
+        const int tm_val   = (tm_env && *tm_env) ? std::atoi(tm_env) : 0;
+        if (tm_val >= 1 && dflash_ && !dmtp_) {
+            raw_greedy_ = true;
+            auto& tbank = active_graphs[2u];
+            const int32_t max_tw = (tm_val >= 2) ? 12 : 8;
+            for (int32_t T = 4; T <= max_tw; ++T) {
+                if (T > dims::kMaxGraphWidth || tbank[std::size_t(T)]) continue;
+                DecodeGraphDefinition def;
+                def.capture(s, [&] { enqueue_step(T, s, draft_en, /*is_tree=*/true); });
+                auto g = std::make_unique<DecodeGraphExecutable>();
+                g->instantiate(def);
+                g->upload(s);
+                tbank[std::size_t(T)] = std::move(g);
+                if constexpr (dims::kTpSize > 1) {
+                    if (auto* tp2 = rt_.tp2_worker()) {
+                        Tp2StepArgs ta;
+                        ta.slot           = active_slot_;
+                        ta.T              = T;
+                        ta.use_graph      = true;
+                        ta.async_ple      = async_ple_;
+                        ta.sharded_greedy = !logit_diagnostics_;
+                        ta.is_tree        = true;
+                        ta.draft          = draft_en;
+                        ta.dflash_use_draft_head = rt_.options().dflash_use_draft_head;
                         ta.in_host_ptr    = in_host_;
                         ta.ple_ready_host = async_ple_ ? const_cast<const uint32_t*>(ple_ready_host_) : nullptr;
                         tp2->warmup_step(ta);
@@ -408,24 +442,65 @@ void StepRunner::build_stage1_tree(PendingTree& pt, int32_t anchor, int32_t max_
         acc *= std::clamp(out_host_->draft_conf[j], 0.0f, 1.0f);
         prim_p[j] = acc;
     }
-    const int32_t T = std::clamp(max_T, 4, 8);
-    const int32_t budget = T - 1;
-    // Always keep c0 (primary_len >= 1); greedily pick remaining (budget - 1) slots between
-    // next primary chain token vs next alternate root candidate by exact expected-token gain!
-    int32_t primary_len = 1;
-    int32_t alt_len = 0;
-    while (primary_len + alt_len < budget) {
-        const float p_next_prim = (primary_len < k::kDflashDraftSlots) ? prim_p[primary_len] : -1.0f;
-        const float p_next_alt  = (alt_len < n_alt) ? alt_p[alt_len] : -1.0f;
-        if (p_next_alt > p_next_prim) {
-            ++alt_len;
-        } else if (p_next_prim >= 0.0f) {
-            ++primary_len;
-        } else {
-            break;
+    static const float tree_overhead_ms = [] {
+        const char* v = std::getenv("QWENGINE_TREE_OVERHEAD_MS");
+        return v ? std::strtof(v, nullptr) : 0.35f;
+    }();
+    static const float tree_min_rel = [] {
+        const char* v = std::getenv("QWENGINE_TREE_MIN_REL");
+        return v ? std::strtof(v, nullptr) : 1.03f;
+    }();
+    static const float tree_min_gain = [] {
+        const char* v = std::getenv("QWENGINE_TREE_MIN_GAIN");
+        return v ? std::strtof(v, nullptr) : 0.10f;
+    }();
+    static const int tree_width_override = [] {
+        const char* v = std::getenv("QWENGINE_TREE_WIDTH");
+        return v ? std::atoi(v) : 0;
+    }();
+    // Measured TP=2 RTX 3090 step latency curve (ms) for T=1..8 (Wave 34A).
+    static constexpr float kLinMs[9] = {5.00f, 5.00f, 5.12f, 5.22f, 5.52f, 5.62f, 5.80f, 6.00f, 6.15f};
+    const int32_t w_lin = std::clamp(max_T, 2, 8);
+    float e_lin = 1.0f;
+    for (int32_t j = 0; j < w_lin - 1 && j < k::kDflashDraftSlots; ++j) e_lin += prim_p[j];
+    const float r_lin = e_lin / kLinMs[w_lin];
+
+    const int32_t t_lo = (tree_width_override >= 4 && tree_width_override <= 8) ? tree_width_override : 4;
+    const int32_t t_hi = (tree_width_override >= 4 && tree_width_override <= 8) ? tree_width_override : 8;
+    int32_t best_prim = 0, best_alt = 0;
+    float best_rate = 0.0f;
+    float best_e = 0.0f;
+    for (int32_t T_cand = t_lo; T_cand <= t_hi; ++T_cand) {
+        const int32_t budget = T_cand - 1;
+        int32_t p_len = 1;
+        int32_t a_len = 0;
+        while (p_len + a_len < budget) {
+            const float p_next_prim = (p_len < k::kDflashDraftSlots) ? prim_p[p_len] : -1.0f;
+            const float p_next_alt  = (a_len < n_alt) ? alt_p[a_len] : -1.0f;
+            if (p_next_alt > p_next_prim) {
+                ++a_len;
+            } else if (p_next_prim >= 0.0f) {
+                ++p_len;
+            } else {
+                break;
+            }
+        }
+        if (a_len == 0) continue;
+        float e_tree = 1.0f;
+        for (int32_t j = 0; j < p_len; ++j) e_tree += prim_p[j];
+        for (int32_t u = 0; u < a_len; ++u) e_tree += alt_p[u];
+        const float r_tree = e_tree / (kLinMs[T_cand] + tree_overhead_ms);
+        if (r_tree > best_rate) {
+            best_rate = r_tree;
+            best_e = e_tree;
+            best_prim = p_len;
+            best_alt = a_len;
         }
     }
-    if (alt_len == 0) return;  // Linear chain strictly better (e.g. high-conf Code) -> stay linear!
+    if (best_alt == 0) return;
+    if (best_rate <= r_lin * tree_min_rel || (best_e - e_lin) < tree_min_gain) return;
+    const int32_t primary_len = best_prim;
+    const int32_t alt_len     = best_alt;
 
     pt.valid       = true;
     pt.anchor      = anchor;
@@ -612,8 +687,6 @@ void StepRunner::maybe_build_tree(StepSlot& slot_st, int32_t anchor, bool graph,
                 cum *= std::clamp(out_host_->draft_conf[j], 0.0f, 1.0f);
                 if (cum >= conf_cut) keep = std::max(keep, j + 1);
             }
-            // Add at most +1 slot if top alt root prob is strong (>= 0.15)
-            if (out_host_->root_top4_probs[1] >= 0.15f && keep < k::kDflashDraftSlots) ++keep;
             w = 1 + std::min<int32_t>(keep, k::kDflashDraftSlots);
         }
         build_stage1_tree(slot_st.pending_tree, anchor, w);
@@ -732,6 +805,14 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tre
                       ws.sample_ws_bytes, s);
             step_finish_single(in_dev_, out_dev_, s);
         }
+        if constexpr (dims::kTpSize > 1) {
+            if (auto* tp2 = rt_.tp2_worker()) {
+                if (draft && dflash_ && !dmtp_ && fwd.dflash_tp2_shard_active()) {
+                    k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 1, &out_dev_->anchor,
+                                     nullptr, s);
+                }
+            }
+        }
         // Decode already folded any prior pending verify columns in-register and updated state.
         if (df_bg) {
             fwd.join_background(s);
@@ -770,10 +851,10 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tre
         if constexpr (dims::kTpSize > 1) {
             if (auto* tp2 = rt_.tp2_worker()) {
                 if (is_tree) {
-                    k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 5, out_dev_->bcast_commit,
+                    k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 6, out_dev_->bcast_commit,
                                      nullptr, s);
                 } else {
-                    k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 1,
+                    k::tp2_bcast_i32(tp2->rank0_comm(), /*flag_idx=*/81, 3,
                                      &out_dev_->licensed_count, nullptr, s);
                 }
             }
@@ -821,7 +902,8 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft, bool is_tre
             fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
                                    &out_dev_->licensed_count, &in_dev_->seq, config_dev_,
                                    out_dev_->mtp_drafts, dists_->next,
-                                   rt_.options().dflash_use_draft_head, s);
+                                   rt_.options().dflash_use_draft_head, s,
+                                   /*tp2_sharded=*/fwd.dflash_tp2_shard_active());
         }
     } else if (draft && mtp_) {
         enqueue_mtp(T, ws.X, s, transition_done);
@@ -1065,6 +1147,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
             ta.async_ple      = overlap_ple;
             ta.sharded_greedy = raw_greedy_ && !logit_diagnostics_;
             ta.is_tree        = is_tree;
+            ta.draft          = draft;
+            ta.dflash_use_draft_head = rt_.options().dflash_use_draft_head;
             ta.in_host_ptr    = in_host_;
             ta.ple_ready_host = overlap_ple ? const_cast<const uint32_t*>(ple_ready_host_) : nullptr;
             ta.ensure_cap     = p0 + T + (mtp_ ? kMtpDrafts : 0);

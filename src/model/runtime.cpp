@@ -452,11 +452,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 const char* v = std::getenv("QWENGINE_TP2_DP_DFLASH");
                 return v == nullptr || std::atoi(v) != 0;
             }();
-            if (dp_df_env && has_dflash && nslots > 1 && weights_.draft_head().codes != nullptr) {
-                ta.dflash_dir         = options_.dflash_dir;
-                ta.rank0_draft_head   = weights_.draft_head();
-                ta.rank0_draft_vocab  = weights_.draft_vocab();
-                ta.rank0_lm_head_full = weights_.lm_head_full();
+            if (dp_df_env && has_dflash && weights_.draft_head().codes != nullptr) {
+                ta.dflash_dir           = options_.dflash_dir;
+                ta.rank0_draft_head     = weights_.draft_head();
+                ta.rank0_draft_vocab    = weights_.draft_vocab();
+                ta.rank0_lm_head_full   = weights_.lm_head_full();
+                ta.rank0_dflash_topk_ws = workspace_->get().dflash_topk_ws;
             }
             tp2_worker_          = std::make_unique<Tp2Worker>(ta);
             CUDA_CHECK(cudaSetDevice(0));
@@ -475,6 +476,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.weights            = &weights_;
     ctx.tp2                = tp2_worker_ ? &tp2_worker_->rank0_comm() : nullptr;
     ctx.tp2_full_logits_r0 = tp2_worker_ ? workspace_->get().logits : nullptr;
+    ctx.tp2_dflash_topk_ws_r0 =
+        (tp2_worker_ && tp2_worker_->has_dflash()) ? workspace_->get().dflash_topk_ws : nullptr;
     ctx.state            = state_;
     ctx.ws               = &workspace_->get();
     ctx.ple_rows         = ple_in_vram() ? nullptr : ple_staging_device();

@@ -282,6 +282,7 @@ void Tp2Worker::do_init() {
     ctx.weights            = &weights_;
     ctx.tp2                = &comm_->rank(1);
     ctx.tp2_full_logits_r0 = init_args_.rank0_full_logits;
+    ctx.tp2_dflash_topk_ws_r0 = dp_dflash_on ? init_args_.rank0_dflash_topk_ws : nullptr;
     ctx.state              = state_;
     ctx.ws                 = &workspace_->get();
     ctx.ple_rows           = ple_dev_[0];
@@ -409,6 +410,7 @@ void Tp2Worker::do_first_token_lm_head() {
 }
 
 void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, bool is_tree,
+                                bool draft, bool dflash_use_draft_head,
                                 const StepInDev* in_mapped_r1, const uint32_t* ple_ready_mapped_r1) {
     PeerStepSlot& sl = step_slots_[std::size_t(active_slot_)];
     Workspace& ws    = workspace_->get();
@@ -455,7 +457,12 @@ void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, 
     } else {
         forward_->lm_head(ws.mix, T, ws.logits, stream_);
     }
+    const bool shard_df = draft && forward_->dflash_tp2_shard_active();
     if (T == 1) {
+        if (shard_df) {
+            kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 1, nullptr,
+                                   &sl.out_dev->anchor, stream_);
+        }
         step_clear_gdn_pending(state_->gdn_records(0).pending, stream_);
         if (dflash_weights_.loaded()) {
             if (df_bg) forward_->join_background(stream_);
@@ -466,12 +473,17 @@ void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, 
                 forward_->dflash_context_materialize(T, &sl.in_dev->positions[0], one_dev_, 0,
                                                      stream_);
             }
+            if (shard_df) {
+                forward_->dflash_draft_block_r1(&sl.out_dev->anchor, &sl.in_dev->positions[0],
+                                                one_dev_, dflash_use_draft_head, stream_);
+            }
         }
     } else if (is_tree) {
-        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 5, nullptr,
+        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 6, nullptr,
                                sl.out_dev->bcast_commit, stream_);
         const int32_t* n_commit_ptr = &sl.out_dev->bcast_commit[0];
         const int8_t* win_nodes_ptr = reinterpret_cast<const int8_t*>(&sl.out_dev->bcast_commit[1]);
+        const int32_t* anchor_ptr   = &sl.out_dev->bcast_commit[5];
         if (df_bg) forward_->join_background(stream_);
         step_record_gdn_pending(sl.out_dev, state_->gdn_records(0).pending, stream_, true);
         kernels::ple_fold(state_->ple_conv_state(), ws.c_record, n_commit_ptr, T, stream_,
@@ -486,9 +498,13 @@ void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, 
                 forward_->dflash_context_materialize(T, &sl.in_dev->positions[0], n_commit_ptr, 0,
                                                      stream_);
             }
+            if (shard_df) {
+                forward_->dflash_draft_block_r1(anchor_ptr, &sl.in_dev->positions[0], n_commit_ptr,
+                                                dflash_use_draft_head, stream_);
+            }
         }
     } else {
-        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 1, nullptr,
+        kernels::tp2_bcast_i32(comm_->rank(1), /*flag_idx=*/81, 3, nullptr,
                                &sl.out_dev->licensed_count, stream_);
         if (df_bg) forward_->join_background(stream_);
         step_record_gdn_pending(sl.out_dev, state_->gdn_records(0).pending, stream_, false);
@@ -501,6 +517,11 @@ void Tp2Worker::enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, 
             } else {
                 forward_->dflash_context_materialize(T, &sl.in_dev->positions[0],
                                                      &sl.out_dev->licensed_count, 0, stream_);
+            }
+            if (shard_df) {
+                forward_->dflash_draft_block_r1(&sl.out_dev->anchor, &sl.in_dev->positions[0],
+                                                &sl.out_dev->licensed_count, dflash_use_draft_head,
+                                                stream_);
             }
         }
     }
@@ -553,7 +574,7 @@ void Tp2Worker::do_step() {
     }
     if (a.use_graph && !graph) {
         DecodeGraphDefinition def;
-        def.capture(stream_, [&] { enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, in_mapped_r1, ple_ready_r1); });
+        def.capture(stream_, [&] { enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, a.draft, a.dflash_use_draft_head, in_mapped_r1, ple_ready_r1); });
         graph = std::make_unique<DecodeGraphExecutable>();
         graph->instantiate(def);
         graph->upload(stream_);
@@ -562,7 +583,7 @@ void Tp2Worker::do_step() {
     if (a.use_graph) {
         graph->launch(stream_);
     } else {
-        enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, in_mapped_r1, ple_ready_r1);
+        enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, a.draft, a.dflash_use_draft_head, in_mapped_r1, ple_ready_r1);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -596,7 +617,7 @@ void Tp2Worker::do_warmup_step() {
     auto& graph = sl.graphs[gbank][std::size_t(a.T)];
     if (!graph) {
         DecodeGraphDefinition def;
-        def.capture(stream_, [&] { enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, in_mapped_r1, ple_ready_r1); });
+        def.capture(stream_, [&] { enqueue_step_r1(a.T, a.async_ple, a.sharded_greedy, a.is_tree, a.draft, a.dflash_use_draft_head, in_mapped_r1, ple_ready_r1); });
         graph = std::make_unique<DecodeGraphExecutable>();
         graph->instantiate(def);
         graph->upload(stream_);

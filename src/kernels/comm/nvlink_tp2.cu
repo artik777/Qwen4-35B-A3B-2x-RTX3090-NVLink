@@ -309,6 +309,7 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
 // Eliminates the 2-hop flag+remote-read RTT: each thread pushes 4 atomic 64-bit {data, tag}
 // packets over NVLink4 to peer's local VRAM, overlaps flight with loading X & next_hc_norm,
 // then polls ONLY local L2/VRAM until peer's 4 packets arrive. 100% bit-exact (0.00e+00 diff).
+template <bool HasInject>
 __global__ void __launch_bounds__(256)
 tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
                                        std::uint64_t* __restrict__ ll16_self,
@@ -351,7 +352,7 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
         n0_s[s]         = *reinterpret_cast<const float4*>(np);
         n1_s[s]         = *reinterpret_cast<const float4*>(np + 4);
     }
-    if (next_inject != nullptr && next_inj_out != nullptr) {
+    if constexpr (HasInject) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
 #pragma unroll
@@ -441,7 +442,7 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
         }
         *reinterpret_cast<uint4*>(xnb + s * kH) = *reinterpret_cast<const uint4*>(bv);
 
-        if (next_inject != nullptr && next_inj_out != nullptr) {
+        if constexpr (HasInject) {
 #pragma unroll
             for (int r = 0; r < kStreams; ++r) {
                 const uint4 iw = *reinterpret_cast<const uint4*>(
@@ -455,7 +456,7 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
         }
     }
 
-    if (next_inject != nullptr && next_inj_out != nullptr) {
+    if constexpr (HasInject) {
         const float inj_red = warp_sum4(inj_acc[0], inj_acc[1], inj_acc[2], inj_acc[3], lane);
         if ((lane & 7) == 0) s_inj[lane >> 3][warp] = inj_red;
         __syncthreads();
@@ -467,6 +468,45 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
                 2.0f / (1.0f + expf(-v * 0.25f));
         }
     }
+}
+
+__global__ void __launch_bounds__(256)
+tp2_allreduce_bf16_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
+                               std::uint64_t* __restrict__ ll16_self,
+                               std::uint64_t* __restrict__ ll16_peer,
+                               const std::uint32_t* __restrict__ step_seq, int flag_idx,
+                               __nv_bfloat16* __restrict__ dst) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int d0  = tid * 8;
+    const std::uint32_t tag = (*step_seq) * 256u + static_cast<std::uint32_t>(flag_idx) + 1u;
+    const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
+    const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
+
+    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    const std::uint64_t tag_hi = static_cast<std::uint64_t>(tag) << 32;
+    st_relaxed_sys_u64(tx + 0 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.x));
+    st_relaxed_sys_u64(tx + 1 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.y));
+    st_relaxed_sys_u64(tx + 2 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.z));
+    st_relaxed_sys_u64(tx + 3 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.w));
+
+    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
+    std::uint64_t r0, r1, r2, r3;
+    while (true) { r0 = ld_relaxed_sys_u64(rx + 0 * 256); if (static_cast<std::uint32_t>(r0 >> 32) == tag) break; }
+    while (true) { r1 = ld_relaxed_sys_u64(rx + 1 * 256); if (static_cast<std::uint32_t>(r1 >> 32) == tag) break; }
+    while (true) { r2 = ld_relaxed_sys_u64(rx + 2 * 256); if (static_cast<std::uint32_t>(r2 >> 32) == tag) break; }
+    while (true) { r3 = ld_relaxed_sys_u64(rx + 3 * 256); if (static_cast<std::uint32_t>(r3 >> 32) == tag) break; }
+
+    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
+                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    float a[8], b[8];
+    unpack_bf16x8(a_raw, a);
+    unpack_bf16x8(b_raw, b);
+    __nv_bfloat16 out[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out[j] = __float2bfloat16_rn(a[j] + b[j]);
+    *reinterpret_cast<uint4*>(dst + static_cast<std::size_t>(t) * kH + d0) =
+        *reinterpret_cast<const uint4*>(out);
 }
 
 __global__ void __launch_bounds__(256)
@@ -775,9 +815,15 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
                                  float* next_inj_out, cudaStream_t stream) {
     const int slot = ar_idx & (kTp2RingSlots - 1);
     if (T <= kTp2Ll16MaxT && use_tp2_ll16() && comm.ll16_self[slot] != nullptr) {
-        tp2_fused_ar_gr_write_norm_ll16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
-            comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq,
-            ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out);
+        if (next_inject != nullptr && next_inj_out != nullptr) {
+            tp2_fused_ar_gr_write_norm_ll16_kernel<true><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq,
+                ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out);
+        } else {
+            tp2_fused_ar_gr_write_norm_ll16_kernel<false><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq,
+                ar_idx, inj, X, next_hc_norm, nullptr, Xn, nullptr);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -788,6 +834,15 @@ void tp2_allreduce_gr_write_norm(const Tp2RankComm& comm, int ar_idx, int T, con
     tp2_fused_ar_gr_write_norm_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
         comm.ar_self[slot], comm.ar_peer[slot], comm.flags_self, comm.flags_peer, comm.step_seq,
         ar_idx, inj, X, next_hc_norm, next_inject, Xn, next_inj_out, single_launch);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp2_allreduce_bf16_ll16(const Tp2RankComm& comm, int ar_idx, int T, __nv_bfloat16* dst,
+                             cudaStream_t stream) {
+    const int slot = ar_idx & (kTp2RingSlots - 1);
+    tp2_allreduce_bf16_ll16_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+        comm.ar_self[slot], comm.ll16_self[slot], comm.ll16_peer[slot], comm.step_seq, ar_idx,
+        dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

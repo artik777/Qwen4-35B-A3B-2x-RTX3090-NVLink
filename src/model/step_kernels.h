@@ -49,7 +49,7 @@ struct alignas(16) StepOutDev {
   float target_gap[kStepMaxTokens];  // optional diagnostics: top-1 minus top-2 before MTP
   float draft_conf[kStepMaxTokens];           // q of each next draft under its proposal
   float draft_conf_expected[kStepMaxTokens];  // sum_x q(x)^2 of each proposal
-  int32_t bcast_commit[5];           // [0]=licensed_count, [1..4]=packed int8_t win_nodes[16]
+  int32_t bcast_commit[6];           // [0]=licensed_count, [1..4]=win_nodes[16], [5]=anchor
   int32_t root_top4_ids[4];          // top-4 greedy root candidates from dists[0]
   float root_top4_probs[4];          // softmax probs of top-4 greedy root candidates
 };

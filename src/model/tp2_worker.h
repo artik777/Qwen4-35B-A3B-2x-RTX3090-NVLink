@@ -52,6 +52,7 @@ struct Tp2InitArgs {
     Fp8Weight rank0_draft_head     = {};
     const int32_t* rank0_draft_vocab = nullptr;
     Fp8Weight rank0_lm_head_full   = {};
+    unsigned long long* rank0_dflash_topk_ws = nullptr;
 };
 
 struct Tp2PrefillArgs {
@@ -78,6 +79,8 @@ struct Tp2StepArgs {
     bool async_ple                = true;
     bool sharded_greedy           = false;
     bool is_tree                  = false;
+    bool draft                    = false;
+    bool dflash_use_draft_head    = true;
     const void* in_host_ptr       = nullptr;  // MappedHostBuffer data() from StepRunner
     const void* ple_ready_host    = nullptr;  // MappedHostBuffer data() of ple_ready_flag
     int32_t ensure_cap            = 0;
@@ -120,6 +123,7 @@ public:
     Tp2Worker& operator=(const Tp2Worker&) = delete;
 
     [[nodiscard]] const kernels::Tp2RankComm& rank0_comm() const noexcept { return comm_->rank(0); }
+    [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const kernels::Tp2RankComm& rank1_comm() const noexcept { return comm_->rank(1); }
     [[nodiscard]] bool has_dp_dflash() const noexcept { return dflash_weights_.loaded(); }
 
@@ -164,6 +168,7 @@ private:
     void do_batch_verify();
     void do_warmup_batch_verify();
     void enqueue_step_r1(int32_t T, bool async_ple, bool sharded_greedy, bool is_tree,
+                         bool draft, bool dflash_use_draft_head,
                          const StepInDev* in_mapped_r1, const uint32_t* ple_ready_mapped_r1);
     void enqueue_batch_step_r1(int32_t B, bool async_ple, bool sharded_greedy,
                                const BatchStepInDev* in_mapped_r1,

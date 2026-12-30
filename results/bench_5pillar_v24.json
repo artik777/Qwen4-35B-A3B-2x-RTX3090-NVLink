@@ -1,0 +1,139 @@
+{
+  "c1": {
+    "code": {
+      "decode_tps": 524.2,
+      "e2e_tps": 513.9,
+      "ttft_ms": 21.9,
+      "runs": [
+        524.2,
+        517.8,
+        761.0
+      ]
+    },
+    "prose": {
+      "decode_tps": 364.7,
+      "e2e_tps": 360.0,
+      "ttft_ms": 22.2,
+      "runs": [
+        364.7,
+        370.8,
+        348.7
+      ]
+    },
+    "structured": {
+      "decode_tps": 522.3,
+      "e2e_tps": 510.6,
+      "ttft_ms": 23.5,
+      "runs": [
+        778.2,
+        522.3,
+        511.9
+      ]
+    }
+  },
+  "prefill": {
+    "4096": {
+      "target": 4096,
+      "actual_tokens": 3798,
+      "tok_s": 15165.3,
+      "ttft_s": 0.25
+    },
+    "8192": {
+      "target": 8192,
+      "actual_tokens": 7636,
+      "tok_s": 15732.0,
+      "ttft_s": 0.485
+    },
+    "16384": {
+      "target": 16384,
+      "actual_tokens": 15314,
+      "tok_s": 14829.0,
+      "ttft_s": 1.033
+    },
+    "32768": {
+      "target": 32768,
+      "actual_tokens": 30698,
+      "tok_s": 14457.4,
+      "ttft_s": 2.123
+    }
+  },
+  "concurrency": {
+    "c4_code": {
+      "conc": 4,
+      "median_e2e": 1165.2,
+      "peak_e2e": 1302.0,
+      "ttft_p50_s": 0.055,
+      "rounds": [
+        1097.8,
+        1165.2,
+        1302.0
+      ]
+    },
+    "c8_code": {
+      "conc": 8,
+      "median_e2e": 1327.5,
+      "peak_e2e": 1595.6,
+      "ttft_p50_s": 0.099,
+      "rounds": [
+        1271.9,
+        1595.6,
+        1327.5
+      ]
+    },
+    "c16_code": {
+      "conc": 16,
+      "median_e2e": 2376.2,
+      "peak_e2e": 2386.7,
+      "ttft_p50_s": 0.197,
+      "rounds": [
+        2326.6,
+        2376.2,
+        2386.7
+      ]
+    },
+    "c32_code": {
+      "conc": 32,
+      "median_e2e": 3262.3,
+      "peak_e2e": 3294.4,
+      "ttft_p50_s": 0.307,
+      "rounds": [
+        3262.3,
+        3294.4,
+        3146.7
+      ]
+    },
+    "c32_structured": {
+      "conc": 32,
+      "median_e2e": 3173.5,
+      "peak_e2e": 3322.6,
+      "ttft_p50_s": 0.333,
+      "rounds": [
+        2735.1,
+        3173.5,
+        3322.6
+      ]
+    },
+    "c32_prose": {
+      "conc": 32,
+      "median_e2e": 2097.8,
+      "peak_e2e": 2117.8,
+      "ttft_p50_s": 0.31,
+      "rounds": [
+        2028.4,
+        2097.8,
+        2117.8
+      ]
+    },
+    "c32_mixed": {
+      "conc": 32,
+      "median_e2e": 2142.2,
+      "peak_e2e": 2188.5,
+      "ttft_p50_s": 0.336,
+      "rounds": [
+        2097.9,
+        2188.5,
+        2142.2
+      ]
+    }
+  }
+}
