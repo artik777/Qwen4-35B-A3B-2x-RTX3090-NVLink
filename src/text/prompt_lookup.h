@@ -33,6 +33,14 @@ public:
     // one that no longer extends the indexed tokens is indexed again from the start.
     std::uint32_t propose(std::span<const TokenId> context, std::span<TokenId> out);
 
+    // Const suffix tail-extension: given committed `context` followed by tentative `extra` drafts,
+    // probes in-context and cross-request suffix tables (windows 8 and 4) without mutating state,
+    // returning continuation tokens only when backward match length >= min_match.
+    [[nodiscard]] std::uint32_t propose_tail(std::span<const TokenId> context,
+                                             std::span<const TokenId> extra,
+                                             std::span<TokenId> out,
+                                             std::size_t min_match = 4) const;
+
     // Appends a completed model output into the cross-request suffix cache so future requests
     // (e.g. repeated tool-call schemas, boilerplate, or regenerated files across sessions) can
     // reuse its continuations. Separated by a sentinel so matches never bleed across requests.
@@ -61,6 +69,7 @@ public:
     [[nodiscard]] bool last_proposal_from_history() const noexcept {
         return proposal_source_ == ProposalSource::History;
     }
+    [[nodiscard]] std::size_t last_match_len() const noexcept { return proposal_match_; }
 
 private:
     enum class ProposalSource : std::uint8_t { None = 0, Context = 1, History = 2 };

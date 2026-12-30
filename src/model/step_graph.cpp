@@ -210,7 +210,7 @@ void StepRunner::warmup_graphs() {
         if (ct && std::strtof(ct, nullptr) > 0.0f) {
             widths = {1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15};
         } else {
-            widths = {1, 2, 3, 4, 5, 6, 7, 8};
+            widths = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
         }
     } else {
         widths = {1};

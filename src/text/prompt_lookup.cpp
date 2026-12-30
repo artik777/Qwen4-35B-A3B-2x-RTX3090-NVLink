@@ -324,6 +324,101 @@ std::uint32_t PromptLookup::propose(std::span<const TokenId> context, std::span<
     return 0;
 }
 
+
+std::uint32_t PromptLookup::propose_tail(std::span<const TokenId> context,
+                                         std::span<const TokenId> extra,
+                                         std::span<TokenId> out,
+                                         std::size_t min_match) const {
+    const std::size_t ctx_len = context.size();
+    const std::size_t ext_len = extra.size();
+    const std::size_t total   = ctx_len + ext_len;
+    if (total < min_match || out.empty()) return 0;
+
+    auto token_at = [&](std::size_t idx) -> TokenId {
+        return idx < ctx_len ? context[idx] : extra[idx - ctx_len];
+    };
+
+    // 1. Probe in-context tables (windows 8, 4).
+    if (indexed_ > 0) {
+        for (std::size_t w = 0; w < 2; ++w) {
+            const std::uint32_t size = kWindows[w];
+            if (total < size + 1 || size > 8) continue;
+            TokenId suffix[8];
+            for (std::uint32_t i = 0; i < size; ++i) suffix[i] = token_at(total - size + i);
+            const std::uint32_t end1 = tables_[w].find(window_hash(suffix, size));
+            if (end1 == 0) continue;
+            const std::size_t end = end1 - 1;
+            if (end + 1 < size || end >= ctx_len) continue;
+            bool exact = true;
+            for (std::uint32_t i = 0; i < size; ++i) {
+                if (context[end + 1 - size + i] != suffix[i]) { exact = false; break; }
+            }
+            if (!exact) continue;
+            std::size_t match = size;
+            while (match < kMatchLimit && match <= end && match < total &&
+                   context[end - match] == token_at(total - 1 - match)) {
+                ++match;
+            }
+            if (match < min_match) continue;
+            const std::size_t count = out.size();
+            const std::size_t period = total - 1 - end;
+            for (std::size_t j = 0; j < count; ++j) {
+                const std::size_t src = end + 1 + j;
+                if (src < total) {
+                    out[j] = token_at(src);
+                } else if (period > 0 && j >= period) {
+                    out[j] = out[j - period];
+                } else {
+                    return static_cast<std::uint32_t>(j);
+                }
+            }
+            return static_cast<std::uint32_t>(count);
+        }
+    }
+
+    // 2. Probe cross-request output history (windows 8, 4).
+    if (history_enabled_ && hist_pos_ > 0 && total >= kHistoryWindows.back()) {
+        const std::uint64_t hist_min =
+            hist_pos_ > kHistoryCapacity ? hist_pos_ - kHistoryCapacity : 0;
+        for (std::size_t w = 0; w < kHistoryWindows.size(); ++w) {
+            const std::uint32_t size = kHistoryWindows[w];
+            if (total < size || size > 8) continue;
+            TokenId suffix[8];
+            for (std::uint32_t i = 0; i < size; ++i) suffix[i] = token_at(total - size + i);
+            const std::uint64_t end1 = hist_tables_[w].find(window_hash(suffix, size));
+            if (end1 == 0) continue;
+            const std::uint64_t end = end1 - 1;
+            if (end + 1 < size || (end + 1 - size) < hist_min) continue;
+            if (end + 1 >= hist_pos_) continue;
+            if (hist_ring_[(end + 1) & kHistoryMask] == kHistorySentinel) continue;
+            bool exact = true;
+            for (std::uint32_t i = 0; i < size; ++i) {
+                if (hist_ring_[(end + 1 - size + i) & kHistoryMask] != suffix[i]) {
+                    exact = false;
+                    break;
+                }
+            }
+            if (!exact) continue;
+            std::size_t match = size;
+            while (match < kMatchLimit && end >= match && (end - match) >= hist_min &&
+                   total - 1 >= match) {
+                const TokenId ht = hist_ring_[(end - match) & kHistoryMask];
+                if (ht == kHistorySentinel || ht != token_at(total - 1 - match)) break;
+                ++match;
+            }
+            if (match < min_match) continue;
+            std::size_t count = 0;
+            while (count < out.size() && end + 1 + count < hist_pos_) {
+                const TokenId tok = hist_ring_[(end + 1 + count) & kHistoryMask];
+                if (tok == kHistorySentinel) break;
+                out[count++] = tok;
+            }
+            if (count > 0) return static_cast<std::uint32_t>(count);
+        }
+    }
+    return 0;
+}
+
 void PromptLookup::observe(std::span<const TokenId> committed) {
     if (proposal_window_ < 0 || proposal_source_ == ProposalSource::None) { return; }
     const std::size_t limit = std::min(proposal_.size(), committed.size());

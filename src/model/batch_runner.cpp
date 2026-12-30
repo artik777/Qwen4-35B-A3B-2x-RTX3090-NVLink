@@ -598,16 +598,17 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
     const int32_t wmax = std::size_t(B) < widths.size() ? widths[std::size_t(B)] : 1;
     if (wmax <= 1) continue;
     const int32_t W = std::min({wmax, k::kMaxBatchWidth, kMaxVerifyRows / B});
-    if (W >= 1) {
-      verify_graph(B, W, host_ple, sharded_greedy);
+    auto warm_one = [&](int32_t wt) {
+      if (wt < 1 || wt > k::kMaxBatchWidth || B * wt > kMaxVerifyRows) return;
+      verify_graph(B, wt, host_ple, sharded_greedy);
       if (tp2 != nullptr) {
         Tp2BatchVerifyArgs wa{};
         wa.B               = B;
-        wa.W               = W;
+        wa.W               = wt;
         wa.use_graph       = true;
         wa.async_ple       = host_ple;
         wa.sharded_greedy  = sharded_greedy;
-        wa.dp_dflash       = (W > 1) && batched_draft_ && (B >= 4) && tp2->has_dp_dflash();
+        wa.dp_dflash       = (wt > 1) && batched_draft_ && (B >= 4) && tp2->has_dp_dflash();
         wa.vin_host_ptr    = vin_host_;
         wa.vple_ready_host = host_ple ? const_cast<uint32_t*>(vple_ready_host_) : nullptr;
         wa.r0_supp_dev     = supp_dev_;
@@ -615,6 +616,15 @@ int64_t BatchRunner::warmup_verify_graphs(int32_t max_batch, std::span<const int
         wa.r0_dists_local  = dists_local_;
         wa.r0_cfg_local    = cfg_local_;
         tp2->warmup_batch_verify(wa);
+      }
+    };
+    if (W >= 1) {
+      warm_one(W);
+      if (B >= 17 && W >= 6) {
+        warm_one(4);
+        warm_one(3);
+      } else if (B == 16 && W >= 6) {
+        warm_one(4);
       }
     }
     if (B * k::kMaxBatchWidth <= kMaxVerifyRows) {

@@ -93,7 +93,7 @@ class SpeculationController {
   static constexpr int kMaxMtpDrafts = 3;
   static constexpr int kMaxDflashDrafts = 15;
   static constexpr int kMaxModelDrafts = 15;
-  static constexpr int kMaxLookupDrafts = 7;
+  static constexpr int kMaxLookupDrafts = 15;
   static constexpr std::array<int, 3> kLookupWindows{8, 4, 2};
   static constexpr std::array<double, kMaxModelDrafts> kMtpAcceptance{
       0.7, 0.65, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.18, 0.15, 0.12};

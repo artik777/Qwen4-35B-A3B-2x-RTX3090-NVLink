@@ -571,8 +571,10 @@ private:
     // round of B requests (anchor + up to W - 1 drafts each); 1 = plain batched decode.
     bool batch_verify_ = false;
     std::array<int, model::kBatchMaxRows + 1> batch_width_{};
-    float batch_tok_ema_ = 3.6f;
-    bool batch_w_low_    = false;
+    float batch_tok_ema_ = 3.8f;
+    float batch_cap_ema_ = 0.35f;
+    int batch_w_tier_    = 6;
+    Clock::time_point batch_w_last_t_{};
     std::unique_ptr<engine::SpeculationController> controller_;
     using VisionSpan = engine::VisionSpan;
     struct SlotContext {
@@ -1549,6 +1551,7 @@ void Engine::Impl::process(RequestState& rq) {
             if (lookup_enabled && kmax_look > 0) {
                 look_n = static_cast<int>(lookup_.propose(
                     seq_, std::span<TokenId>(look.data(), std::size_t(kmax_look))));
+                if (look_n > 7 && lookup_.last_match_len() < 8) look_n = 7;
                 if (look_n > 0) look_p = std::exp(lookup_.log_probability());
             }
             const engine::SpecDecision choice =
@@ -1557,16 +1560,36 @@ void Engine::Impl::process(RequestState& rq) {
                                     std::span<const float>(mtp_conf_expected.data(),
                                                            std::size_t(mtp_available)));
             record_timed();
+            std::array<std::int32_t, model::kStepMaxTokens> ext_buf{};
             std::span<const std::int32_t> drafts;
+            bool is_mtp_step = (choice.source == engine::SpecSource::Mtp);
+            int draft_k      = choice.k;
             if (choice.source == engine::SpecSource::Mtp) {
                 drafts = std::span<const std::int32_t>(mtp_drafts.data(), std::size_t(choice.k));
+                static const bool suffix_ext_en = [] {
+                    const char* v = std::getenv("QWENGINE_SUFFIX_EXTEND");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (suffix_ext_en && lookup_enabled && runner_->raw_greedy(0) &&
+                    choice.k == 7 && kmax_step >= 11 &&
+                    mtp_conf[std::size_t(choice.k - 1)] >= 0.55f) {
+                    const int room = std::min(8, kmax_step - choice.k);
+                    std::copy_n(mtp_drafts.begin(), choice.k, ext_buf.begin());
+                    const int tn = static_cast<int>(lookup_.propose_tail(
+                        seq_, std::span<const TokenId>(ext_buf.data(), std::size_t(choice.k)),
+                        std::span<TokenId>(ext_buf.data() + choice.k, std::size_t(room)), 8));
+                    if (tn >= 4) {
+                        draft_k     = choice.k + tn;
+                        drafts      = std::span<const std::int32_t>(ext_buf.data(), std::size_t(draft_k));
+                        is_mtp_step = false;
+                    }
+                }
             } else if (choice.source == engine::SpecSource::Lookup) {
                 drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
             }
 
-            const model::StepResult r =
-                runner_->step(anchor, drafts, choice.source == engine::SpecSource::Mtp);
-            const int width = 1 + choice.k;
+            const model::StepResult r = runner_->step(anchor, drafts, is_mtp_step);
+            const int width = 1 + draft_k;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
             timed = {width, r.seconds};
@@ -1574,7 +1597,7 @@ void Engine::Impl::process(RequestState& rq) {
             ++result.speculative.rounds;
             switch (choice.source) {
             case engine::SpecSource::Mtp:
-                controller_->record_mtp_outcome(choice.k, r.accepted);
+                controller_->record_mtp_outcome(choice.k, std::min(r.accepted, choice.k));
                 ++result.speculative.mtp_rounds;
                 result.speculative.mtp_drafted += std::uint64_t(choice.k);
                 result.speculative.mtp_accepted += std::uint64_t(r.accepted);
@@ -2579,6 +2602,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
     if (ar.lookup_enabled && kmax_look > 0) {
         look_n = static_cast<int>(
             propose_lookup(ar, sc.seq, std::span<TokenId>(look.data(), std::size_t(kmax_look))));
+        if (look_n > 7 && lookup_.last_match_len() < 8) look_n = 7;
         if (look_n > 0) look_p = std::exp(lookup_.log_probability());
     }
     const engine::SpecDecision choice = ctrl.decide(
@@ -2586,16 +2610,36 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
         std::span<const float>(ar.mtp_conf.data(), std::size_t(ar.mtp_available)),
         std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)));
     ar.record_timed(ctrl);
+    std::array<std::int32_t, model::kStepMaxTokens> ext_buf{};
     std::span<const std::int32_t> drafts;
+    bool is_mtp_step = (choice.source == engine::SpecSource::Mtp);
+    int draft_k      = choice.k;
     if (choice.source == engine::SpecSource::Mtp) {
         drafts = std::span<const std::int32_t>(ar.mtp_drafts.data(), std::size_t(choice.k));
+        static const bool suffix_ext_en = [] {
+            const char* v = std::getenv("QWENGINE_SUFFIX_EXTEND");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (suffix_ext_en && ar.lookup_enabled && runner_->raw_greedy(ar.slot) &&
+            choice.k == 7 && kmax_step >= 11 &&
+            ar.mtp_conf[std::size_t(choice.k - 1)] >= 0.55f) {
+            const int room = std::min(8, kmax_step - choice.k);
+            std::copy_n(ar.mtp_drafts.begin(), choice.k, ext_buf.begin());
+            const int tn = static_cast<int>(lookup_.propose_tail(
+                sc.seq, std::span<const TokenId>(ext_buf.data(), std::size_t(choice.k)),
+                std::span<TokenId>(ext_buf.data() + choice.k, std::size_t(room)), 8));
+            if (tn >= 4) {
+                draft_k     = choice.k + tn;
+                drafts      = std::span<const std::int32_t>(ext_buf.data(), std::size_t(draft_k));
+                is_mtp_step = false;
+            }
+        }
     } else if (choice.source == engine::SpecSource::Lookup) {
         drafts = std::span<const std::int32_t>(look.data(), std::size_t(choice.k));
     }
 
-    const model::StepResult r =
-        runner_->step(ar.anchor, drafts, choice.source == engine::SpecSource::Mtp);
-    const int width = 1 + choice.k;
+    const model::StepResult r = runner_->step(ar.anchor, drafts, is_mtp_step);
+    const int width = 1 + draft_k;
     ++local_.decode_steps;
     local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
     local_.decode_seconds += r.seconds;
@@ -2604,7 +2648,7 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
     ++ar.result.speculative.rounds;
     switch (choice.source) {
     case engine::SpecSource::Mtp:
-        ctrl.record_mtp_outcome(choice.k, r.accepted);
+        ctrl.record_mtp_outcome(choice.k, std::min(r.accepted, choice.k));
         ++ar.result.speculative.mtp_rounds;
         ar.result.speculative.mtp_drafted += std::uint64_t(choice.k);
         ar.result.speculative.mtp_accepted += std::uint64_t(r.accepted);
@@ -2670,8 +2714,20 @@ void Engine::Impl::step_decode_batch(std::span<ActiveRequest* const> members) {
         const char* v = std::getenv("QWENGINE_ADAPTIVE_BATCH_W");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (adaptive_w && B >= 17 && wmax >= 6 && batch_w_low_) {
-        wmax = 4;
+    if (adaptive_w && B >= 13 && wmax >= 6) {
+        const Clock::time_point now = Clock::now();
+        if (batch_w_last_t_ == Clock::time_point{} ||
+            seconds_between(batch_w_last_t_, now) > 0.25) {
+            batch_w_tier_  = 6;
+            batch_tok_ema_ = 3.10f;
+            batch_cap_ema_ = 0.25f;
+        }
+        batch_w_last_t_ = now;
+        if (B >= 17) {
+            wmax = std::min(wmax, batch_w_tier_);
+        } else if (batch_w_tier_ <= 4) {
+            wmax = std::min(wmax, 4);
+        }
     }
     if (wmax > 1) {
         // Every row of a verify step needs room: p0 + W + 1 <= max_context.
@@ -2838,6 +2894,18 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
             pl.k   = std::min({ar.mtp_available, cap, ctrl.max_mtp()});
             pl.mtp = pl.k > 0;
             std::copy_n(ar.mtp_drafts.begin(), pl.k, e.drafts);
+            if (pl.mtp && pl.k < cap && ar.lookup_enabled && !ar.relaxed_verify &&
+                runner_->raw_greedy(ar.slot)) {
+                auto& sc = slot_ctx_[static_cast<std::size_t>(ar.slot)];
+                bind_lookup(ar.slot);
+                const int tn = static_cast<int>(lookup_.propose_tail(
+                    sc.seq, std::span<const TokenId>(e.drafts, std::size_t(pl.k)),
+                    std::span<TokenId>(e.drafts + pl.k, std::size_t(cap - pl.k)), 4));
+                if (tn > 0) {
+                    pl.k += tn;
+                    pl.mtp = false;
+                }
+            }
         }
         e.k             = pl.k;
         e.dflash_drafts = pl.mtp;
@@ -2889,15 +2957,37 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         }
         bstats_.last_end = t_end;
     }
-    if (B >= 17 && r.W >= 4) {
+    if (B >= 13 && r.W >= 3) {
         std::uint64_t sum_tok = 0;
-        for (std::size_t b = 0; b < B; ++b) sum_tok += std::uint64_t(r.results[b].count);
+        std::uint64_t sum_cap = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            sum_tok += std::uint64_t(r.results[b].count);
+            if (r.results[b].count >= r.W) ++sum_cap;
+        }
         const float mean_tok = float(sum_tok) / float(B);
-        batch_tok_ema_       = 0.80f * batch_tok_ema_ + 0.20f * mean_tok;
-        if (!batch_w_low_ && batch_tok_ema_ < 2.25f) {
-            batch_w_low_ = true;
-        } else if (batch_w_low_ && batch_tok_ema_ > 2.55f) {
-            batch_w_low_ = false;
+        const float cap_frac = float(sum_cap) / float(B);
+        batch_tok_ema_       = 0.65f * batch_tok_ema_ + 0.35f * mean_tok;
+        batch_cap_ema_       = 0.65f * batch_cap_ema_ + 0.35f * cap_frac;
+        if (batch_w_tier_ == 6) {
+            if (batch_tok_ema_ < 2.80f && batch_cap_ema_ < 0.22f) {
+                batch_w_tier_  = 4;
+                batch_tok_ema_ = 2.40f;
+                batch_cap_ema_ = 0.24f;
+            }
+        } else if (batch_w_tier_ == 4) {
+            if (B >= 17 && batch_tok_ema_ < 2.32f && batch_cap_ema_ < 0.22f) {
+                batch_w_tier_  = 3;
+                batch_cap_ema_ = 0.25f;
+            } else if (batch_cap_ema_ > 0.46f) {
+                batch_w_tier_  = 6;
+                batch_tok_ema_ = 3.50f;
+            }
+        } else if (batch_w_tier_ == 3) {
+            if (batch_cap_ema_ > 0.42f) {
+                batch_w_tier_  = 4;
+                batch_tok_ema_ = 2.70f;
+                batch_cap_ema_ = 0.30f;
+            }
         }
     }
 

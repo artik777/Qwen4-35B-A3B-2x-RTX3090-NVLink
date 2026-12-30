@@ -159,3 +159,16 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 |---|---|---|
 | **Wave 37B FP16 GDN Recurrent State** | Bit-exact on unit tests (`T=1`: `4,434 → 4,366 us`), but live HTTP A/B dropped HumanEval-164 C=8 (`155 → 152/164`) and regressed C8-Code (`1,437.5 → 1,260.8`, `-12.3%`), C16-Code (`-4.6%`), and 32K Prefill (`15.0K → 14.1K`) | Reverted completely |
 | **Wave 37A Raising `head4r` Cutoff (`QWENGINE_HEAD4R_MAX_ROWS=64` vs `< 64`)** | Improved C8-Code by `+3.1%` (`1,328 → 1,369`), but bisected as the exact cause of a 5-task Official HumanEval-164 C=8 drop (`155/164 → 150/164`) when switching `rows=64` away from `lm_head_int8` | Reverted to `< 64`; restored `154–155/164` C=8 & `151–152/164` C=1 immediately |
+
+## v2.7.0 Waves (Wave 38 + Reverted 38-Chain)
+
+| Wave | Optimization | Measured Result (`250 W/card`, 2× RTX 3090 NVLink) | Verification |
+|---|---|---|---|
+| **Wave 38 (`prompt_lookup.{h,cpp}`, `speculation.h`, `engine.cpp`, `batch_runner.cpp`, `step_graph.cpp`)** | Wide Suffix `kMaxLookupDrafts=15` (`T ≤ 16`, strict `match_len >= 8` gate) + const `PromptLookup::propose_tail` suffix tail-extension (solo `min_match=8, conf>=0.55` + batched free-slack fill) + pre-warmed `T=12, 16` solo & `W=3, 4` batch graphs + 3-tier adaptive batch `W ∈ {6, 4, 3}` (`mean_tok < 2.80` + cap-hit `p_last` EMA) | **5-Pillar Live HTTP (`results/bench_5pillar_v27.json`):** **C1 Code `607.0 tok/s`** (**ALL-TIME HIGH**, +3.6% vs v2.6 / +8.8% vs v2.5, TTFT `21.7 ms`), **Code-Edit C1 `901.9 tok/s`** (`0.57 s`), **C1 Prose peak `410.6 tok/s`** (all-time high linear Prose!), **C4-Code `1,090.2`** (+6.1%), **C32-Code `3,229.0`**, **C32-Prose `2,084.0`** (+3.3%, fixed `W=3` sweep hit `2,276.6` `+19.9%`), **C32-Mixed `2,182.2`** (+6.5%, peak `2,195.0`) | **Official HumanEval-164 C=8 `155/164 (94.5%)` (`18.7s`), C=1 `151/164 (92.1%)` (`34.5s`)**, Smoke PASS |
+
+### v2.7.0 Negative / Reverted Results
+
+| Experiment | Observed Result | Decision |
+|---|---|---|
+| **Wave 38A 2-Pass Blind DFlash-2 Cascade (`QWENGINE_DFLASH_CHAIN_TAU = 0.25..0.55`)** | Chaining `block=8` DFlash-2 without target taps for `d1..d7` accepted zero net extra tokens while increasing step latency, regressing C1 Code (`650 → 483–520`) and Structured (`694 → 514–531`) | Left default `0` (off) |
+| **Lowering `QWENGINE_INT8_A8_MIN_T` from `96 → 64`** | Regressed C32-Code (`3,068 → 2,615 tok/s`) and C32-Prose (`1,899 → 1,848`) | Kept `96` default |
