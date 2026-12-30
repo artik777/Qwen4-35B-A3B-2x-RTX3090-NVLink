@@ -148,6 +148,14 @@ public:
     ModelWeights& operator=(ModelWeights&&) noexcept = default;
 
     [[nodiscard]] const LayerWeights& layer(int i) const { return layers_.at(std::size_t(i)); }
+    [[nodiscard]] bool has_cp_peer() const noexcept { return cp_peer_dense_.bytes != 0; }
+    [[nodiscard]] const LayerWeights& peer_layer(int i) const { return peer_layers_.at(std::size_t(i)); }
+    [[nodiscard]] const void* expert_layer_raw(int i) const noexcept;
+    [[nodiscard]] const void* peer_expert_raw(int i) const noexcept { return peer_expert_raw_.at(std::size_t(i)); }
+    [[nodiscard]] int32_t cp_peer_expert_res_layers() const noexcept { return cp_peer_res_layers_; }
+    static std::uint64_t expert_layer_bytes() noexcept;
+    static kernels::Nvfp4Experts bind_expert_layer(void* base) noexcept;
+    void init_cp_peer_dense(const ModelWeights& peer, cudaStream_t stream);
     [[nodiscard]] const Fp8Weight& lm_head() const noexcept { return lm_head_; }
     [[nodiscard]] const Fp8Weight& lm_head_int8() const noexcept { return lm_head_int8_; }
     [[nodiscard]] const Fp8Weight& lm_head_full() const noexcept { return lm_head_full_.codes ? lm_head_full_ : lm_head_; }
@@ -173,7 +181,7 @@ public:
     }
     [[nodiscard]] std::uint64_t experts_vram_bytes() const noexcept { return experts_.bytes; }
     [[nodiscard]] std::uint64_t vram_bytes() const noexcept {
-        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes + lm_head_q4_buf_.bytes;
+        return dense_.bytes + bf16_.bytes + experts_.bytes + draft_.bytes + embed_dev_.bytes + lm_head_q4_buf_.bytes + cp_peer_dense_.bytes;
     }
     [[nodiscard]] std::uint64_t host_bytes() const noexcept { return embed_.size(); }
     [[nodiscard]] const WeightsLoadStats& stats() const noexcept { return stats_; }
@@ -190,6 +198,11 @@ private:
     Fp8Weight lm_head_full_;
     DeviceBuffer lm_head_q4_buf_;
     kernels::LmHeadQ4Weight lm_head_q4_;
+    DeviceBuffer cp_peer_dense_;
+    std::array<LayerWeights, dims::kLayers> peer_layers_{};
+    std::array<const void*, dims::kLayers> peer_expert_raw_{};
+    DeviceBuffer cp_peer_res_experts_;
+    int32_t cp_peer_res_layers_ = 0;
     MixerWeights mixer_;
     PleWeights ple_;
     MtpWeights mtp_;

@@ -72,6 +72,28 @@ struct Tp2PrefillArgs {
     uint8_t x_gather        = 0;  // XGatherMode
 };
 
+struct Tp2CpPrepareArgs {
+    int32_t needed_tokens = 0;
+    int32_t p0            = 0;
+    ModelState* r0_cp_st  = nullptr;
+};
+
+struct Tp2CpChunkArgs {
+    const int32_t* tokens        = nullptr;
+    int32_t T                    = 0;
+    int32_t p0                   = 0;
+    int32_t chunk_idx            = 0;
+    int32_t num_chunks           = 0;
+    uint32_t cp_epoch            = 0;
+    int32_t ple_prev1            = 0;
+    int32_t ple_prev2            = 0;
+    int32_t ple_slot             = 1;
+    int32_t rope_delta           = 0;
+    const ModelState* r0_active  = nullptr;
+    const ModelState* r0_cp      = nullptr;
+    float* r0_x                  = nullptr;
+};
+
 struct Tp2StepArgs {
     int32_t slot                  = 0;
     int32_t T                     = 1;
@@ -126,6 +148,13 @@ public:
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const kernels::Tp2RankComm& rank1_comm() const noexcept { return comm_->rank(1); }
     [[nodiscard]] bool has_dp_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] const ModelState* active_state() const noexcept { return state_; }
+    [[nodiscard]] ModelState* cp_peer_state() const noexcept { return cp_peer_state_.get(); }
+    [[nodiscard]] bool has_cp2() const noexcept { return cp2_ready_; }
+    void init_cp2(const ModelWeights* r0_weights);
+    void cp_prepare(const Tp2CpPrepareArgs& args);
+    void begin_cp_prefill_chunk(const Tp2CpChunkArgs& args);
 
     void bind_slot(int32_t slot);
     void reset_sequence();
@@ -148,6 +177,9 @@ private:
         BindSlot,
         ResetSeq,
         ResetGraphs,
+        InitCp2,
+        CpPrepare,
+        CpPrefillChunk,
         PrefillChunk,
         FirstTokenLmHead,
         Step,
@@ -160,6 +192,9 @@ private:
 
     void thread_main();
     void do_init();
+    void do_init_cp2();
+    void do_cp_prepare();
+    void do_cp_prefill_chunk();
     void do_prefill_chunk();
     void do_first_token_lm_head();
     void do_step();
@@ -190,6 +225,9 @@ private:
     Op op_                  = Op::None;
     int32_t arg_i32_        = 0;
     Tp2PrefillArgs pf_args_            = {};
+    const ModelWeights* cp_r0_weights_ = nullptr;
+    Tp2CpPrepareArgs cp_prep_args_     = {};
+    Tp2CpChunkArgs cp_chunk_args_      = {};
     Tp2StepArgs step_args_             = {};
     Tp2BatchStepArgs bstep_args_       = {};
     Tp2BatchVerifyArgs bverify_args_   = {};
@@ -217,6 +255,16 @@ private:
     std::unique_ptr<Forward> forward_;
     const uint8_t* ple_dev_[2] = {nullptr, nullptr};
     std::unique_ptr<PinnedHostBuffer> pf_stage_;
+    // D3 Context-Parallel (CP2) resources on GPU 1
+    bool cp2_ready_ = false;
+    std::unique_ptr<ModelState> cp_peer_state_;
+    DeviceBuffer cp_expert_ring_;
+    cudaStream_t cp_stream_        = nullptr;
+    cudaStream_t copy_stream_      = nullptr;
+    cudaEvent_t cp_attn_done_      = nullptr;
+    cudaEvent_t cp_expert_ready_[2] = {nullptr, nullptr};
+    cudaEvent_t cp_expert_free_[2]  = {nullptr, nullptr};
+    cudaEvent_t cp_done_           = nullptr;
 
     using GraphBank = std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>;
     struct PeerStepSlot {

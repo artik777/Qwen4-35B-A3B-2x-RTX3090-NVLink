@@ -148,4 +148,42 @@ void tp2_allgather_x_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStrea
 // 5. Gather only the last row (T - 1) of ws.X [1, 8192] FP32 from Rank 1 to Rank 0 (32 KB vs 67 MB).
 void tp2_gather_x_last_row_f32(const Tp2RankComm& comm, int flag_idx, int T, cudaStream_t stream);
 
+// -----------------------------------------------------------------------------
+// D3 Context-Parallel (CP2) 1-layer-staggered P2P state push & wait over NVLink4.
+// Uses comm.flags_self/peer[200 + layer] (layer in 0..39) with monotonic sequence
+// numbers so consecutive CP2 prefills never race or require global resets.
+inline constexpr int kTp2CpFlagBase = 200;
+inline constexpr int kTp2CpMaxSegs  = 12;
+
+struct CpSeg {
+    const void* src   = nullptr;
+    void* dst         = nullptr;
+    std::size_t bytes = 0;
+};
+
+struct CpLayerPushDesc {
+    int nsegs = 0;
+    CpSeg segs[kTp2CpMaxSegs]{};
+    void add(const void* src, void* dst, std::size_t bytes) noexcept {
+        if (bytes == 0 || src == nullptr || dst == nullptr || nsegs >= kTp2CpMaxSegs) return;
+        segs[nsegs++] = {src, dst, bytes};
+    }
+};
+
+// Spin until peer has pushed layer `layer` with sequence >= `seq`.
+void tp2_cp_wait_layer(const Tp2RankComm& comm, int layer, std::uint32_t seq, cudaStream_t stream);
+
+// Push all state segments in `desc` to peer over NVLink4 (16-CTA P2P kernel) and
+// release `comm.flags_peer[kTp2CpFlagBase + layer] = seq`.
+void tp2_cp_push_layer(const Tp2RankComm& comm, int layer, std::uint32_t seq,
+                       const CpLayerPushDesc& desc, cudaStream_t stream);
+
+// Local (zero-NVLink) sum of two BF16 partials [T, 2048] + 4-stream GR write into X +
+// fused next-block RMSNorm (Xn) and inject (next_inj) in ONE pass over X.
+void tp2_cp_local_add_gr_write_norm(const __nv_bfloat16* a, const __nv_bfloat16* b, int T,
+                                    const float* inj, float* X,
+                                    const float* next_hc_norm, const __nv_bfloat16* next_inject,
+                                    __nv_bfloat16* Xn, float* next_inj, cudaStream_t stream,
+                                    std::uint8_t* a8_codes = nullptr, float* a8_scales = nullptr);
+
 }  // namespace qwengine::kernels

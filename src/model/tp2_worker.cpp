@@ -83,6 +83,23 @@ void Tp2Worker::reset_graphs() {
     wait();
 }
 
+void Tp2Worker::init_cp2(const ModelWeights* r0_weights) {
+    cp_r0_weights_ = r0_weights;
+    submit(Op::InitCp2);
+    wait();
+}
+
+void Tp2Worker::cp_prepare(const Tp2CpPrepareArgs& args) {
+    cp_prep_args_ = args;
+    submit(Op::CpPrepare);
+    wait();
+}
+
+void Tp2Worker::begin_cp_prefill_chunk(const Tp2CpChunkArgs& args) {
+    cp_chunk_args_ = args;
+    submit(Op::CpPrefillChunk);
+}
+
 void Tp2Worker::begin_prefill_chunk(const Tp2PrefillArgs& args) {
     pf_args_ = args;
     submit(Op::PrefillChunk);
@@ -157,6 +174,15 @@ void Tp2Worker::thread_main() {
                         for (auto& b1 : b0) for (auto& g : b1) g.reset();
                     }
                     break;
+                case Op::InitCp2:
+                    do_init_cp2();
+                    break;
+                case Op::CpPrepare:
+                    do_cp_prepare();
+                    break;
+                case Op::CpPrefillChunk:
+                    do_cp_prefill_chunk();
+                    break;
                 case Op::PrefillChunk:
                     do_prefill_chunk();
                     break;
@@ -194,6 +220,16 @@ void Tp2Worker::thread_main() {
                     weights_ = ModelWeights{};
                     cublas_.reset();
                     pf_stage_.reset();
+                    if (cp_stream_) { cudaStreamSynchronize(cp_stream_); cudaStreamDestroy(cp_stream_); cp_stream_ = nullptr; }
+                    if (copy_stream_) { cudaStreamSynchronize(copy_stream_); cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
+                    if (cp_attn_done_) { cudaEventDestroy(cp_attn_done_); cp_attn_done_ = nullptr; }
+                    if (cp_done_) { cudaEventDestroy(cp_done_); cp_done_ = nullptr; }
+                    for (int i = 0; i < 2; ++i) {
+                        if (cp_expert_ready_[i]) { cudaEventDestroy(cp_expert_ready_[i]); cp_expert_ready_[i] = nullptr; }
+                        if (cp_expert_free_[i]) { cudaEventDestroy(cp_expert_free_[i]); cp_expert_free_[i] = nullptr; }
+                    }
+                    cp_expert_ring_ = DeviceBuffer{};
+                    cp_peer_state_.reset();
                     if (bg_stream_) cudaStreamDestroy(bg_stream_);
                     if (aux_stream_) cudaStreamDestroy(aux_stream_);
                     if (stream_) cudaStreamDestroy(stream_);
@@ -337,6 +373,142 @@ void Tp2Worker::do_init() {
                  init_args_.dev1, double(weights_.dense_vram_bytes()) / double(1ULL << 30),
                  double(weights_.experts_vram_bytes()) / double(1ULL << 30),
                  dp_dflash_on ? ", DP2-DFlash2 ON" : "");
+}
+
+void Tp2Worker::do_init_cp2() {
+    if (cp2_ready_ || cp_r0_weights_ == nullptr) return;
+    CUDA_CHECK(cudaSetDevice(init_args_.dev1));
+    int least_prio = 0, greatest_prio = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&cp_stream_, cudaStreamNonBlocking, greatest_prio));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&copy_stream_, cudaStreamNonBlocking, least_prio));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cp_attn_done_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&cp_done_, cudaEventDisableTiming));
+    for (int i = 0; i < 2; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cp_expert_ready_[i], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cp_expert_free_[i], cudaEventDisableTiming));
+    }
+    StateOptions sopt = init_args_.sopt;
+    sopt.has_mtp      = false;
+    sopt.has_dflash   = false;
+    sopt.has_dmtp     = false;
+    cp_peer_state_    = std::make_unique<ModelState>(sopt);
+    cp_expert_ring_   = DeviceBuffer(2 * ModelWeights::expert_layer_bytes());
+    weights_.init_cp_peer_dense(*cp_r0_weights_, stream_);
+    cp2_ready_ = true;
+}
+
+void Tp2Worker::do_cp_prepare() {
+    CUDA_CHECK(cudaSetDevice(init_args_.dev1));
+    const auto& a = cp_prep_args_;
+    state_->ensure_capacity(a.needed_tokens);
+    cp_peer_state_->ensure_capacity(a.needed_tokens);
+    if (a.p0 == 0) {
+        cp_peer_state_->reset(stream_);
+    } else if (a.r0_cp_st != nullptr) {
+        // Copy GPU 1's active_state [0..p0) into GPU 0's cp_peer_state.
+        const std::size_t rec_b  = kernels::gdn_dims::kRecurrentLayerElems * sizeof(float);
+        const std::size_t conv_b = kernels::gdn_dims::kConvLayerElems * sizeof(__nv_bfloat16);
+        for (int gi = 0; gi < dims::kGdnLayers; ++gi) {
+            CUDA_CHECK(cudaMemcpyAsync(a.r0_cp_st->gdn_recurrent(gi, 0), state_->gdn_recurrent(gi, 0),
+                                       rec_b, cudaMemcpyDeviceToDevice, stream_));
+            CUDA_CHECK(cudaMemcpyAsync(a.r0_cp_st->gdn_conv(gi, 0), state_->gdn_conv(gi, 0),
+                                       conv_b, cudaMemcpyDeviceToDevice, stream_));
+        }
+        const int32_t npages = (a.p0 + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens;
+        for (int qi = 0; qi < dims::kQsaLayers; ++qi) {
+            const auto& s_q = state_->qsa(qi);
+            const auto& d_q = a.r0_cp_st->qsa(qi);
+            const auto planes = kernels::qsa_kv_planes(s_q.kv.format, s_q.kv.capacity_tokens);
+            const void* sp[4] = {s_q.kv.k, s_q.kv.k_scale, s_q.kv.v, s_q.kv.v_scale};
+            void* dp[4]       = {d_q.kv.k, d_q.kv.k_scale, d_q.kv.v, d_q.kv.v_scale};
+            if (s_q.kv.format == kernels::QsaKvFormat::BF16) {
+                sp[1] = s_q.kv.v; dp[1] = d_q.kv.v; sp[2] = nullptr; dp[2] = nullptr; sp[3] = nullptr; dp[3] = nullptr;
+            }
+            const std::size_t cap = static_cast<std::size_t>(s_q.kv.capacity_tokens);
+            for (int pi = 0; pi < 4; ++pi) {
+                if (planes[pi].bytes == 0 || sp[pi] == nullptr || dp[pi] == nullptr) continue;
+                const std::size_t bpt = planes[pi].bytes / cap;
+                const std::size_t len = std::min(planes[pi].bytes, std::size_t(npages) * kernels::kQsaKvPageTokens * bpt);
+                CUDA_CHECK(cudaMemcpyAsync(dp[pi], sp[pi], len, cudaMemcpyDeviceToDevice, stream_));
+            }
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void Tp2Worker::do_cp_prefill_chunk() {
+    CUDA_CHECK(cudaSetDevice(init_args_.dev1));
+    const auto& a = cp_chunk_args_;
+    Workspace& w  = workspace_->get();
+    auto* stage   = static_cast<int32_t*>(pf_stage_->data());
+    int32_t* pos  = stage + a.T;
+    std::memcpy(stage, a.tokens, sizeof(int32_t) * std::size_t(a.T));
+    for (int32_t i = 0; i < a.T; ++i) pos[i] = a.p0 + i;
+    CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t) * std::size_t(a.T),
+                               cudaMemcpyHostToDevice, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(a.T),
+                               cudaMemcpyHostToDevice, stream_));
+    StepIo io;
+    io.T             = a.T;
+    io.tokens        = w.tokens;
+    io.positions     = w.positions;
+    io.pass          = Pass::Prefill;
+    io.last_position = a.p0 + a.T - 1;
+    io.ple_prev1     = a.ple_prev1;
+    io.ple_prev2     = a.ple_prev2;
+    io.ple_rows      = ple_dev_[a.ple_slot];
+    if (a.rope_delta != 0) {
+        int32_t* d = pos + a.T;
+        d[0] = a.rope_delta;
+        CUDA_CHECK(cudaMemcpyAsync(w.mrope_pos, d, sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+        io.rope_delta_dev = w.mrope_pos;
+    }
+    Forward::Cp2RunContext cp;
+    cp.st_self         = state_;
+    cp.st_peer         = cp_peer_state_.get();
+    cp.peer_active     = a.r0_active;
+    cp.peer_cp         = a.r0_cp;
+    cp.chunk_idx       = a.chunk_idx;
+    cp.num_chunks      = a.num_chunks;
+    cp.p0              = a.p0;
+    cp.cp_epoch        = a.cp_epoch;
+    cp.cp_stream       = cp_stream_;
+    cp.copy_stream     = copy_stream_;
+    auto* rbase        = static_cast<std::uint8_t*>(cp_expert_ring_.p);
+    cp.expert_ring[0]  = rbase;
+    cp.expert_ring[1]  = rbase + ModelWeights::expert_layer_bytes();
+    cp.attn_done       = cp_attn_done_;
+    cp.expert_ready[0] = cp_expert_ready_[0];
+    cp.expert_ready[1] = cp_expert_ready_[1];
+    cp.expert_free[0]  = cp_expert_free_[0];
+    cp.expert_free[1]  = cp_expert_free_[1];
+    cp.cp_done         = cp_done_;
+
+    forward_->embed(io, stream_);
+    forward_->all_layers_cp2(io, cp, stream_);
+    if (a.chunk_idx + 1 == a.num_chunks) {
+        // Final chunk handover: DFlash2 ring + x_last (row 0 on both GPUs).
+        if (dflash_weights_.loaded()) {
+            forward_->dflash_context_materialize(a.T, nullptr, nullptr, a.p0, stream_);
+            if (a.r0_active != nullptr && a.r0_active->dflash_ring_base() != nullptr &&
+                state_->dflash_ring_base() != nullptr && state_->dflash_ring_bytes() > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(a.r0_active->dflash_ring_base(),
+                                           state_->dflash_ring_base(),
+                                           state_->dflash_ring_bytes(),
+                                           cudaMemcpyDeviceToDevice, stream_));
+            }
+        }
+        const float* x_last = w.X + std::size_t(a.T - 1) * dims::kStreamHidden;
+        const std::size_t x_row_b = std::size_t(dims::kStreamHidden) * sizeof(float);
+        if (a.r0_x != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(a.r0_x, x_last, x_row_b, cudaMemcpyDeviceToDevice, stream_));
+        }
+        if (a.T > 1) {
+            CUDA_CHECK(cudaMemcpyAsync(w.X, x_last, x_row_b, cudaMemcpyDeviceToDevice, stream_));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void Tp2Worker::do_prefill_chunk() {

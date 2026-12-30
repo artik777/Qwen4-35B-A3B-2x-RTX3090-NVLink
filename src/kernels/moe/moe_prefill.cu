@@ -8,6 +8,7 @@
 #include "kernels/moe/moe.h"
 
 #include "core/device.h"
+#include "kernels/common/hadamard.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/pdl.cuh"
@@ -3137,7 +3138,8 @@ template <bool FuseNorm, bool PARTIAL_BF16 = false>
 __global__ void __launch_bounds__(kHidden / 8)
 prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restrict__ wts,
                           const float* __restrict__ y_shared, const float* __restrict__ inj,
-                          void* __restrict__ X_raw, MoeNextGrNorm next, float* __restrict__ X_peer, int split_t, int split_rank) {
+                          void* __restrict__ X_raw, MoeNextGrNorm next, float* __restrict__ X_peer, int split_t, int split_rank,
+                          const float* __restrict__ y_accum = nullptr) {
     constexpr int kStreams   = dims::kStreams;
     constexpr int kWidth     = kHidden * kStreams;
     constexpr int kCombWarps = (kHidden / 8) / 32;
@@ -3176,14 +3178,15 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
         const float* yp = y_shared + static_cast<std::size_t>(t) * kHidden + d0;
         const float4 y0 = *reinterpret_cast<const float4*>(yp);
         const float4 y1 = *reinterpret_cast<const float4*>(yp + 4);
-        acc[0] += y0.x;
-        acc[1] += y0.y;
-        acc[2] += y0.z;
-        acc[3] += y0.w;
-        acc[4] += y1.x;
-        acc[5] += y1.y;
-        acc[6] += y1.z;
-        acc[7] += y1.w;
+        acc[0] += y0.x; acc[1] += y0.y; acc[2] += y0.z; acc[3] += y0.w;
+        acc[4] += y1.x; acc[5] += y1.y; acc[6] += y1.z; acc[7] += y1.w;
+    }
+    if (y_accum != nullptr) {
+        const float* ya = y_accum + static_cast<std::size_t>(t) * kHidden + d0;
+        const float4 a0 = *reinterpret_cast<const float4*>(ya);
+        const float4 a1 = *reinterpret_cast<const float4*>(ya + 4);
+        acc[0] += a0.x; acc[1] += a0.y; acc[2] += a0.z; acc[3] += a0.w;
+        acc[4] += a1.x; acc[5] += a1.y; acc[6] += a1.z; acc[7] += a1.w;
     }
     if constexpr (PARTIAL_BF16) {
         __nv_bfloat16* dp;
@@ -3254,6 +3257,10 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
 
         __nv_bfloat16* xnt   = next.Xn + static_cast<std::size_t>(t) * kWidth + d0;
         float dot[kStreams]  = {0.f, 0.f, 0.f, 0.f};
+        const bool emit_a8   = (next.a8_codes != nullptr && next.a8_scales != nullptr);
+        const int lane       = tid & 31;
+        const int warp       = tid >> 5;
+        float amax           = 0.f;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
             const float* hp = next.hc_norm + s * kHidden + d0;
@@ -3282,6 +3289,14 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
 #pragma unroll
                 for (int i = 0; i < 8; ++i) dot[r] = fmaf(wf[i], rf[i], dot[r]);
             }
+            if (emit_a8) {
+                h64_inplace<8>(rf, lane);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    v[s][i] = rf[i];
+                    amax    = fmaxf(amax, fabsf(rf[i]));
+                }
+            }
         }
         const float4 total = combine_block_sum4(make_float4(dot[0], dot[1], dot[2], dot[3]), scratch);
         if (tid == 0) {
@@ -3289,6 +3304,40 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
             *reinterpret_cast<float4*>(next.inj_out + static_cast<std::size_t>(t) * kStreams) =
                 make_float4(sig2(total.x * 0.25f), sig2(total.y * 0.25f),
                             sig2(total.z * 0.25f), sig2(total.w * 0.25f));
+        }
+        if (emit_a8) {
+            __shared__ float s_am[kCombWarps];
+            __shared__ float s_inv;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            if (lane == 0) s_am[warp] = amax;
+            __syncthreads();
+            if (tid == 0) {
+                float m = 0.f;
+#pragma unroll
+                for (int w = 0; w < kCombWarps; ++w) m = fmaxf(m, s_am[w]);
+                const float sc = (m > 0.f) ? (m / 127.0f) : 1.0f;
+                next.a8_scales[t] = sc;
+                s_inv = (m > 0.f) ? (127.0f / m) : 0.0f;
+            }
+            __syncthreads();
+            const float inv = s_inv;
+            auto enc4 = [inv](float a, float b, float c, float d) -> std::uint32_t {
+                auto e = [inv](float x) -> std::uint32_t {
+                    int q = __float2int_rn(x * inv);
+                    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+                    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+                };
+                return e(a) | (e(b) << 8) | (e(c) << 16) | (e(d) << 24);
+            };
+            std::uint8_t* a8b = next.a8_codes + static_cast<std::size_t>(t) * kWidth + d0;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const uint2 pk = make_uint2(
+                    enc4(v[s][0], v[s][1], v[s][2], v[s][3]),
+                    enc4(v[s][4], v[s][5], v[s][6], v[s][7]));
+                *reinterpret_cast<uint2*>(a8b + s * kHidden) = pk;
+            }
         }
     }
 }
@@ -3623,18 +3672,133 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
     }
 }
 
+void moe_prefill_experts_gemm_only(const __nv_bfloat16* x, std::int32_t T,
+                                   const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
+                                   cudaStream_t stream) {
+    if (T <= 0) return;
+    const int tm        = moe_tile_rows(T);
+    const int max_tiles = moe_max_tiles_for(T, tm);
+    const bool use_sm86_f16acc =
+        (T <= 256) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
+    if (T <= 256) {
+        if (use_sm86_f16acc) {
+            const std::size_t xf_b = align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::uint16_t));
+            const std::size_t xs_b = align_up<256>(static_cast<std::size_t>(T) * sizeof(float));
+            auto* x_f16      = reinterpret_cast<const std::uint16_t*>(ws.fp4_buf);
+            auto* x_scale    = reinterpret_cast<const float*>(ws.fp4_buf + xf_b);
+            auto* act_scales = reinterpret_cast<float*>(ws.fp4_buf + xf_b + xs_b);
+            const int pairs = T * kTopK;
+            if (tm == 8) {
+                CUDA_CHECK(pdl_launch(moe_grouped_up_f16acc_kernel<1>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x_f16, x_scale, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+                quant_bf16_to_f16_pow2_k512_inplace_kernel<<<static_cast<unsigned>((pairs + 3) / 4), 128, 0, stream>>>(ws.act, pairs, act_scales);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(pdl_launch(moe_grouped_down_f16acc_kernel<1>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, act_scales, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+            } else if (tm == 16) {
+                CUDA_CHECK(pdl_launch(moe_grouped_up_f16acc_kernel<2>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x_f16, x_scale, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+                quant_bf16_to_f16_pow2_k512_inplace_kernel<<<static_cast<unsigned>((pairs + 3) / 4), 128, 0, stream>>>(ws.act, pairs, act_scales);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(pdl_launch(moe_grouped_down_f16acc_kernel<2>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, act_scales, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+            } else {
+                CUDA_CHECK(pdl_launch(moe_grouped_up_f16acc_kernel<4>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x_f16, x_scale, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+                quant_bf16_to_f16_pow2_k512_inplace_kernel<<<static_cast<unsigned>((pairs + 3) / 4), 128, 0, stream>>>(ws.act, pairs, act_scales);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(pdl_launch(moe_grouped_down_f16acc_kernel<4>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, act_scales, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+            }
+            return;
+        }
+        if (tm == 8) {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<1>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<1>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+        } else if (tm == 16) {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<2>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<2>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+        } else {
+            CUDA_CHECK(pdl_launch(moe_grouped_up_kernel<4>, dim3(static_cast<unsigned>(2 * kInter / 16), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, x, experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor, ws));
+            CUDA_CHECK(pdl_launch(moe_grouped_down_kernel<4>, dim3(static_cast<unsigned>(kHidden / 32), static_cast<unsigned>(max_tiles)), dim3(128), 0, stream, experts.w2, experts.w2_scale, experts.w2_factor, ws));
+        }
+        return;
+    }
+    if ((tm == 128 || tm == 64) && ws.fp4_buf != nullptr && !current_device_supports_nvfp4_mma()) {
+        static const bool use_w4a8 = [] {
+            const char* v = std::getenv("QWENGINE_MOE_W4A8");
+            return v ? (std::atoi(v) != 0) : true;
+        }();
+        static const int w4a8_min_t = [] {
+            const char* v = std::getenv("QWENGINE_MOE_W4A8_MIN_T");
+            return v ? std::atoi(v) : 257;
+        }();
+        if (use_w4a8 && T >= w4a8_min_t) {
+            const std::size_t xi_b = align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::int8_t));
+            const std::size_t xs_b = align_up<256>(static_cast<std::size_t>(kHidden / 64) * T * sizeof(float));
+            auto* x_i8       = reinterpret_cast<const std::int8_t*>(ws.fp4_buf);
+            auto* x_scale_t  = reinterpret_cast<const float*>(ws.fp4_buf + xi_b);
+            auto* act_scales = reinterpret_cast<float*>(ws.fp4_buf + xi_b + xs_b);
+            static const bool use_pertok = [] {
+                const char* v = std::getenv("QWENGINE_MOE_W4A8_PERTOK");
+                return v ? (std::atoi(v) != 0) : true;
+            }();
+            GemmW4A8Args u8{experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                            experts.w13_up_factor, x_i8, x_scale_t, act_scales, ws,
+                            static_cast<void*>(ws.act), T, max_tiles};
+            GemmW4A8Args d8{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
+                            reinterpret_cast<const std::int8_t*>(ws.act), nullptr, act_scales, ws,
+                            static_cast<void*>(ws.down), T, max_tiles};
+            if (tm == 128) {
+                if (use_pertok) launch_wgemm_w4a8_tm128<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
+                else            launch_wgemm_w4a8_tm128<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
+                launch_wgemm_w4a8_tm128<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+            } else {
+                if (use_pertok) launch_wgemm_w4a8_tm64<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
+                else            launch_wgemm_w4a8_tm64<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
+                launch_wgemm_w4a8_tm64<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+            }
+            return;
+        }
+        const std::size_t xf_b = align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::uint16_t));
+        const std::size_t xs_b = align_up<256>(static_cast<std::size_t>(T) * sizeof(float));
+        auto* x_f16      = reinterpret_cast<const std::uint16_t*>(ws.fp4_buf);
+        auto* x_scale    = reinterpret_cast<const float*>(ws.fp4_buf + xf_b);
+        auto* act_scales = reinterpret_cast<float*>(ws.fp4_buf + xf_b + xs_b);
+        GemmF16Args u16{experts.w13, experts.w13_scale, experts.w13_gate_factor,
+                        experts.w13_up_factor, x_f16, x_scale, act_scales, ws,
+                        reinterpret_cast<std::uint16_t*>(ws.act), nullptr, max_tiles};
+        GemmF16Args d16{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
+                        reinterpret_cast<const std::uint16_t*>(ws.act), nullptr, act_scales, ws,
+                        reinterpret_cast<std::uint16_t*>(ws.down), nullptr, max_tiles};
+        if (tm == 128) {
+            launch_wgemm_f16acc_tm128<Mode::Up, kHidden>(u16, (2 * kInter / TN_F16_128) * max_tiles, stream);
+            launch_wgemm_f16acc_tm128<Mode::Down, kInter>(d16, (kHidden / TN_F16_128) * max_tiles, stream);
+        } else {
+            launch_wgemm_f16acc<Mode::Up, kHidden>(u16, (2 * kInter / TN_F16) * max_tiles, stream);
+            launch_wgemm_f16acc<Mode::Down, kInter>(d16, (kHidden / TN_F16) * max_tiles, stream);
+        }
+        return;
+    }
+    GemmArgs up_args{experts.w13, experts.w13_scale, experts.w13_gate_factor, experts.w13_up_factor,
+                     reinterpret_cast<const std::uint16_t*>(x), ws, reinterpret_cast<std::uint16_t*>(ws.act)};
+    GemmArgs dn_args{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
+                     reinterpret_cast<const std::uint16_t*>(ws.act), ws, reinterpret_cast<std::uint16_t*>(ws.down)};
+    if (tm == 128) {
+        launch_wgemm<Mode::Up, kHidden, 128>(up_args, (2 * kInter / TN) * max_tiles, stream);
+        launch_wgemm<Mode::Down, kInter, 128>(dn_args, (kHidden / TN) * max_tiles, stream);
+    } else {
+        launch_wgemm<Mode::Up, kHidden, 32>(up_args, (2 * kInter / TN) * max_tiles, stream);
+        launch_wgemm<Mode::Down, kInter, 32>(dn_args, (kHidden / TN) * max_tiles, stream);
+    }
+}
+
 void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
                          const MoePrefillWorkspace& ws, cudaStream_t stream,
                          const MoeNextGrNorm* next_gr, float* X_peer, std::int32_t split_t,
-                         std::int32_t split_rank) {
+                         std::int32_t split_rank, const float* y_accum) {
     if (T <= 0) return;
     if (next_gr != nullptr) {
         prefill_combine_gr_kernel<true, false><<<T, kHidden / 8, 0, stream>>>(
-            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, static_cast<void*>(X), *next_gr, nullptr, 0, 0);
+            reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, static_cast<void*>(X), *next_gr, nullptr, 0, 0, y_accum);
     } else {
         prefill_combine_gr_kernel<false, false><<<T, kHidden / 8, 0, stream>>>(
             reinterpret_cast<const uint4*>(ws.down), ws.wts, y_shared, inj, static_cast<void*>(X), MoeNextGrNorm{},
-            X_peer, split_t, split_rank);
+            X_peer, split_t, split_rank, y_accum);
     }
     CUDA_CHECK(cudaGetLastError());
 }

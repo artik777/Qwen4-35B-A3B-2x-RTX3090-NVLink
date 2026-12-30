@@ -21,6 +21,7 @@ struct WorkspaceOptions {
   int32_t logit_rows = 16;     // rows of the FP32 logits buffer (>= 16)
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
+  bool has_mtp = true;         // allocate full-chunk MTP scratch (false frees ~287 MiB)
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
   bool has_dmtp = false;       // DMTP scratch (also carves the DFlash2 block, taps for all rows)
   bool has_loop = false;       // allocate recurrent-depth loop buffers
@@ -76,6 +77,7 @@ struct Workspace {
   float* router = nullptr;            // [T][513]
   __nv_bfloat16* shared_h = nullptr;  // [T][640]
   float* y_shared = nullptr;          // [T][2560]
+  float* y_accum = nullptr;           // [T][2048] CP2 half-0 MoE accumulator
   kernels::MoeDecodeWorkspace moe_decode{};
   kernels::MoeGroupedWorkspace moe_grouped{};  // batched verify steps of more than 8 rows only
   void* gr_down_ws = nullptr;  // gr_down_ksplit (batched steps of more than 8 rows; zeroed once)

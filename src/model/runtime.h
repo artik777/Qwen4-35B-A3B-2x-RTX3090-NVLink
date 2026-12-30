@@ -258,6 +258,7 @@ public:
     [[nodiscard]] std::string summary() const;
 
 private:
+    bool prefill_cp2(std::span<const int32_t> tokens, const PrefillHooks* hooks);
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
                        const PrefillHooks* hooks, bool skip_swa = false,
                        const VisionPrefillInput* vision = nullptr, bool ple_pregathered = false,
@@ -326,6 +327,17 @@ private:
     bool dflash_supp_dirty_        = true;
     std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
     mutable DeviceBuffer snapshot_stage_;
+    // D3 Context-Parallel (CP2) resources on GPU 0
+    bool cp2_ready_ = false;
+    uint32_t cp_epoch_ = 1;
+    std::unique_ptr<ModelState> cp_peer_state_;
+    DeviceBuffer cp_expert_ring_;
+    cudaStream_t cp_stream_         = nullptr;
+    cudaStream_t copy_stream_       = nullptr;
+    cudaEvent_t cp_attn_done_       = nullptr;
+    cudaEvent_t cp_expert_ready_[2] = {nullptr, nullptr};
+    cudaEvent_t cp_expert_free_[2]  = {nullptr, nullptr};
+    cudaEvent_t cp_done_            = nullptr;
 };
 
 }  // namespace qwengine::model

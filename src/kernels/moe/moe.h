@@ -145,16 +145,24 @@ struct MoeNextGrNorm {
     const __nv_bfloat16* inject = nullptr;  // BF16 [4][4 * kHidden]
     __nv_bfloat16* Xn           = nullptr;  // BF16 [T][4 * kHidden]
     float* inj_out              = nullptr;  // FP32 [T][4] (may alias `inj`)
+    std::uint8_t* a8_codes      = nullptr;  // optional INT8 [T][4 * kHidden] pre-quantized H64(Xn)
+    float* a8_scales            = nullptr;  // optional FP32 [T] per-row A8 scale
 };
 
 void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
                          std::int32_t router_ld, std::int32_t T, const Nvfp4Experts& experts,
                          const MoePrefillWorkspace& ws, cudaStream_t stream);
 
+// Second-half MoE GEMM reusing routing tables + pre-quantized x from a prior moe_prefill_experts call.
+void moe_prefill_experts_gemm_only(const __nv_bfloat16* x, std::int32_t T,
+                                   const Nvfp4Experts& experts, const MoePrefillWorkspace& ws,
+                                   cudaStream_t stream);
+
 void moe_prefill_combine(std::int32_t T, const float* y_shared, const float* inj, float* X,
                          const MoePrefillWorkspace& ws, cudaStream_t stream,
                          const MoeNextGrNorm* next_gr = nullptr, float* X_peer = nullptr,
-                         std::int32_t split_t = 0, std::int32_t split_rank = 0);
+                         std::int32_t split_t = 0, std::int32_t split_rank = 0,
+                         const float* y_accum = nullptr);
 
 void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_t router_ld,
                  std::int32_t T, const Nvfp4Experts& experts, const float* y_shared,

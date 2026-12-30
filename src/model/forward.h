@@ -209,6 +209,26 @@ public:
     void all_layers(const StepIo& io, cudaStream_t s,
                     const std::function<void(int32_t)>& after_layer = {},
                     const std::function<void()>& after_layer0       = {});
+    struct Cp2RunContext {
+        ModelState* st_self           = nullptr;
+        ModelState* st_peer           = nullptr;
+        const ModelState* peer_active = nullptr;
+        const ModelState* peer_cp     = nullptr;
+        int32_t chunk_idx             = 0;
+        int32_t num_chunks            = 0;
+        int32_t p0                    = 0;
+        int32_t layer_begin           = 0;
+        int32_t layer_end             = dims::kLayers;
+        uint32_t cp_epoch             = 0;
+        cudaStream_t cp_stream        = nullptr;
+        cudaStream_t copy_stream      = nullptr;
+        void* expert_ring[2]          = {nullptr, nullptr};
+        cudaEvent_t attn_done         = nullptr;
+        cudaEvent_t expert_ready[2]   = {nullptr, nullptr};
+        cudaEvent_t expert_free[2]    = {nullptr, nullptr};
+        cudaEvent_t cp_done           = nullptr;
+    };
+    void all_layers_cp2(const StepIo& io, const Cp2RunContext& cp, cudaStream_t s);
     // batched: a BatchRunner step (B x W rows of several sequences), see gr_front.
     void final_mixer(const MixerWeights& w, const float* X, int32_t rows, __nv_bfloat16* mix_out,
                      cudaStream_t s, bool batched = false);

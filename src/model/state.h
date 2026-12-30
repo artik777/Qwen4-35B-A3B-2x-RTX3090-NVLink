@@ -151,6 +151,8 @@ class ModelState {
   [[nodiscard]] __nv_bfloat16* dflash_v_ring(int32_t layer) const {
     return dflash_v_.at(std::size_t(layer));
   }
+  [[nodiscard]] unsigned char* dflash_ring_base() const noexcept { return dflash_ring_base_; }
+  [[nodiscard]] std::size_t dflash_ring_bytes() const noexcept { return dflash_ring_bytes_; }
 
   // DMTP draft K/V, BF16 [slots][2][256] each: layers 0..3 use 2048-slot rings (slot = pos & 2047),
   // layer 4 a position-addressed cache of `capacity()` slots (a position region).

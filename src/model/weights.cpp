@@ -1383,6 +1383,142 @@ void ModelWeights::update_fp8_weight(const Fp8Weight& target, const __nv_bfloat1
     }
 }
 
+std::uint64_t ModelWeights::expert_layer_bytes() noexcept { return ExpertLayerBytes::kTotal; }
+
+kernels::Nvfp4Experts ModelWeights::bind_expert_layer(void* base) noexcept {
+    return bind_experts(static_cast<std::uint8_t*>(base));
+}
+
+const void* ModelWeights::expert_layer_raw(int i) const noexcept {
+    return static_cast<const std::uint8_t*>(experts_.p) +
+           static_cast<std::uint64_t>(i) * ExpertLayerBytes::kTotal;
+}
+
+void ModelWeights::init_cp_peer_dense(const ModelWeights& peer, cudaStream_t stream) {
+    if (cp_peer_dense_.bytes != 0) return;
+    struct CopyJob { const void* src; std::uint64_t off; std::uint64_t bytes; };
+    std::vector<CopyJob> jobs;
+    jobs.reserve(512);
+    std::uint64_t cur = 0;
+    auto stage = [&](const void* src, std::uint64_t bytes) -> std::uint64_t {
+        const std::uint64_t off = align_up_u64(cur);
+        cur = off + bytes;
+        jobs.push_back({src, off, bytes});
+        return off;
+    };
+    struct Fp8Off { std::uint64_t c = 0, s = 0, b = 0; Fp8Weight meta; };
+    struct Bf16Off { std::uint64_t d = 0; Bf16Weight meta; };
+    struct F32Off { std::uint64_t d = 0; F32Weight meta; };
+    auto plan_fp8 = [&](const Fp8Weight& w) {
+        Fp8Off o;
+        o.meta = w;
+        if (w.codes) o.c = stage(w.codes, std::uint64_t(w.n) * std::uint64_t(w.k));
+        if (w.scales) o.s = stage(w.scales, std::uint64_t(w.n) * sizeof(__nv_bfloat16));
+        if (w.bf16) o.b = stage(w.bf16, std::uint64_t(w.n) * std::uint64_t(w.k) * sizeof(__nv_bfloat16));
+        return o;
+    };
+    auto plan_bf16 = [&](const Bf16Weight& w) {
+        Bf16Off o;
+        o.meta = w;
+        if (w.data) o.d = stage(w.data, std::uint64_t(w.n) * std::uint64_t(w.k) * sizeof(__nv_bfloat16));
+        return o;
+    };
+    auto plan_f32 = [&](const F32Weight& w) {
+        F32Off o;
+        o.meta = w;
+        if (w.data) o.d = stage(w.data, std::uint64_t(w.count) * sizeof(float));
+        return o;
+    };
+    struct LayerOff {
+        bool qsa = false;
+        Fp8Off g_qkvz, g_out; Bf16Off g_ab; F32Off g_conv, g_alog, g_dt;
+        Fp8Off q_qkv, q_o;
+        Fp8Off m_sgu, m_sd;
+    };
+    std::array<LayerOff, dims::kLayers> offs{};
+    for (int l = 0; l < dims::kLayers; ++l) {
+        const LayerWeights& pl = peer.layer(l);
+        LayerOff& lo = offs[std::size_t(l)];
+        lo.qsa = pl.qsa;
+        if (pl.qsa) {
+            lo.q_qkv = plan_fp8(pl.attn.qkv);
+            lo.q_o   = plan_fp8(pl.attn.o);
+        } else {
+            lo.g_qkvz = plan_fp8(pl.gdn.qkvz);
+            lo.g_ab   = plan_bf16(pl.gdn.ab);
+            lo.g_conv = plan_f32(pl.gdn.conv);
+            lo.g_alog = plan_f32(pl.gdn.A_log);
+            lo.g_dt   = plan_f32(pl.gdn.dt_bias);
+            lo.g_out  = plan_fp8(pl.gdn.out);
+        }
+        lo.m_sgu = plan_fp8(pl.moe.shared_gate_up);
+        lo.m_sd  = plan_fp8(pl.moe.shared_down);
+    }
+    cp_peer_dense_ = DeviceBuffer(align_up_u64(cur));
+    auto* base = static_cast<std::uint8_t*>(cp_peer_dense_.p);
+    for (const auto& j : jobs) {
+        CUDA_CHECK(cudaMemcpyAsync(base + j.off, j.src, j.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    auto bind_fp8 = [&](const Fp8Off& o) {
+        Fp8Weight w = o.meta;
+        if (w.codes)  w.codes  = base + o.c;
+        if (w.scales) w.scales = reinterpret_cast<const __nv_bfloat16*>(base + o.s);
+        if (w.bf16)   w.bf16   = reinterpret_cast<const __nv_bfloat16*>(base + o.b);
+        return w;
+    };
+    auto bind_bf16 = [&](const Bf16Off& o) {
+        Bf16Weight w = o.meta;
+        if (w.data) w.data = reinterpret_cast<const __nv_bfloat16*>(base + o.d);
+        return w;
+    };
+    auto bind_f32 = [&](const F32Off& o) {
+        F32Weight w = o.meta;
+        if (w.data) w.data = reinterpret_cast<const float*>(base + o.d);
+        return w;
+    };
+    for (int l = 0; l < dims::kLayers; ++l) {
+        LayerWeights& dst = peer_layers_[std::size_t(l)];
+        dst = layers_[std::size_t(l)];  // copy replicated norms, GR, router, idx_qk
+        const LayerOff& lo = offs[std::size_t(l)];
+        if (lo.qsa) {
+            dst.attn.qkv = bind_fp8(lo.q_qkv);
+            dst.attn.o   = bind_fp8(lo.q_o);
+        } else {
+            dst.gdn.qkvz    = bind_fp8(lo.g_qkvz);
+            dst.gdn.ab      = bind_bf16(lo.g_ab);
+            dst.gdn.conv    = bind_f32(lo.g_conv);
+            dst.gdn.A_log   = bind_f32(lo.g_alog);
+            dst.gdn.dt_bias = bind_f32(lo.g_dt);
+            dst.gdn.out     = bind_fp8(lo.g_out);
+        }
+        dst.moe.shared_gate_up = bind_fp8(lo.m_sgu);
+        dst.moe.shared_down    = bind_fp8(lo.m_sd);
+        peer_expert_raw_[std::size_t(l)] = peer.expert_layer_raw(l);
+    }
+    const char* res_env = std::getenv("QWENGINE_CP_RES_LAYERS");
+    int want_res = (res_env && *res_env) ? std::atoi(res_env) : dims::kLayers;
+    if (want_res > 0) {
+        want_res = std::min<int>(want_res, dims::kLayers);
+        std::size_t free_b = 0, total_b = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+        const std::size_t keep_b = 1536ull << 20;
+        const int fit = (free_b > keep_b) ? int((free_b - keep_b) / ExpertLayerBytes::kTotal) : 0;
+        cp_peer_res_layers_ = std::min(want_res, fit);
+        if (cp_peer_res_layers_ > 0) {
+            cp_peer_res_experts_ = DeviceBuffer(std::uint64_t(cp_peer_res_layers_) * ExpertLayerBytes::kTotal);
+            auto* rbase = static_cast<std::uint8_t*>(cp_peer_res_experts_.p);
+            for (int l = 0; l < cp_peer_res_layers_; ++l) {
+                CUDA_CHECK(cudaMemcpyAsync(rbase + std::uint64_t(l) * ExpertLayerBytes::kTotal,
+                                           peer_expert_raw_[std::size_t(l)], ExpertLayerBytes::kTotal,
+                                           cudaMemcpyDeviceToDevice, stream));
+                peer_layers_[std::size_t(l)].experts = bind_experts(rbase + std::uint64_t(l) * ExpertLayerBytes::kTotal);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+}
+
 void ModelWeights::update_bf16_weight(const Bf16Weight& target, const __nv_bfloat16* d_bf16,
                                       cudaStream_t stream) {
     if (!target.data) {

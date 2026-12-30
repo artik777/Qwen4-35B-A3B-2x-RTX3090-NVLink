@@ -226,7 +226,8 @@ struct ModelState::VmmBacking {
   std::size_t va_size = 0;
   std::size_t gran = 0;
   CUmemAllocationProp prop{};
-  CUmemAccessDesc access{};
+  CUmemAccessDesc access[2]{};
+  std::size_t access_count = 1;
   std::vector<std::uint8_t> chunk_mapped;
   std::vector<Mapping> mappings;
   std::size_t initial_mappings = 0;  // mappings made at creation (never released)
@@ -273,7 +274,7 @@ struct ModelState::VmmBacking {
         }
         added.push_back({ptr, run_bytes, handle});
         added_runs.push_back({r0, c});
-        cr = api.mem_set_access(ptr, run_bytes, &access, 1);
+        cr = api.mem_set_access(ptr, run_bytes, access, access_count);
         if (cr != CUDA_SUCCESS) {
           throw std::runtime_error(std::string(context_label) + ": cuMemSetAccess failed: " +
                                    api.err_msg(cr));
@@ -321,8 +322,22 @@ struct ModelState::VmmBacking {
         b->gran == 0) {
       return nullptr;
     }
-    b->access.location = b->prop.location;
-    b->access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    b->access[0].location = b->prop.location;
+    b->access[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    b->access_count = 1;
+    if constexpr (dims::kTpSize > 1) {
+      int ndev = 0;
+      if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+        const int peer = (dev == 0) ? 1 : 0;
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, peer, dev) == cudaSuccess && can) {
+          b->access[1].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+          b->access[1].location.id = peer;
+          b->access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+          b->access_count = 2;
+        }
+      }
+    }
     b->va_size = align_up_to(total_bytes, b->gran);
     if (api.addr_reserve(&b->va_base, b->va_size, b->gran, 0, 0) != CUDA_SUCCESS ||
         b->va_base == 0) {

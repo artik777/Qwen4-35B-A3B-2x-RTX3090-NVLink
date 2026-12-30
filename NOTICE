@@ -68,3 +68,8 @@ Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
   dequantization, B-fragment activation packing (xpack), and two-stage head4r screening concept
   adapted from bpx03/QEngine (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus,
   MIT License.
+- Added Two-Half D3 Context-Parallel Prefill over NVLink4 (CP2) with resident peer NVFP4 expert
+  caching, 2-slot async P2P expert DMA ring, and fused INT8 H64 A8 pre-quantization
+  (src/kernels/comm/nvlink_tp2.{h,cu}, src/kernels/moe/moe_prefill.cu, src/model/{forward,runtime,state,tp2_worker,weights,workspace}.*).
+  Two-half context-parallel prefill scheduling concept ("D3") inspired by bpx03/QEngine
+  (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus, MIT License.

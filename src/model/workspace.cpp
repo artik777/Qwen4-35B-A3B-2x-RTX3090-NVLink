@@ -202,6 +202,9 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.router = c.take<float>(T * dims::kRouterStride);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
   w.y_shared = c.take<float>(T * dims::kHidden);
+  if constexpr (dims::kTpSize > 1) {
+    w.y_accum = c.take<float>(T * dims::kHidden);
+  }
   {
     void* p = c.bytes(kernels::moe_decode_workspace_bytes());
     if (base) w.moe_decode = kernels::make_moe_decode_workspace(p);
@@ -221,11 +224,12 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.qsa_tree_idx_k =
       c.take<__nv_bfloat16>(std::size_t(dims::kQsaLayers) * dims::kMaxStepTokens * dims::kIndexerHeadDim);
 
-  w.X_mtp = c.take<float>(T * dims::kStreamHidden);
-  w.hid_n = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-  w.h = c.take<__nv_bfloat16>(T * dims::kStreamHidden);
-  w.e = c.take<__nv_bfloat16>(T * dims::kHidden);
-  w.emb_n = c.take<__nv_bfloat16>(T * dims::kHidden);
+  const std::size_t mtp_T = o.has_mtp ? T : std::size_t(dims::kMaxStepTokens);
+  w.X_mtp = c.take<float>(mtp_T * dims::kStreamHidden);
+  w.hid_n = c.take<__nv_bfloat16>(mtp_T * dims::kStreamHidden);
+  w.h = c.take<__nv_bfloat16>(mtp_T * dims::kStreamHidden);
+  w.e = c.take<__nv_bfloat16>(mtp_T * dims::kHidden);
+  w.emb_n = c.take<__nv_bfloat16>(mtp_T * dims::kHidden);
 
   w.logits = c.take<float>(std::size_t(o.logit_rows) * dims::kVocab);
   if constexpr (dims::kTpSize > 1) {

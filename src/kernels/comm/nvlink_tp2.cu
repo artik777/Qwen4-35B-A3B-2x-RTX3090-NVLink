@@ -1397,4 +1397,84 @@ void tp2_sharded_argmax_keys_reduce(const Tp2RankComm& comm, int flag_idx, int T
     CUDA_CHECK(cudaGetLastError());
 }
 
+// -----------------------------------------------------------------------------
+// D3 Context-Parallel (CP2) layer wait & multi-segment P2P push
+namespace {
+
+__global__ void tp2_cp_wait_layer_kernel(const std::uint32_t* __restrict__ flags_self,
+                                         int flag_idx, std::uint32_t target_seq) {
+    if (threadIdx.x == 0) {
+        while (ld_relaxed_sys_u32(flags_self + flag_idx) < target_seq) {
+            __nanosleep(16);
+        }
+        (void)ld_acquire_sys_u32(flags_self + flag_idx);
+    }
+}
+
+__global__ void tp2_cp_copy_segs_kernel(const __grid_constant__ CpLayerPushDesc desc) {
+    const std::size_t tid    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (int s = 0; s < desc.nsegs; ++s) {
+        const auto& seg = desc.segs[s];
+        const std::size_t n16 = seg.bytes >> 4;
+        const auto* src16 = reinterpret_cast<const uint4*>(seg.src);
+        auto* dst16       = reinterpret_cast<uint4*>(seg.dst);
+        for (std::size_t i = tid; i < n16; i += stride) {
+            dst16[i] = ld_cg_u4(src16 + i);
+        }
+        const std::size_t rem_off = n16 << 4;
+        if (rem_off < seg.bytes) {
+            const auto* sb = reinterpret_cast<const std::uint8_t*>(seg.src) + rem_off;
+            auto* db       = reinterpret_cast<std::uint8_t*>(seg.dst) + rem_off;
+            const std::size_t rem = seg.bytes - rem_off;
+            for (std::size_t i = tid; i < rem; i += stride) {
+                db[i] = sb[i];
+            }
+        }
+    }
+}
+
+__global__ void tp2_cp_signal_layer_kernel(std::uint32_t* __restrict__ flags_peer,
+                                           int flag_idx, std::uint32_t seq) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        st_release_sys_u32(flags_peer + flag_idx, seq);
+    }
+}
+
+}  // namespace
+
+void tp2_cp_wait_layer(const Tp2RankComm& comm, int layer, std::uint32_t seq, cudaStream_t stream) {
+    tp2_cp_wait_layer_kernel<<<1, 1, 0, stream>>>(comm.flags_self, kTp2CpFlagBase + layer, seq);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp2_cp_push_layer(const Tp2RankComm& comm, int layer, std::uint32_t seq,
+                       const CpLayerPushDesc& desc, cudaStream_t stream) {
+    if (desc.nsegs > 0) {
+        tp2_cp_copy_segs_kernel<<<16, 512, 0, stream>>>(desc);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    tp2_cp_signal_layer_kernel<<<1, 1, 0, stream>>>(comm.flags_peer, kTp2CpFlagBase + layer, seq);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp2_cp_local_add_gr_write_norm(const __nv_bfloat16* a, const __nv_bfloat16* b, int T,
+                                    const float* inj, float* X,
+                                    const float* next_hc_norm, const __nv_bfloat16* next_inject,
+                                    __nv_bfloat16* Xn, float* next_inj, cudaStream_t stream,
+                                    std::uint8_t* a8_codes, float* a8_scales) {
+    if (T <= 0) return;
+    if (a8_codes != nullptr && a8_scales != nullptr) {
+        tp2_rs_gr_write_norm_kernel<true><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            a, b, nullptr, nullptr, nullptr, 0, 0, inj, X, next_hc_norm, next_inject,
+            Xn, next_inj, /*do_barrier=*/false, a8_codes, a8_scales);
+    } else {
+        tp2_rs_gr_write_norm_kernel<false><<<static_cast<unsigned>(T), 256, 0, stream>>>(
+            a, b, nullptr, nullptr, nullptr, 0, 0, inj, X, next_hc_norm, next_inject,
+            Xn, next_inj, /*do_barrier=*/false, nullptr, nullptr);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace qwengine::kernels
