@@ -49,6 +49,18 @@ __device__ __forceinline__ std::uint64_t pack_ll16(std::uint32_t data, std::uint
     return (static_cast<std::uint64_t>(tag) << 32) | static_cast<std::uint64_t>(data);
 }
 
+__device__ __forceinline__ void st_volatile_sys_v4_u32(uint4* ptr, uint4 val) {
+    asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                 : : "l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w) : "memory");
+}
+
+__device__ __forceinline__ uint4 ld_volatile_sys_v4_u32(const uint4* ptr) {
+    uint4 val;
+    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w) : "l"(ptr) : "memory");
+    return val;
+}
+
 __device__ __forceinline__ uint4 ld_nc_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -86,7 +98,7 @@ __global__ void tp2_barrier_kernel(std::uint32_t* __restrict__ flags_self,
         const std::uint32_t seq = *step_seq;
         st_release_sys_u32(flags_peer + flag_idx, seq);
         while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(16);
+            __nanosleep(40);
         }
         (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
@@ -110,7 +122,7 @@ tp2_fused_ar_gr_write_kernel(const __nv_bfloat16* __restrict__ ar_self, const __
                 st_release_sys_u32(flags_peer + flag_idx, seq);
             }
             while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(16);
+                __nanosleep(40);
             }
             (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
@@ -212,7 +224,7 @@ tp2_fused_ar_gr_write_norm_kernel(const __nv_bfloat16* __restrict__ ar_self,
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
             while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(16);
+                __nanosleep(40);
             }
             (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
@@ -334,11 +346,9 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
     const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
     const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
 
-    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    st_relaxed_sys_u64(tx + 0 * 256, pack_ll16(a_raw.x, tag));
-    st_relaxed_sys_u64(tx + 1 * 256, pack_ll16(a_raw.y, tag));
-    st_relaxed_sys_u64(tx + 2 * 256, pack_ll16(a_raw.z, tag));
-    st_relaxed_sys_u64(tx + 3 * 256, pack_ll16(a_raw.w, tag));
+    std::uint64_t* tx_base = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    st_volatile_sys_v4_u32(reinterpret_cast<uint4*>(tx_base) + tid, make_uint4(a_raw.x, a_raw.y, a_raw.z, tag));
+    st_relaxed_sys_u64(tx_base + 512 + tid, pack_ll16(a_raw.w, tag));
 
     const float4 iv   = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
@@ -365,27 +375,20 @@ tp2_fused_ar_gr_write_norm_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self
         }
     }
 
-    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    std::uint64_t r0, r1, r2, r3;
+    const std::uint64_t* rx_base = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    const uint4* rx_v4 = reinterpret_cast<const uint4*>(rx_base) + tid;
+    uint4 p0;
     while (true) {
-        r0 = ld_relaxed_sys_u64(rx + 0 * 256);
-        if (static_cast<std::uint32_t>(r0 >> 32) == tag) break;
+        p0 = ld_volatile_sys_v4_u32(rx_v4);
+        if (p0.w == tag) break;
     }
+    std::uint64_t p1;
     while (true) {
-        r1 = ld_relaxed_sys_u64(rx + 1 * 256);
-        if (static_cast<std::uint32_t>(r1 >> 32) == tag) break;
-    }
-    while (true) {
-        r2 = ld_relaxed_sys_u64(rx + 2 * 256);
-        if (static_cast<std::uint32_t>(r2 >> 32) == tag) break;
-    }
-    while (true) {
-        r3 = ld_relaxed_sys_u64(rx + 3 * 256);
-        if (static_cast<std::uint32_t>(r3 >> 32) == tag) break;
+        p1 = ld_relaxed_sys_u64(rx_base + 512 + tid);
+        if (static_cast<std::uint32_t>(p1 >> 32) == tag) break;
     }
 
-    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
-                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    const uint4 b_raw = make_uint4(p0.x, p0.y, p0.z, static_cast<std::uint32_t>(p1));
     float a[8], b[8];
     unpack_bf16x8(a_raw, a);
     unpack_bf16x8(b_raw, b);
@@ -485,22 +488,18 @@ tp2_allreduce_bf16_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
     const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
     const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
 
-    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    const std::uint64_t tag_hi = static_cast<std::uint64_t>(tag) << 32;
-    st_relaxed_sys_u64(tx + 0 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.x));
-    st_relaxed_sys_u64(tx + 1 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.y));
-    st_relaxed_sys_u64(tx + 2 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.z));
-    st_relaxed_sys_u64(tx + 3 * 256, tag_hi | static_cast<std::uint64_t>(a_raw.w));
+    std::uint64_t* tx_base = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    st_volatile_sys_v4_u32(reinterpret_cast<uint4*>(tx_base) + tid, make_uint4(a_raw.x, a_raw.y, a_raw.z, tag));
+    st_relaxed_sys_u64(tx_base + 512 + tid, pack_ll16(a_raw.w, tag));
 
-    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    std::uint64_t r0, r1, r2, r3;
-    while (true) { r0 = ld_relaxed_sys_u64(rx + 0 * 256); if (static_cast<std::uint32_t>(r0 >> 32) == tag) break; }
-    while (true) { r1 = ld_relaxed_sys_u64(rx + 1 * 256); if (static_cast<std::uint32_t>(r1 >> 32) == tag) break; }
-    while (true) { r2 = ld_relaxed_sys_u64(rx + 2 * 256); if (static_cast<std::uint32_t>(r2 >> 32) == tag) break; }
-    while (true) { r3 = ld_relaxed_sys_u64(rx + 3 * 256); if (static_cast<std::uint32_t>(r3 >> 32) == tag) break; }
+    const std::uint64_t* rx_base = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    const uint4* rx_v4 = reinterpret_cast<const uint4*>(rx_base) + tid;
+    uint4 p0;
+    while (true) { p0 = ld_volatile_sys_v4_u32(rx_v4); if (p0.w == tag) break; }
+    std::uint64_t p1;
+    while (true) { p1 = ld_relaxed_sys_u64(rx_base + 512 + tid); if (static_cast<std::uint32_t>(p1 >> 32) == tag) break; }
 
-    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
-                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    const uint4 b_raw = make_uint4(p0.x, p0.y, p0.z, static_cast<std::uint32_t>(p1));
     float a[8], b[8];
     unpack_bf16x8(a_raw, a);
     unpack_bf16x8(b_raw, b);
@@ -525,11 +524,9 @@ tp2_fused_ar_gr_write_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
     const __nv_bfloat16* ps = ar_self + static_cast<std::size_t>(t) * kH + d0;
     const uint4 a_raw       = *reinterpret_cast<const uint4*>(ps);
 
-    std::uint64_t* tx = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    st_relaxed_sys_u64(tx + 0 * 256, pack_ll16(a_raw.x, tag));
-    st_relaxed_sys_u64(tx + 1 * 256, pack_ll16(a_raw.y, tag));
-    st_relaxed_sys_u64(tx + 2 * 256, pack_ll16(a_raw.z, tag));
-    st_relaxed_sys_u64(tx + 3 * 256, pack_ll16(a_raw.w, tag));
+    std::uint64_t* tx_base = ll16_peer + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    st_volatile_sys_v4_u32(reinterpret_cast<uint4*>(tx_base) + tid, make_uint4(a_raw.x, a_raw.y, a_raw.z, tag));
+    st_relaxed_sys_u64(tx_base + 512 + tid, pack_ll16(a_raw.w, tag));
 
     const float4 iv   = *reinterpret_cast<const float4*>(inj + static_cast<std::size_t>(t) * 4);
     const float is[4] = {iv.x, iv.y, iv.z, iv.w};
@@ -542,26 +539,19 @@ tp2_fused_ar_gr_write_ll16_kernel(const __nv_bfloat16* __restrict__ ar_self,
         x1_s[s]   = *reinterpret_cast<float4*>(xp + 4);
     }
 
-    const std::uint64_t* rx = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok + tid;
-    std::uint64_t r0, r1, r2, r3;
+    const std::uint64_t* rx_base = ll16_self + static_cast<std::size_t>(t) * kTp2Ll16U64PerTok;
+    const uint4* rx_v4 = reinterpret_cast<const uint4*>(rx_base) + tid;
+    uint4 p0;
     while (true) {
-        r0 = ld_relaxed_sys_u64(rx + 0 * 256);
-        if (static_cast<std::uint32_t>(r0 >> 32) == tag) break;
+        p0 = ld_volatile_sys_v4_u32(rx_v4);
+        if (p0.w == tag) break;
     }
+    std::uint64_t p1;
     while (true) {
-        r1 = ld_relaxed_sys_u64(rx + 1 * 256);
-        if (static_cast<std::uint32_t>(r1 >> 32) == tag) break;
+        p1 = ld_relaxed_sys_u64(rx_base + 512 + tid);
+        if (static_cast<std::uint32_t>(p1 >> 32) == tag) break;
     }
-    while (true) {
-        r2 = ld_relaxed_sys_u64(rx + 2 * 256);
-        if (static_cast<std::uint32_t>(r2 >> 32) == tag) break;
-    }
-    while (true) {
-        r3 = ld_relaxed_sys_u64(rx + 3 * 256);
-        if (static_cast<std::uint32_t>(r3 >> 32) == tag) break;
-    }
-    const uint4 b_raw = make_uint4(static_cast<std::uint32_t>(r0), static_cast<std::uint32_t>(r1),
-                                   static_cast<std::uint32_t>(r2), static_cast<std::uint32_t>(r3));
+    const uint4 b_raw = make_uint4(p0.x, p0.y, p0.z, static_cast<std::uint32_t>(p1));
     float a[8], b[8];
     unpack_bf16x8(a_raw, a);
     unpack_bf16x8(b_raw, b);
@@ -594,7 +584,7 @@ tp2_allreduce_f32_kernel(const __nv_bfloat16* __restrict__ ar_self, const __nv_b
                 st_release_sys_u32(flags_peer + flag_idx, seq);
             }
             while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(16);
+                __nanosleep(40);
             }
             (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
@@ -639,7 +629,7 @@ __global__ void tp2_wait_only_kernel(std::uint32_t* __restrict__ flags_self,
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
         while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(16);
+            __nanosleep(40);
         }
         (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
@@ -663,7 +653,7 @@ __global__ void tp2_bcast_recv_kernel(const std::int32_t* __restrict__ self_buf,
     if (threadIdx.x == 0) {
         const std::uint32_t seq = *step_seq;
         while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-            __nanosleep(16);
+            __nanosleep(40);
         }
         (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }
@@ -1083,7 +1073,7 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_kernel(
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
             while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(16);
+                __nanosleep(40);
             }
             (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
@@ -1161,7 +1151,7 @@ __global__ __launch_bounds__(256) void tp2_rs_gr_write_norm_kernel(
         if (tid == 0) {
             const std::uint32_t seq = *step_seq;
             while (ld_relaxed_sys_u32(flags_self + flag_idx) < seq) {
-                __nanosleep(16);
+                __nanosleep(40);
             }
             (void)ld_acquire_sys_u32(flags_self + flag_idx);
         }
@@ -1409,7 +1399,7 @@ __global__ void tp2_cp_wait_layer_kernel(const std::uint32_t* __restrict__ flags
                                          int flag_idx, std::uint32_t target_seq) {
     if (threadIdx.x == 0) {
         while (ld_relaxed_sys_u32(flags_self + flag_idx) < target_seq) {
-            __nanosleep(16);
+            __nanosleep(40);
         }
         (void)ld_acquire_sys_u32(flags_self + flag_idx);
     }

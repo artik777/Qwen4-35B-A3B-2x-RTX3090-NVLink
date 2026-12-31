@@ -2701,7 +2701,7 @@ bool Engine::Impl::batch_ready(ActiveRequest& ar) {
         ar.decision.continuation == text::ContinuationAction::ApplyTargetControl) {
         return false;
     }
-    rt_->bind_slot(ar.slot);
+    rt_->bind_slot_local(ar.slot);
     const auto remaining = static_cast<std::uint32_t>(ar.effective - ar.generated.size());
     return ar.session->model_token_budget_remaining(remaining) > 0 &&
            rt_->position() + 1 <= ar.capacity;
@@ -2858,7 +2858,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         Plan& pl          = plan[b];
         auto& sc          = slot_ctx_[static_cast<std::size_t>(ar.slot)];
         ar.record_timed(ctrl);
-        rt_->bind_slot(ar.slot);
+        rt_->bind_slot_local(ar.slot);
         const std::int32_t pos = rt_->position();
         const auto remaining   = static_cast<std::uint32_t>(ar.effective - ar.generated.size());
         const std::uint32_t model_remaining = ar.session->model_token_budget_remaining(remaining);

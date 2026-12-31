@@ -580,9 +580,11 @@ ModelRuntime::~ModelRuntime() {
 }
 
 void ModelRuntime::bind_slot(int32_t slot) {
-    if (slot == active_slot_) return;
-    bind_slot_local(slot);
-    if (tp2_worker_) tp2_worker_->bind_slot(slot);
+    if (slot != active_slot_) bind_slot_local(slot);
+    if (tp2_worker_ && slot != tp2_active_slot_) {
+        tp2_worker_->bind_slot(slot);
+        tp2_active_slot_ = slot;
+    }
 }
 
 void ModelRuntime::bind_slot_local(int32_t slot) {
@@ -840,7 +842,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
             std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - off));
         // Keep large TP2 prefill chunks even so Sequence-Parallel GR (SP_GR) stays active;
         // any odd tail token runs as a 1-token final step (~2 ms vs ~65 ms lost without SP_GR).
-        if (tp2_worker_ != nullptr && hooks == nullptr && len >= 129 && (len & 1) != 0) {
+        const bool fast_hooks = (hooks == nullptr) || (!hooks->after_layer && !hooks->on_logits);
+        if (tp2_worker_ != nullptr && fast_hooks && len >= 129 && (len & 1) != 0) {
             len -= 1;
         }
         return len;
@@ -858,7 +861,8 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         }
         const int32_t* next_ple_tok = nullptr;
         int32_t next_ple_T          = 0;
-        if (!last && tp2_worker_ != nullptr && !ple_in_vram() && hooks == nullptr) {
+        const bool fast_hooks_ple = (hooks == nullptr) || (!hooks->after_layer && !hooks->on_logits);
+        if (!last && tp2_worker_ != nullptr && !ple_in_vram() && fast_hooks_ple) {
             const std::size_t next_done = done + std::size_t(T);
             next_ple_T                  = calc_chunk(next_done);
             next_ple_tok                = tokens.data() + next_done;
@@ -1086,7 +1090,8 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     }
 
     const bool async_pipe   = (tp2_worker_ == nullptr) && (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
-    const bool tp2_ple_pipe = (tp2_worker_ != nullptr) && !ple_in_vram() && (hooks == nullptr);
+    const bool tp2_ple_pipe = (tp2_worker_ != nullptr) && !ple_in_vram() &&
+                              (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
     const int32_t slot      = (async_pipe || tp2_ple_pipe) ? stage_slot_ : 0;
     if (async_pipe) {
         stage_slot_ ^= 1;

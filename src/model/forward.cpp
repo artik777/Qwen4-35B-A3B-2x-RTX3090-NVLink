@@ -369,9 +369,13 @@ bool Forward::lm_head_q4_active(int32_t rows) const noexcept {
     }();
     const bool has_screen = (ctx_.weights->lm_head_b1().planes != nullptr) ||
                             (ctx_.weights->lm_head_q4().q != nullptr);
+    static const int max_rows = [] {
+        const char* v = std::getenv("QWENGINE_HEAD4R_MAX_ROWS");
+        return (v != nullptr && *v != 0) ? std::atoi(v) : 128;
+    }();
     return enabled && !ctx_.dense_bf16 && has_screen &&
            ctx_.ws->head4_xpack != nullptr &&
-           rows >= 1 && rows <= 64;
+           rows >= 1 && rows <= max_rows;
 }
 
 void Forward::lm_head_local_head4r(const __nv_bfloat16* mix, int32_t rows,
@@ -1171,9 +1175,13 @@ void Forward::all_layers(const StepIo& io, cudaStream_t s,
             const char* v = std::getenv("QWENGINE_TP2_SP_GR");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        static const int sp_gr_min_t = [] {
+            const char* v = std::getenv("QWENGINE_SP_GR_MIN_T");
+            return (v != nullptr && *v != 0) ? std::atoi(v) : 96;
+        }();
         const bool can_sp_gr =
             sp_gr_env && ctx_.tp2 != nullptr && ctx_.tp2->mix_peer != nullptr &&
-            ctx_.tp2->x_peer != nullptr && io.T >= 96 && (io.T & 1) == 0 && !gr_read_hook_ &&
+            ctx_.tp2->x_peer != nullptr && io.T >= sp_gr_min_t && (io.T & 1) == 0 && !gr_read_hook_ &&
             !ctx_.ablation && (io.pass != Pass::Prefill || !after_layer);
         bool have_attn_norm = false;
         for (int32_t l = 0; l < dims::kLayers; ++l) {

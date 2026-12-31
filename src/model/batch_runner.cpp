@@ -508,16 +508,16 @@ void BatchRunner::enqueue_verify(int32_t B, int32_t W, cudaStream_t s, bool host
                         fold_s);
   }
   fwd.dflash_context_kv_write_all_batched(bio, n_commit, kStepOutStride, s);
+  const int32_t drafted = batch_draft_slots(B, W);
   if (dp_dflash) {
     const int32_t B0 = B / 2;
     BatchStepIo bio0 = bio;
     bio0.B           = B0;
-    enqueue_drafting(bio0, B0, W, /*batched=*/true, s);
+    enqueue_drafting(bio0, B0, W, drafted, /*batched=*/true, s);
     k::tp2_barrier(rt_.tp2_worker()->rank0_comm(), /*flag_idx=*/82, s);
   } else {
-    enqueue_drafting(bio, B, W, batched_draft_, s);
+    enqueue_drafting(bio, B, W, drafted, batched_draft_, s);
   }
-  const int32_t drafted = std::clamp(W - 1, 1, k::kDflashDraftSlots);
   step_batch_draft_confidence(dists_local_, drafted, vout_dev_, B, s);
   step_batch_scatter_dists(dists_local_, drafted, vin_dev_, B, s);
   fwd.join_background(s);
@@ -533,8 +533,8 @@ BatchRunner::DraftLanes::~DraftLanes() {
   }
 }
 
-void BatchRunner::enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W, bool batched,
-                                   cudaStream_t s) {
+void BatchRunner::enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W, int32_t draft_slots,
+                                   bool batched, cudaStream_t s) {
   Forward& fwd = rt_.forward();
   if (batched) {
     DflashBatchDraft d = dscratch_;
@@ -552,7 +552,7 @@ void BatchRunner::enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W,
     d.supp_ids         = supp_dev_ + 4;
     d.supp_count       = supp_dev_;
     d.supp_stride      = kSuppStride;
-    d.draft_slots      = std::clamp(W - 1, 1, k::kDflashDraftSlots);
+    d.draft_slots      = draft_slots;
     fwd.dflash_draft_block_batched(bio, d, s);
     return;
   }
@@ -860,7 +860,7 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
       }
     }
   }
-  const int32_t drafted = std::clamp(W - 1, 1, S);
+  const int32_t drafted = std::min(batch_draft_slots(B, W), S);
   for (int32_t b = 0; b < B; ++b) {
     const BatchVerifyEntry& e = entries[std::size_t(b)];
     const StepOutDev& o       = vout_host_->out[b];
@@ -1081,7 +1081,7 @@ double BatchRunner::time_drafting(int32_t B, int32_t W, int32_t iters, bool batc
   bio.W             = W;
   DecodeGraphDefinition def;
   def.capture(s, [&] {
-    enqueue_drafting(bio, B, W, batched, s);
+    enqueue_drafting(bio, B, W, batch_draft_slots(B, W), batched, s);
     fwd.join_background(s);
   });
   DecodeGraphExecutable exec;
@@ -1124,7 +1124,7 @@ int64_t BatchRunner::compare_drafting(int32_t B, int32_t W) {
       CUDA_CHECK(cudaMemsetAsync(vout_dev_->out[b].mtp_drafts, 0xA5,
                                  sizeof(vout_dev_->out[b].mtp_drafts), s));
     }
-    enqueue_drafting(bio, B, W, batched, s);
+    enqueue_drafting(bio, B, W, batch_draft_slots(B, W), batched, s);
     CUDA_CHECK(cudaStreamSynchronize(s));
     out.resize(dist_bytes + std::size_t(B) * sizeof(StepOutDev::mtp_drafts));
     CUDA_CHECK(cudaMemcpy(out.data(), dists_local_, dist_bytes, cudaMemcpyDeviceToHost));

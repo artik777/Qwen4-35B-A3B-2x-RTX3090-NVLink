@@ -17,7 +17,7 @@ namespace qwengine::kernels {
 inline constexpr int kTp2RingSlots  = 4;
 inline constexpr int kTp2MaxFlags   = 256;
 inline constexpr int kTp2BcastWords = 4096;
-inline constexpr int kTp2Ll16MaxT   = 16;
+inline constexpr int kTp2Ll16MaxT   = 32;
 inline constexpr int kTp2Ll16U64PerTok = 1024;  // 256 threads x 4 x (u32 bf16x2 + u32 tag)
 
 // Per-rank view passed to kernels (value-copied into kernel args, CUDA-graph safe).

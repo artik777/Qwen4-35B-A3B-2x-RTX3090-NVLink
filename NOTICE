@@ -83,3 +83,5 @@ Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
   unified 8-query/CTA adaptive Split-K DFlash-2 SWA (src/kernels/dflash/dflash.cu, 2.7x faster SWA).
   FP16 GDN recurrent state storage concept ("FLASH_STATE16") inspired by bpx03/QEngine
   (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus, MIT License.
+
+src/kernels/comm/nvlink_tp2.cu LL16 uint4+uint2 AllReduce: concept adapted from bpx03/QEngine comm_ll16.cuh (MIT License).

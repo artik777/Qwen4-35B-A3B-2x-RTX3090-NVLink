@@ -296,6 +296,7 @@ private:
     std::vector<SequenceSlot> slots_;
     std::unique_ptr<ModelState> pad_state_;
     int32_t active_slot_ = 0;
+    int32_t tp2_active_slot_ = 0;
     ModelState* state_   = nullptr;  // non-owning pointer to slots_[active_slot_].state
     std::unique_ptr<WorkspaceBuffer> workspace_;
     std::unique_ptr<kernels::CublasLtContext> cublas_;

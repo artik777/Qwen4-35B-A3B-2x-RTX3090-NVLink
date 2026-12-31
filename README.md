@@ -14,6 +14,22 @@
 >   - **C32:** `3,002.5` → **`4,249.0 tok/s`** (peak **`4,267.4`**, **+41.5% / 1.42×**)
 > - ⚡ **Zero-Dependency Native Binary (`qwengine-serve`):** Loads full TP=2 weights + TP=2/DP=2 DFlash-2 (`0.60 GiB`) + dual-GPU CUDA graphs in **`~9.5 s`**, fits cleanly inside **`12.8 GiB / 24 GiB`** per RTX 3090 (`32` concurrent VMM slots, `19.07 GiB` HugePage mmap PLE table in host RAM, zero Python/PyTorch/vLLM runtime overhead).
 
+## Latest Release: `v2.12.0` (Wave A + B1)
+
+Live 5-Pillar HTTP (`results/bench_5pillar_v212.json`, 2× RTX 3090 NVLink @ 250 W/card, 32 slots, cold prompts, `cached=0`):
+
+| Metric | v2.12.0 | v2.11.0 |
+|---|---|---|
+| HumanEval-164 C=8 | **155/164 (94.5%)** | 152/164 |
+| HumanEval-164 C=1 | **154/164 (93.9%)** | 150/164 |
+| 16K Dual-Needle | PASS | PASS |
+| Prefill 4K / 8K / 16K / 32K | 15,040 / **16,479** / 15,304 / 15,015 | 15,019 / 14,980 / 15,378 / 15,098 |
+| C1 Code / Prose / Struct (median) | 552 / 362 / 552 | 605 / — / — |
+| C4 / C8 / C16 / C32-Code | 1,185 / 1,724 / **2,670** / **3,421** | 1,240 / — / 2,581 / 3,402 |
+| C32 Struct / Prose / Mixed | 3,288 / 2,389 / 2,438 | 3,296 / 2,415 / 2,542 |
+
+Details and rejected experiments: [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md#v2120-wave-a--b1).
+
 ## Architecture & Key Engineering Highlights (`v2.9.0`)
 
 This is a **complete, self-contained, reproducible C++20/CUDA (`sm_86`) release** for serving `Qwen4-35B-A3B` (35B MoE / 3B active + 19.07 GiB PLE + 5-layer DFlash-2) across **2× NVIDIA RTX 3090 over NVLink (`NV4`)** at **250.00 W/card**.

@@ -1019,7 +1019,7 @@ void Tp2Worker::enqueue_batch_verify_r1(int32_t B, int32_t W, bool async_ple, bo
                 d1.supp_ids                   = r0_supp_dev + std::size_t(B0) * kSuppStride + 4;
                 d1.supp_count                 = r0_supp_dev + std::size_t(B0) * kSuppStride;
                 d1.supp_stride                = kSuppStride;
-                d1.draft_slots                = std::clamp(W - 1, 1, kernels::kDflashDraftSlots);
+                d1.draft_slots                = batch_draft_slots(B, W);
                 forward_->dflash_draft_block_batched(bio1, d1, stream_);
                 kernels::tp2_barrier(comm_->rank(1), /*flag_idx=*/82, stream_);
             }

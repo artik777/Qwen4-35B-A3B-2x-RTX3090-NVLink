@@ -140,7 +140,7 @@ class BatchRunner {
   void enqueue_prefill_batch(int32_t B, int32_t W, cudaStream_t s, bool host_ple,
                              const std::function<void()>& after_layer0 = {});
   DecodeGraphExecutable& prefill_graph(int32_t B, int32_t W, bool host_ple);
-  void enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W, bool batched, cudaStream_t s);
+  void enqueue_drafting(const BatchStepIo& bio, int32_t B, int32_t W, int32_t draft_slots, bool batched, cudaStream_t s);
 
   ModelRuntime& rt_;
   StepRunner& steps_;

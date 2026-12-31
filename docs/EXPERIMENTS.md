@@ -204,6 +204,15 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 | **Uncalibrated `E_k/L(1+k)` linear width rule in `speculation.cpp` (replacing `tau=0.25`)** | Regressed C1 Code (`615 → 531`) and C1 Prose (`387 → 350`) on cold prompts | Reverted to calibrated `tau=0.25` |
 | **Lowering `moe_batch_prefill_min_t` to `32` & `n8192_k256` `min_tokens` to `32`** | Regressed `C4-Code` (`B=4, W=8, T=32`) vs `moe_decode` + `gr_up_mma_sm86` | Raised both to `48` (keeps `C4` fast while `C8+` gets full speedup) |
 
+## v2.12.0 (Wave A + B1)
+
+| Wave | Change | Result | Quality |
+|---|---|---|---|
+| **Wave A** | (1) HTTP `hooks` fix in `runtime.cpp`: live requests passed an empty hooks struct, silently disabling odd-chunk SP-GR and async PLE pre-gather; (2) draft-slot ratchet fix (`batch_draft_slots(B,W)` on both ranks, `bind_slot_local`); (3) zero-SMEM `uint4+uint2` LL16 AllReduce, `kTp2Ll16MaxT 16→32` (concept credit `bpx03/QEngine` `comm_ll16.cuh`, MIT); (4) GDN WY32 FP16 MMA; (5) A8 `min_tokens 48→96` on 4 BW-bound shapes | Prefill 8K `16,479`, C16-Code `2,670`, C32-Code `3,421 tok/s` (records) | HumanEval-164 C8 `155/164`, C1 `154/164`; 16K Dual-Needle PASS; 5/5 CUDA tests PASS |
+| **Wave B1** | DFlash-2 greedy gate `tau 0.25→0.18, kmin=2` | Deterministic 9-prompt C1 A/B: Code +4.8%, Prose +2.5%, Struct +3.4% | bit-exact greedy |
+| **C1 env** | `QWENGINE_HEAD4R_MAX_ROWS` (default 128) | `lm_head_b1` screen for up to 128 rows | `test_head_b1` PASS |
+| **Rejected** | `FLASH_TAILPF` 2.5 MiB L2 tail prefetch (T=1 `4.27→4.83 ms`); `SP_GR_MIN_T=64` (T=64 `14.68→14.88 ms`); `QWENGINE_DFLASH_ADAPT=1`; Split-K QSA (v2.11.1) | slower in A/B | reverted |
+
 ## v2.11.0 Waves (Wave 42A + 42B — FP16 GDN Recurrent State, `w.ab` Prefill Overlap & 4-Warp Adaptive Split-K DFlash-2 SWA)
 
 | Wave | Optimization | Measured Result (`250 W/card`, 2× RTX 3090 NVLink) | Verification |

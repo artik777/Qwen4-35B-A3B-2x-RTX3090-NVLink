@@ -34,3 +34,5 @@ All vendored dependencies in `third_party/` retain their original copyright and 
 ## License
 
 This repository is distributed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)), honoring the upstream license and [`NOTICE`](NOTICE) requirements of `qwengine` and its lineage.
+
+- **`bpx03/QEngine` (MIT License)** — tagged low-latency LL16 NVLink AllReduce concept (`comm_ll16.cuh`), adapted as the zero-SMEM `uint4+uint2` LL16 path in `src/kernels/comm/nvlink_tp2.cu` (v2.12.0).

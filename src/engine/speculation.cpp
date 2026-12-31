@@ -121,7 +121,7 @@ int SpeculationController::trim_dflash_width_rule(int kd, std::span<const float>
     for (int j = 0; greedy_conf && j < kd; ++j) {
       if (mtp_conf[size_t(j)] != mtp_conf_expected[size_t(j)]) greedy_conf = false;
     }
-    const double tau = greedy_conf ? 0.25 : conf_rule.tau;
+    const double tau = greedy_conf ? 0.18 : conf_rule.tau;
     double run = 1.0;
     int k = 0;
     while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= tau) {

@@ -140,6 +140,20 @@ __device__ __forceinline__ float2 unpack_bf2(std::uint32_t u) {
     return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
 }
 
+__device__ __forceinline__ __half float_to_f16_sat(float x) {
+    return __float2half_rn(fminf(fmaxf(x, -65504.0f), 65504.0f));
+}
+
+__device__ __forceinline__ std::uint32_t pack_f16x2_sat(float lo, float hi) {
+    const __half2 p = __floats2half2_rn(fminf(fmaxf(lo, -65504.0f), 65504.0f),
+                                        fminf(fmaxf(hi, -65504.0f), 65504.0f));
+    return *reinterpret_cast<const std::uint32_t*>(&p);
+}
+
+__device__ __forceinline__ float2 unpack_f16x2(std::uint32_t u) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&u));
+}
+
 __device__ __forceinline__ float conv4_silu_f(float4 w, __nv_bfloat16 x0, __nv_bfloat16 x1,
                                               __nv_bfloat16 x2, __nv_bfloat16 x3) {
     float acc = w.x * __bfloat162float(x0);
@@ -275,8 +289,8 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
 #pragma unroll
             for (int i = 0; i < 4; ++i) { val[i] = conv4_silu_f(cw[i], h0[i], h1[i], h2[i], h3[i]); }
             const float scale  = gdn::head_l2_scale(gdn::lane_sumsq(val), lane);
-            const uint2 packed = make_uint2(pack_bf2(val[0] * scale, val[1] * scale),
-                                            pack_bf2(val[2] * scale, val[3] * scale));
+            const uint2 packed = make_uint2(pack_f16x2_sat(val[0] * scale, val[1] * scale),
+                                            pack_f16x2_sat(val[2] * scale, val[3] * scale));
             store_vec((is_q ? Qs : Ks) + r * kPadD + d, packed);
             store_vec((is_q ? qn_dst : kn_dst) + r * kD + d, packed);
 #pragma unroll
@@ -289,8 +303,8 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
             const std::int64_t off   = (t_loc + r) * kConvChannels + (is_q ? 0 : kKeyDim) + qh * kD;
             const gdn::RawQkLane raw = gdn::load_raw_qk_lane(in_ptr + off, d);
             const float scale        = gdn::head_l2_scale(gdn::lane_sumsq(raw.value), lane);
-            const uint2 packed       = make_uint2(pack_bf2(raw.value[0] * scale, raw.value[1] * scale),
-                                                  pack_bf2(raw.value[2] * scale, raw.value[3] * scale));
+            const uint2 packed       = make_uint2(pack_f16x2_sat(raw.value[0] * scale, raw.value[1] * scale),
+                                                  pack_f16x2_sat(raw.value[2] * scale, raw.value[3] * scale));
             store_vec((is_q ? Qs : Ks) + r * kPadD + d, packed);
             store_vec((is_q ? qn_dst : kn_dst) + r * kD + d, packed);
         }
@@ -348,8 +362,8 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
             ldmatrix_x4(ak0, ak1, ak2, ak3, smem_addr(Ks + a_row * kPadD + a_col));
             ldmatrix_x4(aq0, aq1, aq2, aq3, smem_addr(Qs + a_row * kPadD + a_col));
             ldmatrix_x2(b0, b1, smem_addr(Ks + b_row * kPadD + b_col));
-            mma_bf16(kk[0], kk[1], kk[2], kk[3], ak0, ak1, ak2, ak3, b0, b1);
-            mma_bf16(qk[0], qk[1], qk[2], qk[3], aq0, aq1, aq2, aq3, b0, b1);
+            mma_f16(kk[0], kk[1], kk[2], kk[3], ak0, ak1, ak2, ak3, b0, b1);
+            mma_f16(qk[0], qk[1], qk[2], qk[3], aq0, aq1, aq2, aq3, b0, b1);
         }
         __syncthreads();  // Qs is now free and aliased by L[32][32].
 
@@ -385,10 +399,10 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
                                       r1 > j1 ? br1 * kk[3] * d11 : 0.0f));
             }
             store_vec(aqk_dst + r0 * kBT + j0,
-                      pack_bf2(r0 >= j0 ? qk[0] * d00 : 0.0f,
+                      pack_f16x2_sat(r0 >= j0 ? qk[0] * d00 : 0.0f,
                                r0 >= j1 ? qk[1] * d01 : 0.0f));
             store_vec(aqk_dst + r1 * kBT + j0,
-                      pack_bf2(r1 >= j0 ? qk[2] * d10 : 0.0f,
+                      pack_f16x2_sat(r1 >= j0 ? qk[2] * d10 : 0.0f,
                                r1 >= j1 ? qk[3] * d11 : 0.0f));
         }
     }
@@ -439,16 +453,16 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
 #pragma unroll
                     for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
                     if (i < kBT - 1) { x[i] = rhs; }
-                    dst[i * kD] = __float2bfloat16_rn(rhs);
+                    reinterpret_cast<__half*>(dst)[i * kD] = float_to_f16_sat(rhs);
                 }
             } else {
 #pragma unroll
                 for (int i = 0; i < kBT; ++i) {
-                    float rhs = BE[i] * __bfloat162float(Ks[i * kPadD + col]);
+                    float rhs = BE[i] * __half2float(reinterpret_cast<const __half*>(Ks)[i * kPadD + col]);
 #pragma unroll
                     for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
                     if (i < kBT - 1) { x[i] = rhs; }
-                    dst[i * kD] = __float2bfloat16_rn(rhs);
+                    reinterpret_cast<__half*>(dst)[i * kD] = float_to_f16_sat(rhs);
                 }
             }
         } else {
@@ -458,11 +472,11 @@ __global__ void __launch_bounds__(kPrepThreads, 2)
             for (int i = 0; i < kBT; ++i) {
                 float rhs = is_u
                     ? Bt[i] * __bfloat162float(vcol[static_cast<std::int64_t>(i) * kConvChannels])
-                    : BE[i] * __bfloat162float(Ks[i * kPadD + col]);
+                    : BE[i] * __half2float(reinterpret_cast<const __half*>(Ks)[i * kPadD + col]);
 #pragma unroll
                 for (int j = 0; j < i; ++j) { rhs = fmaf(-L[i * kBT + j], x[j], rhs); }
                 if (i < kBT - 1) { x[i] = rhs; }
-                dst[i * kD] = __float2bfloat16_rn(rhs);
+                reinterpret_cast<__half*>(dst)[i * kD] = float_to_f16_sat(rhs);
             }
         }
         if (gh + 1 < kQkGroup) { __syncthreads(); }
@@ -584,8 +598,8 @@ __global__ void __launch_bounds__(kScanThreads, 3)
             const int sr0 = mg;
             const int sr1 = sr0 + 8;
             const int sc  = wk * 32 + nt * 8 + 2 * mc;
-            store_vec(S_bf16 + sr0 * kPadD + sc, pack_bf2(s_reg[nt][0], s_reg[nt][1]));
-            store_vec(S_bf16 + sr1 * kPadD + sc, pack_bf2(s_reg[nt][2], s_reg[nt][3]));
+            store_vec(S_bf16 + sr0 * kPadD + sc, pack_f16x2_sat(s_reg[nt][0], s_reg[nt][1]));
+            store_vec(S_bf16 + sr1 * kPadD + sc, pack_f16x2_sat(s_reg[nt][2], s_reg[nt][3]));
         }
         if (tid < kBT) {
             eg[tid]  = ws.eg[ch * kBT + tid];
@@ -627,22 +641,22 @@ __global__ void __launch_bounds__(kScanThreads, 3)
                     ldmatrix_x2(b[nxt][0], b[nxt][1],
                                 smem_addr(S_bf16 + b_row * kPadD + (ks + 1) * 16 + b_col0));
                 }
-                mma_bf16(acc[0], acc[1], acc[2], acc[3],
+                mma_f16(acc[0], acc[1], acc[2], acc[3],
                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][0], b[cur][1]);
             }
 
-            const float2 u0 = unpack_bf2(u0_bits);
-            const float2 u1 = unpack_bf2(u1_bits);
+            const float2 u0 = unpack_f16x2(u0_bits);
+            const float2 u1 = unpack_f16x2(u1_bits);
             const float vn00 = u0.x - acc[0];
             const float vn01 = u0.y - acc[1];
             const float vn10 = u1.x - acc[2];
             const float vn11 = u1.y - acc[3];
             const float d0   = ekd[tr0];
             const float d1   = ekd[tr1];
-            store_vec(Vn + tr0 * kPadV + vc, pack_bf2(vn00, vn01));
-            store_vec(Vn + tr1 * kPadV + vc, pack_bf2(vn10, vn11));
-            store_vec(Vn_dec + tr0 * kPadV + vc, pack_bf2(vn00 * d0, vn01 * d0));
-            store_vec(Vn_dec + tr1 * kPadV + vc, pack_bf2(vn10 * d1, vn11 * d1));
+            store_vec(Vn + tr0 * kPadV + vc, pack_f16x2_sat(vn00, vn01));
+            store_vec(Vn + tr1 * kPadV + vc, pack_f16x2_sat(vn10, vn11));
+            store_vec(Vn_dec + tr0 * kPadV + vc, pack_f16x2_sat(vn00 * d0, vn01 * d0));
+            store_vec(Vn_dec + tr1 * kPadV + vc, pack_f16x2_sat(vn10 * d1, vn11 * d1));
         }
 
         __syncthreads();  // Done reading buf0 (W) and writing Vn.
@@ -673,7 +687,7 @@ __global__ void __launch_bounds__(kScanThreads, 3)
                     ldmatrix_x2(b[nxt][0], b[nxt][1],
                                 smem_addr(S_bf16 + b_row * kPadD + (ks + 1) * 16 + b_col0));
                 }
-                mma_bf16(o[0], o[1], o[2], o[3],
+                mma_f16(o[0], o[1], o[2], o[3],
                          a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][0], b[cur][1]);
             }
             const float eg0 = eg[tr0];
@@ -689,7 +703,7 @@ __global__ void __launch_bounds__(kScanThreads, 3)
                 ldmatrix_x2_t(b0, b1,
                               smem_addr(Vn + (ks * 16 + (lane & 7) + (((lane >> 3) & 1) << 3)) * kPadV +
                                         wvn * 8));
-                mma_bf16(o[0], o[1], o[2], o[3], a0, a1, a2, a3, b0, b1);
+                mma_f16(o[0], o[1], o[2], o[3], a0, a1, a2, a3, b0, b1);
             }
             const std::int64_t h_col = static_cast<std::int64_t>(h) * kD + v0;
             const int vc             = wvn * 8 + 2 * mc;
@@ -725,13 +739,13 @@ __global__ void __launch_bounds__(kScanThreads, 3)
                               smem_addr(buf0 + (ks * 16 + k_r0) * kPadD + k_c0));
                 ldmatrix_x4_t(bn0, bn1, bn2, bn3,
                               smem_addr(buf0 + (ks * 16 + k_r0) * kPadD + k_c0 + 16));
-                mma_bf16(s_reg[0][0], s_reg[0][1], s_reg[0][2], s_reg[0][3],
+                mma_f16(s_reg[0][0], s_reg[0][1], s_reg[0][2], s_reg[0][3],
                          a0, a1, a2, a3, b0, b1);
-                mma_bf16(s_reg[1][0], s_reg[1][1], s_reg[1][2], s_reg[1][3],
+                mma_f16(s_reg[1][0], s_reg[1][1], s_reg[1][2], s_reg[1][3],
                          a0, a1, a2, a3, b2, b3);
-                mma_bf16(s_reg[2][0], s_reg[2][1], s_reg[2][2], s_reg[2][3],
+                mma_f16(s_reg[2][0], s_reg[2][1], s_reg[2][2], s_reg[2][3],
                          a0, a1, a2, a3, bn0, bn1);
-                mma_bf16(s_reg[3][0], s_reg[3][1], s_reg[3][2], s_reg[3][3],
+                mma_f16(s_reg[3][0], s_reg[3][1], s_reg[3][2], s_reg[3][3],
                          a0, a1, a2, a3, bn2, bn3);
             }
         }

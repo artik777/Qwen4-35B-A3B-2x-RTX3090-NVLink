@@ -103,6 +103,12 @@ struct DflashBatchDraft {
     cudaEvent_t lane_fork              = nullptr;
     cudaEvent_t lane_join[kMaxLanes]   = {};
 };
+
+inline constexpr int32_t batch_draft_slots(int32_t B, int32_t W) noexcept {
+    if (B <= 12) return kernels::kDflashDraftSlots;
+    const int32_t want = (W - 1) > 5 ? (W - 1) : 5;
+    return want > kernels::kDflashDraftSlots ? kernels::kDflashDraftSlots : want;
+}
 // Device bytes of the DflashBatchDraft scratch, and carving it from one allocation.
 std::size_t dflash_batch_scratch_bytes();
 void dflash_batch_scratch_carve(void* base, DflashBatchDraft& d);
