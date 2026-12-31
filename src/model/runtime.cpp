@@ -915,7 +915,7 @@ bool ModelRuntime::prefill_cp2(std::span<const int32_t> tokens, const PrefillHoo
     tp2_worker_->cp_prepare(prep);
     if (p0_base > 0) {
         ModelState* r1_cp = tp2_worker_->cp_peer_state();
-        const std::size_t rec_b  = kernels::gdn_dims::kRecurrentLayerElems * sizeof(float);
+        const std::size_t rec_b  = kernels::gdn_dims::kRecurrentLayerElems * sizeof(kernels::GdnStateScalar);
         const std::size_t conv_b = kernels::gdn_dims::kConvLayerElems * sizeof(__nv_bfloat16);
         for (int gi = 0; gi < dims::kGdnLayers; ++gi) {
             CUDA_CHECK(cudaMemcpyAsync(r1_cp->gdn_recurrent(gi, 0), state_->gdn_recurrent(gi, 0),

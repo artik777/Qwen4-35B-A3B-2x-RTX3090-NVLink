@@ -584,8 +584,9 @@ __device__ __forceinline__ unsigned df_pack_bf2(float lo, float hi) {
 // kBatched (with kView): blockIdx.z = 2 * entry + q_half; entry e's block rows are e * B ..
 // e * B + B - 1 of q / k_block / v_block, its frontier is frontier_dev[e] and its partials start at
 // split_ws + e * B * 16 * 32 * 132 (so the merge kernel runs over all entries' rows at once).
+// Wave 42B: 4-warp unified 8-query/CTA (2x fewer KV ring HBM reads across C1..C32) + adaptive Split-K.
 template <bool kView, bool kBatched = false, bool kUnsplit = false>
-__launch_bounds__(64, 4) __global__
+__launch_bounds__(128, 3) __global__
     void dflash_swa_split_kernel(const __nv_bfloat16* __restrict__ q,
                                  const __nv_bfloat16* __restrict__ k_block,
                                  const __nv_bfloat16* __restrict__ v_block,
@@ -596,16 +597,16 @@ __launch_bounds__(64, 4) __global__
                                  bool is_causal, float* __restrict__ split_ws,
                                  const DflashSlotView* __restrict__ views,
                                  const BatchSeq* __restrict__ seqs, std::int32_t entry,
-                                 std::int32_t layer, __nv_bfloat16* __restrict__ attn_out = nullptr) {
-    // Supports <false, true, false> (shared context KV ring across nb tree branches).
+                                 std::int32_t layer, __nv_bfloat16* __restrict__ attn_out = nullptr,
+                                 std::int32_t num_splits = kDflashAttnSplits) {
     if constexpr (kBatched) {
-        entry = static_cast<std::int32_t>(blockIdx.z) >> 1;
+        entry = static_cast<std::int32_t>(blockIdx.z);
         q += static_cast<std::int64_t>(entry) * B * kDflashHidden;
         k_block += static_cast<std::int64_t>(entry) * B * kDflashKvDim;
         v_block += static_cast<std::int64_t>(entry) * B * kDflashKvDim;
         frontier_dev += entry;
         if constexpr (!kUnsplit) {
-            split_ws += static_cast<std::int64_t>(entry) * B * kDflashQHeads * kDflashAttnSplits *
+            split_ws += static_cast<std::int64_t>(entry) * B * kDflashQHeads * num_splits *
                         kDflashAttnSplitStride;
         } else {
             attn_out += static_cast<std::int64_t>(entry) * B * kDflashHidden;
@@ -616,17 +617,16 @@ __launch_bounds__(64, 4) __global__
         k_ring                     = pdl_load_settled_ptr(&view->k_ring[layer]);
         v_ring                     = pdl_load_settled_ptr(&view->v_ring[layer]);
     }
-    const int split_id = static_cast<int>(blockIdx.x);   // 0..31
+    const int split_id = static_cast<int>(blockIdx.x);   // 0..num_splits-1
     const int kv_h     = static_cast<int>(blockIdx.y);   // 0..1
-    // 0..1 (4 block queries per CTA)
-    const int q_half   = kBatched ? static_cast<int>(blockIdx.z & 1u) : static_cast<int>(blockIdx.z);
-    const int tid      = static_cast<int>(threadIdx.x);  // 0..63
-    const int warp     = tid >> 5;                       // 0..1 (2 block queries x 8 Q heads = 16 rows)
+    const int q_chunk  = kBatched ? 0 : static_cast<int>(blockIdx.z);
+    const int tid      = static_cast<int>(threadIdx.x);  // 0..127
+    const int warp     = tid >> 5;                       // 0..3 (8 block queries per CTA!)
     const int lane     = tid & 31;
     const int g        = lane >> 2;  // 0..7 (Q head within kv_h group)
     const int c        = lane & 3;   // 0..3 (pair index)
 
-    const int q_base = q_half * 4;
+    const int q_base = q_chunk * 8;
     if (q_base >= B) return;
     const int q0 = q_base + warp * 2;
     const int q1 = q0 + 1;
@@ -639,7 +639,7 @@ __launch_bounds__(64, 4) __global__
     const std::int32_t lo_all   = max(0, frontier - (sliding_window - 1));
     const std::int32_t hi_all   = frontier + B - 1;
     const std::int32_t total_k  = hi_all - lo_all + 1;
-    const std::int32_t per      = kUnsplit ? total_k : ((total_k + kDflashAttnSplits - 1) / kDflashAttnSplits);
+    const std::int32_t per      = kUnsplit ? total_k : ((total_k + num_splits - 1) / num_splits);
     const std::int32_t k_begin  = kUnsplit ? lo_all : (lo_all + split_id * per);
     const std::int32_t k_end    = kUnsplit ? (hi_all + 1) : min(hi_all + 1, k_begin + per);
     pdl_wait();
@@ -649,7 +649,7 @@ __launch_bounds__(64, 4) __global__
 
     auto out_ptr = [&](int qi) -> float* {
         return split_ws +
-               ((static_cast<std::int64_t>(qi) * kDflashQHeads + qh) * kDflashAttnSplits +
+               ((static_cast<std::int64_t>(qi) * kDflashQHeads + qh) * num_splits +
                 split_id) *
                    kDflashAttnSplitStride;
     };
@@ -717,13 +717,13 @@ __launch_bounds__(64, 4) __global__
     __shared__ alignas(16) __nv_bfloat16 s_k[2][kAttnTileKeys * kAttnSmemStride];
     __shared__ alignas(16) __nv_bfloat16 s_v[2][kAttnTileKeys * kAttnSmemStride];
 
-    const int load_r0  = tid >> 4;        // 0..3
+    const int load_r0  = tid >> 4;        // 0..7 (128 threads = 8 rows per iter!)
     const int load_dim = (tid & 15) * 8;  // 0, 8, ..., 120
     auto issue_tile = [&](int stage, std::int32_t p0) {
         const int count = min(kAttnTileKeys, k_end - p0);
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int tk = load_r0 + it * 4;
+        for (int it = 0; it < 2; ++it) {
+            const int tk = load_r0 + it * 8;
             const bool ok = tk < count;
             const std::int32_t p = p0 + (ok ? tk : 0);
             const __nv_bfloat16* kp;
@@ -899,7 +899,8 @@ __launch_bounds__(64, 4) __global__
 
 __launch_bounds__(128, 4) __global__
     void dflash_swa_merge_kernel(const float* __restrict__ split_ws,
-                                 __nv_bfloat16* __restrict__ attn_out) {
+                                 __nv_bfloat16* __restrict__ attn_out,
+                                 std::int32_t num_splits = kDflashAttnSplits) {
     static_assert(kDflashAttnSplits == 32);
     __shared__ float s_w[kDflashAttnSplits];
     __shared__ unsigned s_active;
@@ -916,13 +917,14 @@ __launch_bounds__(128, 4) __global__
     pdl_wait();
     split_ws = pdl_coherent(split_ws);
     const float* base =
-        split_ws + (static_cast<std::int64_t>(q_idx) * kDflashQHeads + qh) * kDflashAttnSplits *
+        split_ws + (static_cast<std::int64_t>(q_idx) * kDflashQHeads + qh) * num_splits *
                        kDflashAttnSplitStride;
 
     if (warp == 0) {
-        const float* my_p = base + lane * kDflashAttnSplitStride;
-        const float my_m  = my_p[kDflashHeadDim];
-        const float my_l  = my_p[kDflashHeadDim + 1];
+        const bool in_range = (lane < num_splits);
+        const float* my_p   = base + lane * kDflashAttnSplitStride;
+        const float my_m    = in_range ? my_p[kDflashHeadDim] : -INFINITY;
+        const float my_l    = in_range ? my_p[kDflashHeadDim + 1] : 0.0f;
         const float m_max = warp_max(my_l > 0.0f ? my_m : -INFINITY);
         const float my_w  = (my_l > 0.0f) ? __expf(my_m - m_max) : 0.0f;
         const float l_tot = df_warp_sum(my_l * my_w);
@@ -1703,13 +1705,14 @@ void dflash_swa_attention(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
         throw std::invalid_argument("dflash_swa_attention: ring_cap must be power of 2");
     }
     CUDA_CHECK(pdl_launch(dflash_swa_split_kernel<false, false, false>,
-                          dim3(kDflashAttnSplits, kDflashKvHeads, unsigned((B + 3) / 4)), dim3(64), 0, stream, q,
+                          dim3(kDflashAttnSplits, kDflashKvHeads, unsigned((B + 7) / 8)), dim3(128), 0, stream, q,
                           k_block, v_block, k_ring, v_ring, frontier_dev, B, sliding_window,
                           ring_cap - 1, is_causal, split_ws,
                           static_cast<const DflashSlotView*>(nullptr),
-                          static_cast<const BatchSeq*>(nullptr), 0, 0, static_cast<__nv_bfloat16*>(nullptr)));
+                          static_cast<const BatchSeq*>(nullptr), 0, 0, static_cast<__nv_bfloat16*>(nullptr),
+                          kDflashAttnSplits));
     CUDA_CHECK(pdl_launch(dflash_swa_merge_kernel, dim3(kDflashQHeads, unsigned(B)), dim3(128), 0,
-                          stream, split_ws, attn_out));
+                          stream, split_ws, attn_out, kDflashAttnSplits));
 }
 
 void dflash_swa_attention_view(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
@@ -1725,13 +1728,13 @@ void dflash_swa_attention_view(const __nv_bfloat16* q, const __nv_bfloat16* k_bl
         throw std::invalid_argument("dflash_swa_attention_view: bad view arguments");
     }
     CUDA_CHECK(pdl_launch(dflash_swa_split_kernel<true, false, false>,
-                          dim3(kDflashAttnSplits, kDflashKvHeads, 2), dim3(64), 0, stream, q,
+                          dim3(kDflashAttnSplits, kDflashKvHeads, unsigned((B + 7) / 8)), dim3(128), 0, stream, q,
                           k_block, v_block, static_cast<const __nv_bfloat16*>(nullptr),
                           static_cast<const __nv_bfloat16*>(nullptr), frontier_dev, B,
                           sliding_window, ring_cap - 1, is_causal, split_ws, views, seqs, entry,
-                          layer, static_cast<__nv_bfloat16*>(nullptr)));
+                          layer, static_cast<__nv_bfloat16*>(nullptr), kDflashAttnSplits));
     CUDA_CHECK(pdl_launch(dflash_swa_merge_kernel, dim3(kDflashQHeads, unsigned(B)), dim3(128), 0,
-                          stream, split_ws, attn_out));
+                          stream, split_ws, attn_out, kDflashAttnSplits));
 }
 
 void dflash_score_supplement_fp8(const __nv_bfloat16* x, std::int32_t rows,
@@ -1954,15 +1957,16 @@ void dflash_swa_attention_shared_batched(const __nv_bfloat16* q, const __nv_bflo
         throw std::invalid_argument("dflash_swa_attention_shared_batched: ring_cap must be power of 2");
     }
     constexpr int B = kDflashBlockSize;
+    const std::int32_t num_splits = std::clamp((164 + 2 * nb - 1) / (2 * nb), 1, kDflashAttnSplits);
     CUDA_CHECK(pdl_launch(dflash_swa_split_kernel<false, true, false>,
-                          dim3(kDflashAttnSplits, kDflashKvHeads, unsigned(2 * nb)), dim3(64), 0,
+                          dim3(unsigned(num_splits), kDflashKvHeads, unsigned(nb)), dim3(128), 0,
                           stream, q, k_block, v_block, k_ring, v_ring, frontier_dev, B,
                           sliding_window, ring_cap - 1, is_causal, split_ws,
                           static_cast<const DflashSlotView*>(nullptr),
                           static_cast<const BatchSeq*>(nullptr), 0, 0,
-                          static_cast<__nv_bfloat16*>(nullptr)));
+                          static_cast<__nv_bfloat16*>(nullptr), num_splits));
     CUDA_CHECK(pdl_launch(dflash_swa_merge_kernel, dim3(kDflashQHeads, unsigned(nb * B)),
-                          dim3(128), 0, stream, split_ws, attn_out));
+                          dim3(128), 0, stream, split_ws, attn_out, num_splits));
 }
 
 void dflash_swa_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_block,
@@ -1980,23 +1984,27 @@ void dflash_swa_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k
         throw std::invalid_argument("dflash_swa_attention_batched: bad view arguments");
     }
     constexpr std::int32_t B = kDflashBlockSize;
-    if (nb >= 8) {
+    // Adaptive Split-K targeting ~160 CTAs (2 waves on 82 SMs), bounded so split_ws fits in existing 8x32 buffer & 6 MiB L2.
+    const std::int32_t max_ws_splits = std::max<std::int32_t>(1, (8 * kDflashAttnSplits) / nb);
+    const std::int32_t num_splits =
+        std::clamp((164 + 2 * nb - 1) / (2 * nb), 1, std::min(kDflashAttnSplits, max_ws_splits));
+    if (num_splits == 1) {
         CUDA_CHECK(pdl_launch(dflash_swa_split_kernel<true, true, true>,
-                              dim3(1u, kDflashKvHeads, unsigned(2 * nb)), dim3(64), 0,
+                              dim3(1u, kDflashKvHeads, unsigned(nb)), dim3(128), 0,
                               stream, q, k_block, v_block, static_cast<const __nv_bfloat16*>(nullptr),
                               static_cast<const __nv_bfloat16*>(nullptr), frontier_dev, B,
                               sliding_window, ring_cap - 1, is_causal, static_cast<float*>(nullptr),
-                              views, seqs, 0, layer, attn_out));
+                              views, seqs, 0, layer, attn_out, 1));
         return;
     }
     CUDA_CHECK(pdl_launch(dflash_swa_split_kernel<true, true, false>,
-                          dim3(kDflashAttnSplits, kDflashKvHeads, unsigned(2 * nb)), dim3(64), 0,
+                          dim3(unsigned(num_splits), kDflashKvHeads, unsigned(nb)), dim3(128), 0,
                           stream, q, k_block, v_block, static_cast<const __nv_bfloat16*>(nullptr),
                           static_cast<const __nv_bfloat16*>(nullptr), frontier_dev, B,
                           sliding_window, ring_cap - 1, is_causal, split_ws, views, seqs, 0,
-                          layer, static_cast<__nv_bfloat16*>(nullptr)));
+                          layer, static_cast<__nv_bfloat16*>(nullptr), num_splits));
     CUDA_CHECK(pdl_launch(dflash_swa_merge_kernel, dim3(kDflashQHeads, unsigned(nb * B)),
-                          dim3(128), 0, stream, split_ws, attn_out));
+                          dim3(128), 0, stream, split_ws, attn_out, num_splits));
 }
 
 void dflash_score_supplement_fp8_batched(const __nv_bfloat16* x, std::int32_t nb,

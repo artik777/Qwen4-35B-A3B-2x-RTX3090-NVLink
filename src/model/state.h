@@ -133,7 +133,7 @@ class ModelState {
     return gdn_records_.at(std::size_t(pass));
   }
   [[nodiscard]] kernels::GdnStepControl* gdn_control() const noexcept { return gdn_control_; }
-  [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer, int32_t pass = 0) const;
+  [[nodiscard]] kernels::GdnStateScalar* gdn_recurrent(int32_t gdn_layer, int32_t pass = 0) const;
   [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer, int32_t pass = 0) const;
 
   [[nodiscard]] int32_t qsa_cache_index(int32_t layer, int32_t pass = 0) const;

@@ -29,8 +29,8 @@ struct DirectParams {
     std::int64_t v_ld;
     const float* g;
     const float* beta;
-    const float* state_read;
-    float* state_write;
+    const GdnStateScalar* state_read;
+    GdnStateScalar* state_write;
     __nv_bfloat16* out;
     std::int32_t width;
 };
@@ -522,7 +522,7 @@ __device__ __forceinline__ void cp_tile_32x32(__nv_bfloat16* dst,
 }
 
 __global__ void __launch_bounds__(kScanThreads, 3)
-    chunk_scan_kernel(const float* state_in, float* state_out, __nv_bfloat16* __restrict__ out,
+    chunk_scan_kernel(const GdnStateScalar* state_in, GdnStateScalar* state_out, __nv_bfloat16* __restrict__ out,
                       ChunkBuffers ws, int chunks) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto* const S_bf16 = reinterpret_cast<__nv_bfloat16*>(smem_raw + ScanSmem::kOffS);
@@ -556,8 +556,10 @@ __global__ void __launch_bounds__(kScanThreads, 3)
         const int sr0 = mg;
         const int sr1 = sr0 + 8;
         const int sc  = wk * 32 + nt * 8 + 2 * mc;
-        const float2 v_lo = load_vec<float2>(state_in + state_base + sr0 * kD + sc);
-        const float2 v_hi = load_vec<float2>(state_in + state_base + sr1 * kD + sc);
+        const __half2 h_lo = load_vec<__half2>(state_in + state_base + sr0 * kD + sc);
+        const __half2 h_hi = load_vec<__half2>(state_in + state_base + sr1 * kD + sc);
+        const float2 v_lo  = __half22float2(h_lo);
+        const float2 v_hi  = __half22float2(h_hi);
         s_reg[nt][0] = v_lo.x;
         s_reg[nt][1] = v_lo.y;
         s_reg[nt][2] = v_hi.x;
@@ -746,8 +748,13 @@ __global__ void __launch_bounds__(kScanThreads, 3)
         const int sr0 = mg;
         const int sr1 = sr0 + 8;
         const int sc  = wk * 32 + nt * 8 + 2 * mc;
-        store_vec(state_out + state_base + sr0 * kD + sc, make_float2(s_reg[nt][0], s_reg[nt][1]));
-        store_vec(state_out + state_base + sr1 * kD + sc, make_float2(s_reg[nt][2], s_reg[nt][3]));
+        auto to_h2_sat = [](float a, float b) -> __half2 {
+            const float ca = (a != a) ? a : fminf(fmaxf(a, -65504.0f), 65504.0f);
+            const float cb = (b != b) ? b : fminf(fmaxf(b, -65504.0f), 65504.0f);
+            return __floats2half2_rn(ca, cb);
+        };
+        store_vec(state_out + state_base + sr0 * kD + sc, to_h2_sat(s_reg[nt][0], s_reg[nt][1]));
+        store_vec(state_out + state_base + sr1 * kD + sc, to_h2_sat(s_reg[nt][2], s_reg[nt][3]));
     }
 }
 
@@ -773,7 +780,7 @@ std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens) {
 }
 
 void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
-                 const float* state_in, float* state_out, __nv_bfloat16* core,
+                 const GdnStateScalar* state_in, GdnStateScalar* state_out, __nv_bfloat16* core,
                  std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                  cudaStream_t stream) {
     require(tokens >= 1, "tokens must be positive");
@@ -787,7 +794,7 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
         const PrefillLayout layout = plan_prefill(full);
         require(workspace_bytes >= layout.total, "workspace too small");
         const ChunkBuffers ws  = bind_chunk_buffers(layout, workspace, workspace_bytes);
-        const float* cur_state = state_in;
+        const GdnStateScalar* cur_state = state_in;
         for (std::int32_t off = 0; off < full; off += kStripeTokens) {
             const std::int32_t stripe = std::min(kStripeTokens, full - off);
             const int chunks          = stripe / kChunk;
@@ -830,7 +837,7 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
 void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w,
                        const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_state_out,
                        const float* ab, const float* A_log, const float* dt_bias,
-                       const float* state_in, float* state_out, __nv_bfloat16* core,
+                       const GdnStateScalar* state_in, GdnStateScalar* state_out, __nv_bfloat16* core,
                        std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                        __nv_bfloat16* tail_conv_out, float* tail_g, float* tail_beta,
                        cudaStream_t stream) {
@@ -854,7 +861,7 @@ void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w,
     const PrefillLayout layout = plan_prefill(full);
     require(workspace_bytes >= layout.total, "workspace too small");
     const ChunkBuffers ws  = bind_chunk_buffers(layout, workspace, workspace_bytes);
-    const float* cur_state = state_in;
+    const GdnStateScalar* cur_state = state_in;
     for (std::int32_t off = 0; off < full; off += kStripeTokens) {
         const std::int32_t stripe = std::min(kStripeTokens, full - off);
         const int chunks          = stripe / kChunk;

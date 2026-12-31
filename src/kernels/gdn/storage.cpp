@@ -70,7 +70,7 @@ void require_slot_layer(const GdnStatePool& pool, std::int32_t slot, std::int32_
 } // namespace
 
 std::size_t gdn_state_slot_recurrent_bytes() {
-    return static_cast<std::size_t>(kLayers) * kRecurrentLayerElems * sizeof(float);
+    return static_cast<std::size_t>(kLayers) * kRecurrentLayerElems * sizeof(GdnStateScalar);
 }
 
 std::size_t gdn_state_slot_conv_bytes() {
@@ -82,13 +82,13 @@ std::size_t gdn_state_pool_bytes(std::int32_t slots) { return plan_pool(slots).t
 GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots) {
     const PoolLayout layout = plan_pool(slots);
     GdnStatePool pool;
-    pool.recurrent = static_cast<float*>(layout.recurrent.bind(backing, backing_bytes));
+    pool.recurrent = static_cast<GdnStateScalar*>(layout.recurrent.bind(backing, backing_bytes));
     pool.conv      = static_cast<__nv_bfloat16*>(layout.conv.bind(backing, backing_bytes));
     pool.slots     = slots;
     return pool;
 }
 
-float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer) {
+GdnStateScalar* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer) {
     require_slot_layer(pool, slot, layer);
     return pool.recurrent +
            (static_cast<std::size_t>(slot) * kLayers + static_cast<std::size_t>(layer)) *

@@ -109,49 +109,78 @@ __device__ __forceinline__ float gdn_update(float alpha, float state, float delt
     return fmaf(delta, key, alpha * state);
 }
 
+__device__ __forceinline__ std::uint32_t pack_f16x2_sat(float a, float b) {
+    const float ca = (a != a) ? a : fminf(fmaxf(a, -65504.0f), 65504.0f);
+    const float cb = (b != b) ? b : fminf(fmaxf(b, -65504.0f), 65504.0f);
+    const __half2 h2 = __floats2half2_rn(ca, cb);
+    return *reinterpret_cast<const std::uint32_t*>(&h2);
+}
+
 __device__ __forceinline__ void load_state_tile(float (&state)[kDvPerWarp][kQkPerLane],
-                                                const float* head_base, std::uint32_t dv_base,
-                                                std::uint32_t dqk_base) {
+                                                const GdnStateScalar* head_base,
+                                                std::uint32_t dv_base, std::uint32_t dqk_base) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        store_vec(state[r], load_vec<float4>(head_base +
-                                             static_cast<std::int64_t>(dv_base + r) * kStateDim +
-                                             dqk_base));
+        const uint2 raw = load_vec<uint2>(
+            head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base);
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        state[r][0] = lo.x;
+        state[r][1] = lo.y;
+        state[r][2] = hi.x;
+        state[r][3] = hi.y;
     }
 }
 
 __device__ __forceinline__ void load_state_tile_cg(float (&state)[kDvPerWarp][kQkPerLane],
-                                                   const float* head_base, std::uint32_t dv_base,
-                                                   std::uint32_t dqk_base) {
+                                                   const GdnStateScalar* head_base,
+                                                   std::uint32_t dv_base, std::uint32_t dqk_base) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        const float* ptr = head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base;
-        asm volatile("ld.global.cg.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];\n"
-                     : "=f"(state[r][0]), "=f"(state[r][1]), "=f"(state[r][2]), "=f"(state[r][3])
+        const GdnStateScalar* ptr =
+            head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base;
+        std::uint32_t w0, w1;
+        asm volatile("ld.global.cg.L2::256B.v2.u32 {%0, %1}, [%2];\n"
+                     : "=r"(w0), "=r"(w1)
                      : "l"(ptr));
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&w0));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&w1));
+        state[r][0] = lo.x;
+        state[r][1] = lo.y;
+        state[r][2] = hi.x;
+        state[r][3] = hi.y;
     }
 }
 
 __device__ __forceinline__ void store_state_tile(const float (&state)[kDvPerWarp][kQkPerLane],
-                                                 float* head_base, std::uint32_t dv_base,
+                                                 GdnStateScalar* head_base, std::uint32_t dv_base,
                                                  std::uint32_t dqk_base) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        store_vec(head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base,
-                  load_vec<float4>(state[r]));
+        const uint2 raw = make_uint2(pack_f16x2_sat(state[r][0], state[r][1]),
+                                     pack_f16x2_sat(state[r][2], state[r][3]));
+        store_vec(head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base, raw);
     }
 }
 
-__device__ __forceinline__ void store_state_tile_cs(const float (&state)[kDvPerWarp][kQkPerLane],
-                                                    float* head_base, std::uint32_t dv_base,
-                                                    std::uint32_t dqk_base) {
+__device__ __forceinline__ void store_state_tile_cs(float (&state)[kDvPerWarp][kQkPerLane],
+                                                    GdnStateScalar* head_base,
+                                                    std::uint32_t dv_base, std::uint32_t dqk_base) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        float* ptr = head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base;
-        asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
-                     :: "l"(ptr), "f"(state[r][0]), "f"(state[r][1]),
-                        "f"(state[r][2]), "f"(state[r][3])
+        GdnStateScalar* ptr =
+            head_base + static_cast<std::int64_t>(dv_base + r) * kStateDim + dqk_base;
+        const std::uint32_t w0 = pack_f16x2_sat(state[r][0], state[r][1]);
+        const std::uint32_t w1 = pack_f16x2_sat(state[r][2], state[r][3]);
+        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                     :: "l"(ptr), "r"(w0), "r"(w1)
                      : "memory");
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&w0));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&w1));
+        state[r][0] = lo.x;
+        state[r][1] = lo.y;
+        state[r][2] = hi.x;
+        state[r][3] = hi.y;
     }
 }
 
@@ -206,7 +235,7 @@ struct StagedParams {
     const __nv_bfloat16* conv_record;
     const GdnPendingFold* pending;
     // State pool.
-    float* recurrent;
+    GdnStateScalar* recurrent;
     __nv_bfloat16* conv_state;
     const GdnStepControl* control;
     __nv_bfloat16* out;
@@ -329,7 +358,7 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     const float a_log_val   = FusedGate ? p.A_log[value_head] : 0.0f;
     const float dt_bias_val = FusedGate ? p.dt_bias[value_head] : 0.0f;
     const std::int32_t src_slot = pdl_load_settled(&p.control[b].source_slot);
-    float* const state_ptr =
+    GdnStateScalar* const state_ptr =
         p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
@@ -432,7 +461,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     const float neg_exp_a   = FusedGate ? -expf(p.A_log[value_head]) : 0.0f;
     const float dt_bias_val = FusedGate ? p.dt_bias[value_head] : 0.0f;
     const std::int32_t src_slot = pdl_load_settled(&p.control[b].source_slot);
-    float* const state_ptr =
+    GdnStateScalar* const state_ptr =
         p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     GdnPendingFold pf{};
@@ -734,7 +763,7 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
 
     if (valid <= 0 && control.source_slot == control.destination_slot) return;
 
-    const float* const state_read =
+    const GdnStateScalar* const state_read =
         p.recurrent + state_layer_offset(control.source_slot, layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile_cg(state, state_read, dv_base, dqk_base);

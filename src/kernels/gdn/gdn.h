@@ -38,6 +38,7 @@
 #include "kernels/common/batch.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -70,10 +71,13 @@ inline constexpr std::size_t kConvLayerElems =
 // contiguous ranges (session snapshots copy a slot with two memcpys):
 //   recurrent FP32 [slots][36][48][128 v][128 k]   (3 MiB per layer, 108 MiB per slot)
 //   conv      BF16 [slots][36][3][10240]           (60 KiB per layer)
+// Wave 42A: FP16 (__half) recurrent state storage (FP32 register recurrence; halves HBM R/W & saves 480 MiB/GPU at 32 slots).
+using GdnStateScalar = __half;
+
 struct GdnStatePool {
-    float* recurrent         = nullptr;
-    __nv_bfloat16* conv      = nullptr;
-    std::int32_t slots       = 0;
+    GdnStateScalar* recurrent = nullptr;
+    __nv_bfloat16* conv       = nullptr;
+    std::int32_t slots        = 0;
 };
 
 // Total backing bytes for a pool of `slots` (>= 1) slots; regions are 256-byte aligned.
@@ -84,7 +88,7 @@ std::size_t gdn_state_slot_conv_bytes();
 // Binds caller-owned device memory (>= gdn_state_pool_bytes(slots), 256-byte aligned).
 GdnStatePool gdn_state_pool_bind(void* backing, std::size_t backing_bytes, std::int32_t slots);
 // Per-(slot, layer) pointers; layer is the dense GDN index 0..35.
-float* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
+GdnStateScalar* gdn_recurrent_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 __nv_bfloat16* gdn_conv_state(const GdnStatePool& pool, std::int32_t slot, std::int32_t layer);
 
 // Device-resident per-step control, read by decode kernels at graph replay.
@@ -223,7 +227,7 @@ void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);
 // normalized q/k, U, W, intra-chunk Q.K, decays) is ~74.5 KiB per token, 0 for T < 64.
 std::size_t gdn_prefill_workspace_bytes(std::int32_t tokens);
 void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* beta,
-                 const float* state_in, float* state_out, __nv_bfloat16* core,
+                 const GdnStateScalar* state_in, GdnStateScalar* state_out, __nv_bfloat16* core,
                  std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                  cudaStream_t stream);
 
@@ -234,7 +238,7 @@ void gdn_prefill(const __nv_bfloat16* conv_out, const float* g, const float* bet
 void gdn_prefill_fused(const __nv_bfloat16* qkvz, const float* conv_w,
                        const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_state_out,
                        const float* ab, const float* A_log, const float* dt_bias,
-                       const float* state_in, float* state_out, __nv_bfloat16* core,
+                       const GdnStateScalar* state_in, GdnStateScalar* state_out, __nv_bfloat16* core,
                        std::int32_t tokens, void* workspace, std::size_t workspace_bytes,
                        __nv_bfloat16* tail_conv_out, float* tail_g, float* tail_beta,
                        cudaStream_t stream);
@@ -263,7 +267,7 @@ void gdn_out_norm_a8(const __nv_bfloat16* core, const __nv_bfloat16* z, std::int
 // zero core rows.
 
 struct alignas(16) GdnSlotView {
-    float* recurrent           = nullptr;  // GdnStatePool::recurrent of the slot (pass)
+    GdnStateScalar* recurrent  = nullptr;  // GdnStatePool::recurrent of the slot (pass)
     __nv_bfloat16* conv        = nullptr;  // GdnStatePool::conv
     __nv_bfloat16* rec_conv    = nullptr;  // GdnRecords::conv
     __nv_bfloat16* rec_key     = nullptr;  // GdnRecords::key

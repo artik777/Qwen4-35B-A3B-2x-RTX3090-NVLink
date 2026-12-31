@@ -461,7 +461,13 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     const GdnWeights& w = ctx_.weights->layer(l).gdn;
     const int32_t gi    = dims::gdn_index(l);
     const int32_t T     = io.T;
-    const cudaStream_t aux = fork_aux(io, s, AuxWork::SmallBf16);
+    static const bool gdn_fused_pf = [] {
+        const char* v = std::getenv("QWENGINE_GDN_FUSED_PREFILL");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool pf_overlap_ab = (io.pass == Pass::Prefill) && gdn_fused_pf && (T > 64);
+    const cudaStream_t aux =
+        pf_overlap_ab ? fork_aux_stream(s) : fork_aux(io, s, AuxWork::SmallBf16);
     if (aux) {
         dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), aux);
     }
@@ -475,12 +481,12 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     const k::GdnFusedGate fg{ws.ab, w.A_log.data, w.dt_bias.data};
     switch (io.pass) {
     case Pass::Prefill: {
-        static const bool gdn_fused_pf = [] {
-            const char* v = std::getenv("QWENGINE_GDN_FUSED_PREFILL");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
         if (gdn_fused_pf && T >= 32) {
-            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            if (pf_overlap_ab && aux) {
+                join_aux(s);
+            } else if (!aux) {
+                dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            }
             k::gdn_prefill_fused(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
                                  st.gdn_conv(gi, loop_pass), ws.ab, w.A_log.data, w.dt_bias.data,
                                  st.gdn_recurrent(gi, loop_pass), st.gdn_recurrent(gi, loop_pass),
@@ -1277,13 +1283,21 @@ void Forward::all_layers_cp2(const StepIo& io, const Cp2RunContext& cp, cudaStre
     }
 
     auto run_gdn_half = [&](const GdnWeights& w, ModelState& st, int32_t gi, __nv_bfloat16* out_bf16) {
-        dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
         static const bool gdn_fused_cp2 = [] {
             const char* v = std::getenv("QWENGINE_GDN_FUSED_PREFILL");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        const cudaStream_t ab_aux = (gdn_fused_cp2 && T > 64) ? fork_aux_stream(s) : nullptr;
+        if (ab_aux) {
+            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), ab_aux);
+        }
+        dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
         if (gdn_fused_cp2 && T >= 32) {
-            dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            if (ab_aux) {
+                join_aux(s);
+            } else {
+                dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
+            }
             k::gdn_prefill_fused(ws.qkvz, w.conv.data, st.gdn_conv(gi, 0), st.gdn_conv(gi, 0),
                                  ws.ab, w.A_log.data, w.dt_bias.data, st.gdn_recurrent(gi, 0),
                                  st.gdn_recurrent(gi, 0), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes,
@@ -1396,7 +1410,7 @@ void Forward::all_layers_cp2(const StepIo& io, const Cp2RunContext& cp, cudaStre
         k::CpLayerPushDesc desc{};
         if (!is_qsa) {
             const int32_t gi = dims::gdn_index(l);
-            const std::size_t rec_b  = k::gdn_dims::kRecurrentLayerElems * sizeof(float);
+            const std::size_t rec_b  = k::gdn_dims::kRecurrentLayerElems * sizeof(k::GdnStateScalar);
             const std::size_t conv_b = k::gdn_dims::kConvLayerElems * sizeof(__nv_bfloat16);
             desc.add(cp.st_peer->gdn_recurrent(gi, 0), cp.peer_active->gdn_recurrent(gi, 0), rec_b);
             desc.add(cp.st_peer->gdn_conv(gi, 0), cp.peer_active->gdn_conv(gi, 0), conv_b);

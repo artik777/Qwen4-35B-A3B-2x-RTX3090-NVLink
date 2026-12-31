@@ -625,15 +625,15 @@ void test_gdn_deferred_fold_exactness() {
     DeviceBuffer d_cw(h_cw.size() * sizeof(float));
     CUDA_CHECK(cudaMemcpy(d_cw.p, h_cw.data(), d_cw.bytes, cudaMemcpyHostToDevice));
 
-    std::vector<float> h_ir(gdn_dims::kRecurrentLayerElems);
+    std::vector<GdnStateScalar> h_ir(gdn_dims::kRecurrentLayerElems);
     std::vector<__nv_bfloat16> h_ic(gdn_dims::kConvLayerElems);
     for (int s = 0; s < B; ++s) {
-        for (auto& x : h_ir) x = dist(rng) * 0.2f;
+        for (auto& x : h_ir) x = __float2half(dist(rng) * 0.2f);
         for (auto& x : h_ic) x = __float2bfloat16(dist(rng));
         CUDA_CHECK(cudaMemcpy(gdn_recurrent_state(pool_def, s, 0), h_ir.data(),
-                              h_ir.size() * sizeof(float), cudaMemcpyHostToDevice));
+                              h_ir.size() * sizeof(GdnStateScalar), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(gdn_recurrent_state(pool_ref, s, 0), h_ir.data(),
-                              h_ir.size() * sizeof(float), cudaMemcpyHostToDevice));
+                              h_ir.size() * sizeof(GdnStateScalar), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(gdn_conv_state(pool_def, s, 0), h_ic.data(),
                               h_ic.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(gdn_conv_state(pool_ref, s, 0), h_ic.data(),
@@ -719,13 +719,13 @@ void test_gdn_deferred_fold_exactness() {
     for (int s = 0; s < B; ++s) gdn_flush_pending(pool_def, rec_def, s, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<float> r1(h_ir.size()), r2(h_ir.size());
+    std::vector<uint16_t> r1(h_ir.size()), r2(h_ir.size());
     std::vector<uint16_t> c1(h_ic.size()), c2(h_ic.size());
     for (int s = 0; s < B; ++s) {
         CUDA_CHECK(cudaMemcpy(r1.data(), gdn_recurrent_state(pool_def, s, 0),
-                              r1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                              r1.size() * sizeof(GdnStateScalar), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(r2.data(), gdn_recurrent_state(pool_ref, s, 0),
-                              r2.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                              r2.size() * sizeof(GdnStateScalar), cudaMemcpyDeviceToHost));
         for (std::size_t i = 0; i < r1.size(); ++i) {
             require(r1[i] == r2[i], "deferred GDN final recurrent state mismatch");
         }

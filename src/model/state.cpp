@@ -645,7 +645,7 @@ void ModelState::reset(cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(gdn_control_, 0, sizeof(kernels::GdnStepControl), stream));
 }
 
-float* ModelState::gdn_recurrent(int32_t gdn_layer, int32_t pass) const {
+kernels::GdnStateScalar* ModelState::gdn_recurrent(int32_t gdn_layer, int32_t pass) const {
   return kernels::gdn_recurrent_state(gdn_pools_.at(std::size_t(pass)), 0, gdn_layer);
 }
 
