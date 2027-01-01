@@ -179,6 +179,10 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     if (B < 1) break;
     w.attn_ws_bytes = std::max(w.attn_ws_bytes, kernels::qsa_attention_batched_workspace_bytes(B, W));
   }
+  // Split-K batched QSA is active for 1 <= B*W <= 16 (zero bytes above), so bound all small row counts too.
+  for (int32_t r = 1; o.batch_rows > 0 && r <= std::min<int32_t>(o.batch_rows, 16); ++r) {
+    w.attn_ws_bytes = std::max(w.attn_ws_bytes, kernels::qsa_attention_batched_workspace_bytes(r, 1));
+  }
   w.attn_ws = w.attn_ws_bytes ? c.bytes(w.attn_ws_bytes) : nullptr;
   const std::size_t qsa_end = std::max(qsa_score_end, c.off);
 

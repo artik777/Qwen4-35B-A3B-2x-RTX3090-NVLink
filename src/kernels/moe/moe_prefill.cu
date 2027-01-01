@@ -97,11 +97,20 @@ int moe_tile_rows(int T) {
     if (T <= 32) return 8;
     if (T <= 64) return 16;
     if (T <= 256) {
+        static const int w4a8_min_t = [] {
+            const char* en = std::getenv("QWENGINE_MOE_W4A8");
+            if (en && std::atoi(en) == 0) return 1000000;
+            const char* v = std::getenv("QWENGINE_MOE_W4A8_MIN_T");
+            return (v && *v) ? std::atoi(v) : 257;
+        }();
+        if (!current_device_supports_nvfp4_mma() && T >= w4a8_min_t) return 64;
         static const int tm_batch = [] {
             const char* v = std::getenv("QWENGINE_MOE_TM_BATCH");
             if (!v) return 0;
             const int x = std::atoi(v);
-            return (x == 8 || x == 16 || x == 32 || x == 64) ? x : 0;
+            // The grouped kernels below have at most 4 chunks of 8 rows.
+            // TM64 belongs to the large-prefill / W4A8 path, never to the f16acc batch override.
+            return (x == 8 || x == 16 || x == 32) ? x : 0;
         }();
         if (tm_batch > 0) return tm_batch;
         return T > 96 ? 32 : 16;
@@ -116,9 +125,9 @@ int moe_max_tiles_for(int T, int tr) {
 }
 
 int moe_tiles_capacity(int max_T) {
-    return std::max({moe_max_tiles_for(std::min(max_T, 32), 8),
-                     moe_max_tiles_for(std::min(max_T, 64), 16),
-                     moe_max_tiles_for(std::min(max_T, 256), 32),
+    // A small-T override can request TM8 anywhere through T=256. Bound
+    // both workspace sizing and carving independently of the environment.
+    return std::max({moe_max_tiles_for(std::min(max_T, 256), 8),
                      moe_max_tiles_for(max_T, 64),
                      moe_max_tiles_for(max_T, 128)});
 }
@@ -2399,11 +2408,11 @@ moe_grouped_up_f16acc_kernel(const std::uint16_t* __restrict__ x_f16,
                              const float* __restrict__ gate_factor,
                              const float* __restrict__ up_factor, MoePrefillWorkspace ws) {
     constexpr int K      = kHidden;     // 2048
-    constexpr int R      = 2 * kInter;  // 1024
+    constexpr int R      = 2 * kInter;  // 512 (TP2) / 1024 (TP1)
     constexpr int CB     = K / 2;
     constexpr int SB     = K / 16;
     constexpr int kWarps = 4;
-    constexpr int kIters = (K / 128) / kWarps;  // 4
+    constexpr int kIters = (K / 128) / kWarps;  // 4 (keeps hot-expert straggler latency halved)
     __shared__ float red[kWarps][32][4];
 
     pdl_wait();
@@ -2445,6 +2454,8 @@ moe_grouped_up_f16acc_kernel(const std::uint16_t* __restrict__ x_f16,
             g8_load_w<K>(nxt, wrow, wsrow, 4 * (warp + (it + 1) * kWarps) + t, wpol);
         }
         {
+            std::uint32_t xv0[8];
+            g8_load_x_u16_half<0>(xrows[0], c, xv0);
             std::uint32_t a[8], b[8];
             g8_decode_nvfp4_f16_half<0>(cw.q0, cw.s0, a);
             g8_decode_nvfp4_f16_half<0>(cw.q1, cw.s1, b);
@@ -2452,7 +2463,12 @@ moe_grouped_up_f16acc_kernel(const std::uint16_t* __restrict__ x_f16,
             for (int ch = 0; ch < kChunks; ++ch) {
                 if (ch == 0 || ch * 8 < n) {
                     std::uint32_t xv[8];
-                    g8_load_x_u16_half<0>(xrows[ch], c, xv);
+                    if (ch == 0) {
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) xv[u] = xv0[u];
+                    } else {
+                        g8_load_x_u16_half<0>(xrows[ch], c, xv);
+                    }
                     std::uint32_t d16[2] = {0u, 0u};
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
@@ -2469,6 +2485,8 @@ moe_grouped_up_f16acc_kernel(const std::uint16_t* __restrict__ x_f16,
             }
         }
         {
+            std::uint32_t xv0[8];
+            g8_load_x_u16_half<1>(xrows[0], c, xv0);
             std::uint32_t a[8], b[8];
             g8_decode_nvfp4_f16_half<1>(cw.q0, cw.s0, a);
             g8_decode_nvfp4_f16_half<1>(cw.q1, cw.s1, b);
@@ -2476,7 +2494,12 @@ moe_grouped_up_f16acc_kernel(const std::uint16_t* __restrict__ x_f16,
             for (int ch = 0; ch < kChunks; ++ch) {
                 if (ch == 0 || ch * 8 < n) {
                     std::uint32_t xv[8];
-                    g8_load_x_u16_half<1>(xrows[ch], c, xv);
+                    if (ch == 0) {
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) xv[u] = xv0[u];
+                    } else {
+                        g8_load_x_u16_half<1>(xrows[ch], c, xv);
+                    }
                     std::uint32_t d16[2] = {0u, 0u};
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
@@ -3397,7 +3420,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
     const int tm        = moe_tile_rows(T);
     const int max_tiles = moe_max_tiles_for(T, tm);
     const bool use_sm86_f16acc =
-        (T <= 256) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
+        (T <= 256) && (tm <= 32) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
     static const bool use_w4a8_cfg = [] {
         const char* v = std::getenv("QWENGINE_MOE_W4A8");
         return v ? (std::atoi(v) != 0) : true;
@@ -3411,7 +3434,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
         return v ? (std::atoi(v) != 0) : true;
     }();
     const bool use_sm86_w4a8_fused =
-        use_w4a8_cfg && use_pertok_cfg && (T >= w4a8_min_t_cfg) && (T > 256) &&
+        use_w4a8_cfg && use_pertok_cfg && (T >= w4a8_min_t_cfg) && (tm >= 64) &&
         (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
     CUDA_CHECK(cudaMemsetAsync(ws.counts, 0, sizeof(std::int32_t) * kExperts, stream));
     if (use_sm86_f16acc) {
@@ -3446,7 +3469,7 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (T <= 256) {
+    if (T <= 256 && tm <= 32) {
         if (use_sm86_f16acc) {
             const std::size_t xf_b =
                 align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::uint16_t));
@@ -3679,8 +3702,8 @@ void moe_prefill_experts_gemm_only(const __nv_bfloat16* x, std::int32_t T,
     const int tm        = moe_tile_rows(T);
     const int max_tiles = moe_max_tiles_for(T, tm);
     const bool use_sm86_f16acc =
-        (T <= 256) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
-    if (T <= 256) {
+        (T <= 256) && (tm <= 32) && (ws.fp4_buf != nullptr) && !current_device_supports_nvfp4_mma();
+    if (T <= 256 && tm <= 32) {
         if (use_sm86_f16acc) {
             const std::size_t xf_b = align_up<256>(static_cast<std::size_t>(T) * kHidden * sizeof(std::uint16_t));
             const std::size_t xs_b = align_up<256>(static_cast<std::size_t>(T) * sizeof(float));

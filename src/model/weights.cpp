@@ -250,7 +250,14 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         return v == nullptr || std::atoi(v) != 0;
     }();
 
-        static const bool lm_head_int8_cfg = [] {
+    // Strict head: no candidate pruning and no INT8 replacement at larger T.
+    // Both ranks make the decision before allocating any optional head weights.
+    static const bool strict_head = [] {
+        const char* v = std::getenv("QWENGINE_STRICT_HEAD");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    if (tp_rank == 0) spdlog::info("LM head: {}", strict_head ? "full vocabulary, original weights" : "experimental dispatch");
+    static const bool lm_head_int8_cfg = [] {
         const char* v = std::getenv("QWENGINE_LM_HEAD_INT8");
         return v == nullptr || std::atoi(v) != 0;
     }();
@@ -261,7 +268,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         } else {
             add_fp8(&w.lm_head_, kLocalVocab, kHidden, {"lm_head.weight"}, false, TpShard::RowEach);
         }
-        if (dense_int8_cfg && dense_h64_cfg && lm_head_int8_cfg && !options.dense_bf16) {
+        if (!strict_head && dense_int8_cfg && dense_h64_cfg && lm_head_int8_cfg && !options.dense_bf16) {
             add_fp8(&w.lm_head_int8_, kLocalVocab, kHidden, {"lm_head.weight"}, false, TpShard::RowEach);
         }
     } else {
@@ -716,7 +723,7 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             const char* v = std::getenv("QWENGINE_HEAD4R");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        if (head4r_cfg && !options.dense_bf16 && w.lm_head_.codes != nullptr &&
+        if (!strict_head && head4r_cfg && !options.dense_bf16 && w.lm_head_.codes != nullptr &&
             !w.lm_head_.is_int8 && (w.lm_head_.n & 15) == 0 && w.lm_head_.k == 2048) {
             static const bool use_b1 = [] {
                 const char* v = std::getenv("QWENGINE_HEAD_B1");

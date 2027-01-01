@@ -636,13 +636,20 @@ int main(int argc, char** argv) {
                 measure_width(5);
                 measure_width(6);
                 measure_width(7);
+                if (rt.dflash_weights().config().block_size >= 16) {
+                    measure_width(8);
+                    measure_width(9);
+                    measure_width(11);
+                    measure_width(13);
+                    measure_width(15);
+                }
             }
         }
 
-        // 2. Stage-by-stage breakdown
+        // 2. Stage-by-stage breakdown (supports T <= 8)
         rt.reset_sequence();
         rt.prefill(prompt);
-        const int32_t target_T = profile_T > 0 ? profile_T : (rt.has_dflash() ? 8 : 1);
+        const int32_t target_T = std::min<int32_t>(8, profile_T > 0 ? profile_T : (rt.has_dflash() ? 8 : 1));
         profile_step_breakdown(rt, target_T, iters);
         if (profile_T == 0 && !rt.has_dflash()) {
             rt.reset_sequence();

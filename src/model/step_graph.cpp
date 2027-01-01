@@ -207,8 +207,9 @@ void StepRunner::warmup_graphs() {
     if (dflash_ || mtp_) {
         // Warm verify widths T=1..8 (plus 12..15 if chained DFlash is opted in).
         const char* ct = std::getenv("QWENGINE_DFLASH_CHAIN_TAU");
-        if (ct && std::strtof(ct, nullptr) > 0.0f) {
-            widths = {1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15};
+        const bool is_b16 = dflash_ && rt_.dflash_weights().config().block_size == 16;
+        if (is_b16 || (ct && std::strtof(ct, nullptr) > 0.0f)) {
+            widths = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         } else {
             widths = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
         }
@@ -1007,7 +1008,10 @@ StepResult StepRunner::first_token(int32_t length) {
     StepResult r = finish(secs, draft);
     auto& slot_st = step_slots_[static_cast<std::size_t>(active_slot_)];
     slot_st.pending_tree.valid = false;
-    if (draft_dflash) maybe_build_tree(slot_st, out_host_->anchor, use_graphs_, s);
+    if (draft_dflash) {
+        maybe_build_tree(slot_st, out_host_->anchor, use_graphs_, s);
+        r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
     return r;
 }
 
@@ -1023,6 +1027,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const bool is_tree =
         pt.valid && qsa_tree_exact && mtp_drafts && raw_greedy_ && dflash_ && !dmtp_ &&
         (pt.anchor == anchor) && (int32_t(drafts.size()) >= 2) &&
+        (pt.max_depth <= int32_t(drafts.size())) &&
         (pt.T <= dims::kMaxGraphWidth) && (pt.T <= rt_.options().max_context - p0);
 
     const int32_t T = is_tree ? pt.T : (int32_t(drafts.size()) + 1);
@@ -1222,8 +1227,10 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     StepResult r = finish(secs, draft, dflash_drafts);
+    r.verified_width = T;
     if (dflash_ && draft && !dmtp_) {
         maybe_build_tree(slot_st, out_host_->anchor, graph, s);
+        r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     int32_t processed[kStepMaxTokens];
     processed[0] = anchor;

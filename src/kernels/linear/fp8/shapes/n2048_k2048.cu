@@ -63,7 +63,7 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 6) return launch_fp8_simt<Geometry, kKind, 6, C6, true, Int8, H64>;
     if (tokens == 7) return launch_fp8_simt<Geometry, kKind, 7, C7, true, Int8, H64>;
     if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8, true, Int8, H64>;
-    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8>;
+    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8, H64>;
 }
 } // namespace
 
@@ -75,7 +75,7 @@ const Fp8ShapeEntry kFp8N2048K2048{
     launch_fp8_a16_narrow<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, true>,
     launch_a8_2048<Fp8MmaMode::Int8Block64>,
     48,
-    launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
+    launch_fp8_a16_chunks<16, select_a16<true, true>, Geometry>,
     launch_a8_2048<Fp8MmaMode::Int8Token>,
     // Batched steps: 128 row tiles leave this one-wave K-split latency-bound (16 groups of K in
     // sequence per CTA); 2-CTA clusters halve each CTA's K walk. In-model (CUPTI) at 16 / 32 rows:

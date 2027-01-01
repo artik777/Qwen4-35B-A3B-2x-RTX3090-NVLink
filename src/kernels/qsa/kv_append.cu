@@ -340,11 +340,13 @@ std::size_t pages_for(std::int32_t capacity_tokens) {
 }  // namespace
 
 size_t qsa_kv_bytes_per_token(QsaKvFormat format) {
+    // Match qsa_kv_planes: each TP rank owns only its local heads. Any gap
+    // between a cache and the next indexer is mapped eagerly by State VMM.
     switch (format) {
-    case QsaKvFormat::K8V4: return 2u * 402u;  // per head: K 256 + 2 B scale, V 128 + 16 scales
-    case QsaKvFormat::K8V8: return 2u * 516u;  // per head: K 256 + 2 B scale, V 256 + 2 B scale
-    case QsaKvFormat::K4V4: return 2u * 288u;  // per head: K 128 + 16 scales, V 128 + 16 scales
-    case QsaKvFormat::BF16: return 2u * 2u * 256u * 2u;
+    case QsaKvFormat::K8V4: return qsa::kKvHeads * 402u;
+    case QsaKvFormat::K8V8: return qsa::kKvHeads * 516u;
+    case QsaKvFormat::K4V4: return qsa::kKvHeads * 288u;
+    case QsaKvFormat::BF16: return qsa::kKvHeads * 2u * qsa::kHeadDim * sizeof(__nv_bfloat16);
     }
     throw std::invalid_argument("qsa kv: unknown format");
 }

@@ -106,6 +106,9 @@ BatchRunner::BatchRunner(ModelRuntime& rt, StepRunner& steps, bool use_graphs)
            ws.score_ws_bytes >= k::indexer_score_batched_workspace_bytes(B, W, views_.max_blocks()) &&
            ws.attn_ws_bytes >= k::qsa_attention_batched_workspace_bytes(B, W);
   }
+  for (int32_t r = 1; r <= std::min<int32_t>(max_rows, 16); ++r) {
+    fits = fits && ws.attn_ws_bytes >= k::qsa_attention_batched_workspace_bytes(r, 1);
+  }
   if (!fits) {
     throw std::invalid_argument("BatchRunner: workspace too small for " + std::to_string(max_rows) +
                                 " batched rows");
@@ -834,6 +837,7 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
   const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   BatchVerifyResult res;
+  res.physical_batch = B_run;
   res.B       = B;
   res.W       = W;
   res.seconds = secs;
@@ -860,11 +864,13 @@ BatchVerifyResult BatchRunner::verify(std::span<const BatchVerifyEntry> entries,
       }
     }
   }
-  const int32_t drafted = std::min(batch_draft_slots(B, W), S);
+  // Use the same physical bucket that was captured on both ranks.
+  const int32_t drafted = std::min(batch_draft_slots(B_run, W), S);
   for (int32_t b = 0; b < B; ++b) {
     const BatchVerifyEntry& e = entries[std::size_t(b)];
     const StepOutDev& o       = vout_host_->out[b];
     StepResult& r             = res.results[b];
+    r.verified_width = W;
     r.mtp_count = drafted;
     std::memcpy(r.mtp_drafts, o.mtp_drafts, sizeof(int32_t) * std::size_t(drafted));
     std::memcpy(r.mtp_conf, o.draft_conf, sizeof(float) * std::size_t(drafted));

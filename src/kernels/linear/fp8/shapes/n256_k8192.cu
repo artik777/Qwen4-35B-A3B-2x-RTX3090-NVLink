@@ -27,6 +27,24 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 }
 using Gemm      = Fp8A16GemmSchedule<32, 64, 64, 32, 16, 2, 4, Cache::cg, Cache::cg, true>;
 using GemmSmall = Fp8A16GemmSchedule<32, 32, 128, 32, 8, 2, 4, Cache::cg, Cache::cg, true>;
+// BM=32, BN=16, BK=256 (48 CTAs at T_half=96 -> halves 2 MB weight reads vs 16x16x256).
+using GrDownBm32 =
+    Fp8MmaSchedule<32, 16, 256, 2, 2, 2, 4, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                   Fp8MmaRaster::TokenFast>;
+
+void launch_a8_int8_tok(const Fp8Call& call) {
+    static const bool use_bm32 = [] {
+        const char* v = std::getenv("QWENGINE_GRDOWN_BM32");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (use_bm32 && call.tokens >= 64 && call.tokens <= 256) {
+        launch_fp8_a8<Geometry, kKind, GrDownBm32, 256, Fp8A8Rows64GroupedSchedule,
+                      Fp8MmaMode::Int8Token>(call);
+        return;
+    }
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallRow16Schedule, 256, Fp8A8Rows64GroupedSchedule,
+                  Fp8MmaMode::Int8Token>(call);
+}
 } // namespace
 
 const Fp8ShapeEntry kFp8N256K8192{
@@ -38,5 +56,5 @@ const Fp8ShapeEntry kFp8N256K8192{
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Int8Block64>,
     96,
     launch_fp8_a16_chunks<8, select_a16<true, true>, Geometry>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallRow16Schedule, 256, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Int8Token>};
+    launch_a8_int8_tok};
 } // namespace qwengine::kernels::detail

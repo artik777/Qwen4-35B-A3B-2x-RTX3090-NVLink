@@ -45,9 +45,8 @@ using ConvTile     = Fp8SimtSchedule<1, 2, 16, 8, 1, Fp8SimtActivationAccess::To
 static_assert(ConvTile::kTokenTile == kBlockRows);
 constexpr int kConvCapacity = kBlockRows * kDflashMaxBatchEntries;
 
-// K-split MMA with a 32-token activation tile: 4 blocks per launch. The static shared memory
-// (codes 16 x 512 B + activations 8 warps x 32 tokens x 64 x 2 B = 40 KiB) fits one stage only,
-// which changes the copy pipelining, not the arithmetic.
+// Preserve the per-block reduction tree: SM86 uses four K warps, not eight.
+// A 32-token tile can still batch four independent blocks.
 constexpr int kTileTokens = 32;
 // [2560,2048] fused qkv_proj: k2048_store.cuh's Tile8 (K split 8, 2 CTAs/SM, streamed codes).
 using QkvGeometry = Fp8Geometry<2560, kK>;
@@ -56,6 +55,9 @@ using QkvTile     = Fp8A16KSplitSchedule<8, kTileTokens, 2, Fp8A16KSplitCache::D
                                          Fp8A16KSplitActivationStage::ActiveOnly, 1>;
 // [N,2048] draft head -> FP32 logits: n32768_k2048.cu's KSplit8 (K split 8, 1 CTA/SM).
 using HeadTile = Fp8A16KSplitSchedule<8, kTileTokens, 1>;
+using Sm86Tile = Fp8A16KSplitSchedule<4, kTileTokens, 2, Fp8A16KSplitCache::Default,
+                                      Fp8A16KSplitCache::EvictFirst,
+                                      Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
 // Splits nb blocks into launches of at most `per_launch`, balanced (5 -> 3 + 2).
 template <class Fn>
@@ -65,20 +67,24 @@ void for_each_group(std::int32_t nb, std::int32_t per_launch, Fn&& fn) {
     for (std::int32_t e0 = 0; e0 < nb; e0 += size) fn(e0, std::min(size, nb - e0));
 }
 
-template <class Geometry, class Schedule, class Output, class Out>
+template <class Geometry, class DefaultSchedule, class Output, class Out>
 void launch_ksplit_groups(const __nv_bfloat16* x, const std::uint8_t* codes,
                           const __nv_bfloat16* scales, std::int32_t nb, std::int32_t rows,
                           Out* out, cudaStream_t stream) {
-    constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
-    for_each_group(nb, kTileTokens / rows, [&](std::int32_t e0, std::int32_t count) {
-        const std::int64_t row0 = std::int64_t(e0) * rows;
-        const Output output{out + row0 * Geometry::kOutputRows, Geometry::kOutputRows};
-        CUDA_CHECK(pdl_launch(detail::fp8_a16_ksplit_mma_kernel<Geometry, kTileTokens, Schedule,
-                                                                Output, true, false, false>,
-                              dim3(kBlocks), dim3(Schedule::kThreads), 0, stream,
-                              x + row0 * Geometry::kInputRows, codes, scales, output,
-                              int(count * rows)));
-    });
+    const auto launch = [&]<class Schedule>() {
+        constexpr int kBlocks = Geometry::kOutputRows / Schedule::kRowsPerCta;
+        for_each_group(nb, kTileTokens / rows, [&](std::int32_t e0, std::int32_t count) {
+            const std::int64_t row0 = std::int64_t(e0) * rows;
+            const Output output{out + row0 * Geometry::kOutputRows, Geometry::kOutputRows};
+            CUDA_CHECK(pdl_launch(detail::fp8_a16_ksplit_mma_kernel<Geometry, kTileTokens, Schedule,
+                                                                    Output, true, false, false>,
+                                  dim3(kBlocks), dim3(Schedule::kThreads), 0, stream,
+                                  x + row0 * Geometry::kInputRows, codes, scales, output,
+                                  int(count * rows)));
+        });
+    };
+    if (current_device_supports_cluster()) launch.template operator()<DefaultSchedule>();
+    else launch.template operator()<Sm86Tile>();
 }
 
 bool valid(const __nv_bfloat16* x, const std::uint8_t* codes, const __nv_bfloat16* scales,

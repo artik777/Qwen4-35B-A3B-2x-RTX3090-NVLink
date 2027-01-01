@@ -1628,18 +1628,22 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
     require(T >= 1 && T <= GMAX_T, "moe_down_combine_grouped: T must be in 1..64");
     require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && X,
             "moe_down_combine_grouped: null pointer");
-    constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR>;
+    const bool use_par2 = !current_device_supports_cluster() && T <= 16;
     const std::size_t smem = grouped_ybuf_bytes(T);
     static std::once_flag attr_once[16];
     int cur_dev = 0;
     (void)cudaGetDevice(&cur_dev);
     std::call_once(attr_once[cur_dev & 15], [&] {
         CUDA_CHECK(cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T))));
+            moe_down_grouped_kernel<DOWN_PAR, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            int(grouped_ybuf_bytes(GMAX_T))));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            moe_down_grouped_kernel<2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            int(grouped_ybuf_bytes(GMAX_T))));
     });
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(H / TILE);
-    cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);
+    cfg.blockDim = dim3(DOWN_GROUPS * (use_par2 ? 2 : DOWN_PAR) * 32);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = stream;
     cudaLaunchAttribute a[1];
@@ -1647,12 +1651,25 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
     a[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = a;
     cfg.numAttrs = (pdl && current_device_supports_pdl()) ? 1 : 0;
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<const __nv_bfloat16*>(ws.act),
-                                  static_cast<const float*>(ws.wts),
-                                  static_cast<const int*>(ws.pairs),
-                                  static_cast<const int*>(ws.items),
-                                  static_cast<const int*>(ws.n_items), experts.w2,
-                                  experts.w2_scale, experts.w2_factor, int(T), y_shared, inj, static_cast<void*>(X)));
+    if (use_par2) {
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_down_grouped_kernel<2, false>,
+                                      static_cast<const __nv_bfloat16*>(ws.act),
+                                      static_cast<const float*>(ws.wts),
+                                      static_cast<const int*>(ws.pairs),
+                                      static_cast<const int*>(ws.items),
+                                      static_cast<const int*>(ws.n_items), experts.w2,
+                                      experts.w2_scale, experts.w2_factor, int(T), y_shared, inj,
+                                      static_cast<void*>(X)));
+    } else {
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_down_grouped_kernel<DOWN_PAR, false>,
+                                      static_cast<const __nv_bfloat16*>(ws.act),
+                                      static_cast<const float*>(ws.wts),
+                                      static_cast<const int*>(ws.pairs),
+                                      static_cast<const int*>(ws.items),
+                                      static_cast<const int*>(ws.n_items), experts.w2,
+                                      experts.w2_scale, experts.w2_factor, int(T), y_shared, inj,
+                                      static_cast<void*>(X)));
+    }
 }
 
 void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
@@ -1661,18 +1678,22 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
     require(T >= 1 && T <= GMAX_T, "moe_down_combine_grouped(bf16): T must be in 1..64");
     require(ws.act && experts.w2 && experts.w2_scale && experts.w2_factor && X_partial,
             "moe_down_combine_grouped(bf16): null pointer");
-    constexpr auto kernel = moe_down_grouped_kernel<DOWN_PAR, true>;
+    const bool use_par2 = !current_device_supports_cluster() && T <= 16;
     const std::size_t smem = grouped_ybuf_bytes(T);
     static std::once_flag attr_once[16];
     int cur_dev = 0;
     (void)cudaGetDevice(&cur_dev);
     std::call_once(attr_once[cur_dev & 15], [&] {
         CUDA_CHECK(cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(grouped_ybuf_bytes(GMAX_T))));
+            moe_down_grouped_kernel<DOWN_PAR, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            int(grouped_ybuf_bytes(GMAX_T))));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            moe_down_grouped_kernel<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            int(grouped_ybuf_bytes(GMAX_T))));
     });
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(H / TILE);
-    cfg.blockDim = dim3(DOWN_GROUPS * DOWN_PAR * 32);
+    cfg.blockDim = dim3(DOWN_GROUPS * (use_par2 ? 2 : DOWN_PAR) * 32);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = stream;
     cudaLaunchAttribute a[1];
@@ -1680,13 +1701,27 @@ void moe_down_combine_grouped(std::int32_t T, const Nvfp4Experts& experts,
     a[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = a;
     cfg.numAttrs = (pdl && current_device_supports_pdl()) ? 1 : 0;
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, static_cast<const __nv_bfloat16*>(ws.act),
-                                  static_cast<const float*>(ws.wts),
-                                  static_cast<const int*>(ws.pairs),
-                                  static_cast<const int*>(ws.items),
-                                  static_cast<const int*>(ws.n_items), experts.w2,
-                                  experts.w2_scale, experts.w2_factor, int(T), y_shared,
-                                  static_cast<const float*>(nullptr), static_cast<void*>(X_partial)));
+    if (use_par2) {
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_down_grouped_kernel<2, true>,
+                                      static_cast<const __nv_bfloat16*>(ws.act),
+                                      static_cast<const float*>(ws.wts),
+                                      static_cast<const int*>(ws.pairs),
+                                      static_cast<const int*>(ws.items),
+                                      static_cast<const int*>(ws.n_items), experts.w2,
+                                      experts.w2_scale, experts.w2_factor, int(T), y_shared,
+                                      static_cast<const float*>(nullptr),
+                                      static_cast<void*>(X_partial)));
+    } else {
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, moe_down_grouped_kernel<DOWN_PAR, true>,
+                                      static_cast<const __nv_bfloat16*>(ws.act),
+                                      static_cast<const float*>(ws.wts),
+                                      static_cast<const int*>(ws.pairs),
+                                      static_cast<const int*>(ws.items),
+                                      static_cast<const int*>(ws.n_items), experts.w2,
+                                      experts.w2_scale, experts.w2_factor, int(T), y_shared,
+                                      static_cast<const float*>(nullptr),
+                                      static_cast<void*>(X_partial)));
+    }
 }
 
 }  // namespace qwengine::kernels

@@ -8,7 +8,10 @@ PORT="${PORT:-8020}"
 CTX="${CTX:-32768}"
 SLOTS="${SLOTS:-32}"
 
-# Verified unified TP2+NVLink4 INT8_H64 + DP2-DFlash2 production flags (250 W/card):
+# Wave C unified SM86 profile (strictly 250 W/card). Set QWENGINE_STRICT_HEAD=1 for full FP8 head.
+export QWENGINE_STRICT_HEAD="${QWENGINE_STRICT_HEAD:-0}"
+export QWENGINE_CP_PREFILL="${QWENGINE_CP_PREFILL:-0}"
+export QWENGINE_TP2_LL16_MAX_T="${QWENGINE_TP2_LL16_MAX_T:-16}"
 export QWENGINE_TP=2
 export QWENGINE_DENSE_INT8=1
 export QWENGINE_DENSE_INT8_H64=1
@@ -19,7 +22,7 @@ export QWENGINE_TP2_DP_DFLASH=1
 export QWENGINE_PAD_BATCH_GRAPHS=1
 export QWENGINE_BATCH_W="${QWENGINE_BATCH_W:-13:6,14:6,15:6,16:6,17:6,18:6,19:6,20:6,21:6,22:6,23:6,24:6,25:6,26:6,27:6,28:6,29:6,30:6,31:6,32:6}"
 
-exec "$ROOT/build-tp2-sm86/apps/qwengine-serve" \
+exec "${QWENGINE_BUILD_DIR:-$ROOT/build-tp2-sm86}/apps/qwengine-serve" \
   --model-dir "$MODEL_DIR" \
   --dflash-dir "$DFLASH_DIR" \
   --host "$HOST" --port "$PORT" \

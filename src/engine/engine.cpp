@@ -12,6 +12,7 @@
 #include "engine/scheduler_policy.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
+#include "engine/verify_policy.h"
 #include "model/batch_runner.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
@@ -554,7 +555,8 @@ private:
     // The two kinds of batched step: W = 1 decode rows without drafting (BatchRunner::step), and
     // a speculative round of up to `wmax` rows per request (BatchRunner::verify).
     void step_decode_batch_plain(std::span<ActiveRequest* const> members);
-    void step_decode_batch_verify(std::span<ActiveRequest* const> members, int wmax);
+    void step_decode_batch_verify(std::span<ActiveRequest* const> members, int wmax,
+                                  engine::VerifyRates* policy);
     void finish_active(ActiveRequest& ar);
     void fail_active(ActiveRequest& ar, std::exception_ptr error);
     void publish_stats();
@@ -575,6 +577,7 @@ private:
     float batch_cap_ema_ = 0.35f;
     int batch_w_tier_    = 6;
     Clock::time_point batch_w_last_t_{};
+    std::array<std::array<engine::VerifyRates, 4>, model::kBatchMaxRows + 1> verify_rates_{};
     std::unique_ptr<engine::SpeculationController> controller_;
     using VisionSpan = engine::VisionSpan;
     struct SlotContext {
@@ -937,6 +940,7 @@ void Engine::Impl::start_runtime() {
                 batch_verify_ = batch_runner_->can_verify() &&
                                 options.speculative.backend != SpeculativeBackend::None;
                 batch_width_  = batch_verify_widths();
+                verify_rates_ = {};
                 if (const char* v = std::getenv("QWENGINE_BATCH_STATS"); v && std::atoi(v) > 0) {
                     bstats_.every = std::uint64_t(std::atoi(v));
                 }
@@ -1558,7 +1562,7 @@ void Engine::Impl::process(RequestState& rq) {
                 controller_->decide(std::min(mtp_available, kmax_step), look_n, look_p, 0,
                                     std::span<const float>(mtp_conf.data(), std::size_t(mtp_available)),
                                     std::span<const float>(mtp_conf_expected.data(),
-                                                           std::size_t(mtp_available)));
+                                                           std::size_t(mtp_available)), runner_->raw_greedy(0));
             record_timed();
             std::array<std::int32_t, model::kStepMaxTokens> ext_buf{};
             std::span<const std::int32_t> drafts;
@@ -1589,38 +1593,25 @@ void Engine::Impl::process(RequestState& rq) {
             }
 
             const model::StepResult r = runner_->step(anchor, drafts, is_mtp_step);
-            const int width = 1 + draft_k;
+            const int width = r.verified_width;
             ++local_.decode_steps;
             local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
             timed = {width, r.seconds};
             if (look_n > 0) lookup_.observe(r.tokens());
-            ++result.speculative.rounds;
+            const int lookup_k = is_mtp_step ? 0 : (choice.source == engine::SpecSource::Mtp
+                ? draft_k - choice.k : draft_k);
+            engine::record_offers(result.speculative, local_, width - 1 - lookup_k, lookup_k, r.accepted);
             switch (choice.source) {
             case engine::SpecSource::Mtp:
                 controller_->record_mtp_outcome(choice.k, std::min(r.accepted, choice.k));
-                ++result.speculative.mtp_rounds;
-                result.speculative.mtp_drafted += std::uint64_t(choice.k);
-                result.speculative.mtp_accepted += std::uint64_t(r.accepted);
-                ++local_.mtp_rounds;
-                local_.mtp_drafted_tokens += std::uint64_t(choice.k);
-                local_.mtp_accepted_tokens += std::uint64_t(r.accepted);
                 break;
             case engine::SpecSource::Lookup:
                 controller_->record_lookup_outcome(0, choice.k, r.accepted);
-                ++result.speculative.lookup_rounds;
-                result.speculative.lookup_drafted += std::uint64_t(choice.k);
-                result.speculative.lookup_accepted += std::uint64_t(r.accepted);
-                ++local_.lookup_rounds;
-                local_.lookup_drafted_tokens += std::uint64_t(choice.k);
-                local_.lookup_accepted_tokens += std::uint64_t(r.accepted);
                 break;
             case engine::SpecSource::None:
                 controller_->record_plain_round();
-                ++result.speculative.plain_steps;
                 break;
             }
-            result.speculative.drafted_tokens += std::uint64_t(choice.k);
-            result.speculative.accepted_tokens += std::uint64_t(r.accepted);
             for (int i = 0; i < std::min(r.accepted, kMaxPositionStats); ++i) {
                 ++result.speculative.accepted_per_position[std::size_t(i)];
             }
@@ -2218,6 +2209,10 @@ bool Engine::Impl::admission_fits(const RequestState& rq,
         vram_waiters = vram_waiters || a->stalled || a->preempted;
         if (!a->preempted) reserved += rt_->slot_state(a->slot).growth_bytes(a->reserve_tokens);
     }
+    // A request whose KV already fits in the slot's mapped state needs no new VRAM. Do not hold
+    // it behind the future-growth margin: with CP2 resident peer layers leaving <512 MiB free,
+    // that margin otherwise serializes all 32 concurrent zero-growth slots to one active request.
+    if (need == 0 && reserved == 0 && slot_st.mapped_tokens() >= tokens) return true;
     const std::size_t margin = admission_margin_bytes();
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return true;
@@ -2608,7 +2603,8 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
     const engine::SpecDecision choice = ctrl.decide(
         std::min(ar.mtp_available, kmax_step), look_n, look_p, 0,
         std::span<const float>(ar.mtp_conf.data(), std::size_t(ar.mtp_available)),
-        std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)));
+        std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)),
+        runner_->raw_greedy(ar.slot));
     ar.record_timed(ctrl);
     std::array<std::int32_t, model::kStepMaxTokens> ext_buf{};
     std::span<const std::int32_t> drafts;
@@ -2639,39 +2635,26 @@ bool Engine::Impl::step_decode(ActiveRequest& ar) {
     }
 
     const model::StepResult r = runner_->step(ar.anchor, drafts, is_mtp_step);
-    const int width = 1 + draft_k;
+    const int width = r.verified_width;
     ++local_.decode_steps;
     local_.committed_decode_tokens += static_cast<std::uint64_t>(r.count);
     local_.decode_seconds += r.seconds;
     ar.timed = {width, r.seconds};
     if (look_n > 0) lookup_.observe(r.tokens());
-    ++ar.result.speculative.rounds;
+    const int lookup_k = is_mtp_step ? 0 : (choice.source == engine::SpecSource::Mtp
+        ? draft_k - choice.k : draft_k);
+    engine::record_offers(ar.result.speculative, local_, width - 1 - lookup_k, lookup_k, r.accepted);
     switch (choice.source) {
     case engine::SpecSource::Mtp:
         ctrl.record_mtp_outcome(choice.k, std::min(r.accepted, choice.k));
-        ++ar.result.speculative.mtp_rounds;
-        ar.result.speculative.mtp_drafted += std::uint64_t(choice.k);
-        ar.result.speculative.mtp_accepted += std::uint64_t(r.accepted);
-        ++local_.mtp_rounds;
-        local_.mtp_drafted_tokens += std::uint64_t(choice.k);
-        local_.mtp_accepted_tokens += std::uint64_t(r.accepted);
         break;
     case engine::SpecSource::Lookup:
         ctrl.record_lookup_outcome(0, choice.k, r.accepted);
-        ++ar.result.speculative.lookup_rounds;
-        ar.result.speculative.lookup_drafted += std::uint64_t(choice.k);
-        ar.result.speculative.lookup_accepted += std::uint64_t(r.accepted);
-        ++local_.lookup_rounds;
-        local_.lookup_drafted_tokens += std::uint64_t(choice.k);
-        local_.lookup_accepted_tokens += std::uint64_t(r.accepted);
         break;
     case engine::SpecSource::None:
         ctrl.record_plain_round();
-        ++ar.result.speculative.plain_steps;
         break;
     }
-    ar.result.speculative.drafted_tokens += std::uint64_t(choice.k);
-    ar.result.speculative.accepted_tokens += std::uint64_t(r.accepted);
     for (int i = 0; i < std::min(r.accepted, kMaxPositionStats); ++i) {
         ++ar.result.speculative.accepted_per_position[std::size_t(i)];
     }
@@ -2714,7 +2697,16 @@ void Engine::Impl::step_decode_batch(std::span<ActiveRequest* const> members) {
         const char* v = std::getenv("QWENGINE_ADAPTIVE_BATCH_W");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    if (adaptive_w && B >= 5 && wmax >= 6) {
+    static const bool rate_policy = [] {
+        const char* v = std::getenv("QWENGINE_VERIFY_RATES");
+        return v && std::atoi(v) == 1;
+    }();
+    const bool measure = rate_policy && adaptive_w && B >= 5 && wmax >= 6 &&
+        model::batch_draft_slots(int32_t(B), 3) >= wmax - 1 &&
+        std::all_of(members.begin(), members.end(), [&](const ActiveRequest* ar) {
+            return !ar->relaxed_verify && runner_->raw_greedy(ar->slot);
+        });
+    if (!measure && adaptive_w && B >= 5 && wmax >= 6) {
         const Clock::time_point now = Clock::now();
         if (batch_w_last_t_ == Clock::time_point{} ||
             seconds_between(batch_w_last_t_, now) > 0.25) {
@@ -2731,15 +2723,19 @@ void Engine::Impl::step_decode_batch(std::span<ActiveRequest* const> members) {
             wmax = std::min(wmax, std::max(4, batch_w_tier_));
         }
     }
+    int max_pos = 0;
     if (wmax > 1) {
         // Every row of a verify step needs room: p0 + W + 1 <= max_context.
         for (ActiveRequest* ar : members) {
             rt_->bind_slot_local(ar->slot);
+            max_pos = std::max(max_pos, rt_->position());
             wmax = std::min(wmax, rt_->options().max_context - rt_->position() - 1);
         }
     }
     if (wmax >= 1 && batch_verify_ && batch_width_[B] > 1) {
-        step_decode_batch_verify(members, wmax);
+        auto* policy = measure && wmax == batch_width_[B]
+            ? &verify_rates_[B][engine::VerifyRates::bucket(max_pos)] : nullptr;
+        step_decode_batch_verify(members, wmax, policy);
     } else {
         step_decode_batch_plain(members);
     }
@@ -2822,7 +2818,8 @@ void Engine::Impl::step_decode_batch_plain(std::span<ActiveRequest* const> membe
     if (local_.decode_steps % 32 == 0) publish_stats();
 }
 
-void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> members, int wmax) {
+void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> members, int wmax,
+                                            engine::VerifyRates* policy) {
     // One speculative round for B requests. Each request's drafts are chosen as step_decode
     // chooses them (its DFlash2 block or a prompt-lookup proposal, the same confidence trim),
     // capped to wmax - 1; the round runs at W = 1 + the longest choice, and every request then
@@ -2836,6 +2833,8 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
     //   The controller hears each request's outcome truncated to its own choice, as a lone round
     // of that width would report it, but no batched timing.
     const Clock::time_point t_round = Clock::now();
+    const int limit = wmax;
+    if (policy) wmax = policy->choose(limit);
     const std::size_t B = members.size();
     auto& ctrl          = *controller_;
     const bool use_mtp  = ctrl.mode() != engine::SpeculationMode::Lookup &&
@@ -2846,7 +2845,8 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         std::array<TokenId, kMaxLookupDrafts> look{};
         engine::SpecDecision choice{};
         int k      = 0;      // drafts verified
-        bool mtp   = false;  // they are the request's DFlash2 drafts
+        bool mtp   = false;  // all offers are DFlash2, not a hybrid
+        int model_k = 0;     // model prefix before any lookup tail
     };
     std::array<Plan, model::kBatchMaxRows> plan{};
     // Batch members always run next to another request (propose_lookup).
@@ -2875,7 +2875,8 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         pl.choice      = ctrl.decide_batched(
             kcap, std::min(ar.mtp_available, pl.kmax), pl.look_n, look_p,
             std::span<const float>(ar.mtp_conf.data(), std::size_t(ar.mtp_available)),
-            std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)));
+            std::span<const float>(ar.mtp_conf_expected.data(), std::size_t(ar.mtp_available)),
+            runner_->raw_greedy(ar.slot));
         w_round = std::max(w_round, 1 + pl.choice.k);
     }
 
@@ -2895,6 +2896,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
                    (pl.choice.source == engine::SpecSource::Mtp || !ar.relaxed_verify)) {
             pl.k   = std::min({ar.mtp_available, cap, ctrl.max_mtp()});
             pl.mtp = pl.k > 0;
+            pl.model_k = pl.k;
             std::copy_n(ar.mtp_drafts.begin(), pl.k, e.drafts);
             if (pl.mtp && pl.k < cap && ar.lookup_enabled && !ar.relaxed_verify &&
                 runner_->raw_greedy(ar.slot)) {
@@ -2942,7 +2944,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
             st.launch += r.launch_seconds;
             st.ple += r.ple_seconds;
             st.members += B;
-            st.rows += std::uint64_t(B) * std::uint64_t(r.W);
+            st.rows += std::uint64_t(r.physical_batch) * std::uint64_t(r.W);
             for (std::size_t b = 0; b < B; ++b) st.tokens += std::uint64_t(r.results[b].count);
             if (++st.n == st.every) {
                 const double n = double(st.n), us = 1e6 / n;
@@ -2959,7 +2961,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
         }
         bstats_.last_end = t_end;
     }
-    if (B >= 5 && r.W >= 3) {
+    if (!policy && B >= 5 && r.W >= 3) {
         std::uint64_t sum_tok = 0;
         std::uint64_t sum_cap = 0;
         for (std::size_t b = 0; b < B; ++b) {
@@ -3032,26 +3034,7 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
                 ctrl.record_plain_round();
                 break;
             }
-            ++ar.result.speculative.rounds;
-            if (pl.k == 0) {
-                ++ar.result.speculative.plain_steps;
-            } else if (pl.mtp) {
-                ++ar.result.speculative.mtp_rounds;
-                ar.result.speculative.mtp_drafted += std::uint64_t(pl.k);
-                ar.result.speculative.mtp_accepted += std::uint64_t(res.accepted);
-                ++local_.mtp_rounds;
-                local_.mtp_drafted_tokens += std::uint64_t(pl.k);
-                local_.mtp_accepted_tokens += std::uint64_t(res.accepted);
-            } else {
-                ++ar.result.speculative.lookup_rounds;
-                ar.result.speculative.lookup_drafted += std::uint64_t(pl.k);
-                ar.result.speculative.lookup_accepted += std::uint64_t(res.accepted);
-                ++local_.lookup_rounds;
-                local_.lookup_drafted_tokens += std::uint64_t(pl.k);
-                local_.lookup_accepted_tokens += std::uint64_t(res.accepted);
-            }
-            ar.result.speculative.drafted_tokens += std::uint64_t(pl.k);
-            ar.result.speculative.accepted_tokens += std::uint64_t(res.accepted);
+            engine::record_offers(ar.result.speculative, local_, pl.model_k, pl.k - pl.model_k, res.accepted);
             for (int i = 0; i < std::min(res.accepted, kMaxPositionStats); ++i) {
                 ++ar.result.speculative.accepted_per_position[std::size_t(i)];
             }
@@ -3077,6 +3060,15 @@ void Engine::Impl::step_decode_batch_verify(std::span<ActiveRequest* const> memb
             fail_active(ar, std::current_exception());
             ar.retired = true;
         }
+    }
+    if (policy && r.W == wmax) {
+        int tokens = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            // Do not train on an end-of-request tail or a failed slot.
+            if (members[b]->retired || plan[b].kmax < limit - 1) { tokens = 0; break; }
+            tokens += r.results[b].count;
+        }
+        policy->observe(limit, r.W, tokens, seconds_between(t_round, Clock::now()));
     }
     if (local_.decode_steps % 32 == 0) publish_stats();
 }

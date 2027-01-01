@@ -6,6 +6,7 @@
 #include "core/model_dims.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
+#include "kernels/dflash/dflash.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -1034,7 +1035,7 @@ __global__ void batch_scatter_dists_kernel(const kernels::DraftDistribution* src
   constexpr int kWords = int(sizeof(kernels::DraftDistribution) / sizeof(int32_t));
   static_assert(sizeof(kernels::DraftDistribution) % sizeof(int32_t) == 0);
   const auto* s = reinterpret_cast<const int32_t*>(kernels::pdl_coherent(src) +
-                                                   std::size_t(b) * std::size_t(slots));
+                                                   std::size_t(b) * kernels::kDflashDraftSlots);
   auto* d = reinterpret_cast<int32_t*>(in->dists[b]);
   if (d == nullptr) return;
   for (int i = int(threadIdx.x); i < kWords * slots; i += int(blockDim.x)) d[i] = s[i];
@@ -1048,7 +1049,7 @@ __global__ void batch_draft_confidence_kernel(const kernels::DraftDistribution* 
   if (j >= slots) return;
   kernels::pdl_wait();
   const kernels::DraftDistribution& d =
-      kernels::pdl_coherent(dists)[std::size_t(b) * std::size_t(slots) + std::size_t(j)];
+      kernels::pdl_coherent(dists)[std::size_t(b) * kernels::kDflashDraftSlots + std::size_t(j)];
   StepOutDev* o = &out->out[b];
   const int32_t token = kernels::pdl_coherent(o)->mtp_drafts[j];
   float conf = 1.0f;
@@ -1174,14 +1175,16 @@ void step_batch_gather_configs(const BatchVerifyInDev* in, int32_t B,
 
 void step_batch_scatter_dists(const kernels::DraftDistribution* src, int32_t slots,
                               const BatchVerifyInDev* in, int32_t B, cudaStream_t s) {
-  if (B < 1 || B > kBatchMaxRows) throw std::invalid_argument("step_batch_scatter_dists: B");
+  if (B < 1 || B > kBatchMaxRows || slots < 1 || slots > kernels::kDflashDraftSlots) {
+    throw std::invalid_argument("step_batch_scatter_dists: B or slots out of range");
+  }
   CUDA_CHECK(kernels::pdl_launch(batch_scatter_dists_kernel, dim3(unsigned(B)), dim3(256), 0, s,
                                  src, slots, in));
 }
 
 void step_batch_draft_confidence(const kernels::DraftDistribution* dists, int32_t slots,
                                  BatchVerifyOutDev* out, int32_t B, cudaStream_t s) {
-  if (B < 1 || B > kBatchMaxRows || slots > 32) {
+  if (B < 1 || B > kBatchMaxRows || slots < 1 || slots > kernels::kDflashDraftSlots) {
     throw std::invalid_argument("step_batch_draft_confidence: B or slots out of range");
   }
   CUDA_CHECK(kernels::pdl_launch(batch_draft_confidence_kernel, dim3(unsigned(B)), dim3(32), 0, s,

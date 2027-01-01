@@ -130,7 +130,7 @@ class SpeculationController {
   // (QWENGINE_SPEC_CONF); empty = unknown.
   SpecDecision decide(int mtp_drafts_available, int lookup_drafts_available, float lookup_token_prob,
                       int lookup_window = 0, std::span<const float> mtp_conf = {},
-                      std::span<const float> mtp_conf_expected = {});
+                      std::span<const float> mtp_conf_expected = {}, bool greedy = false);
 
   // One sequence's part of a batched verify round (continuous batching): decide()'s source
   // choice with both sources capped to `kcap` drafts and the same DFlash confidence trim, but
@@ -138,7 +138,7 @@ class SpeculationController {
   // single-sequence model; outcomes are still reported with record_*_outcome().
   SpecDecision decide_batched(int kcap, int mtp_drafts_available, int lookup_drafts_available,
                               float lookup_token_prob, std::span<const float> mtp_conf = {},
-                              std::span<const float> mtp_conf_expected = {});
+                              std::span<const float> mtp_conf_expected = {}, bool greedy = false);
 
   // Measured wall time of one verify/decode step of width T (1..9) and the time its CPU expert
   // tier worked (summed over the layers).
@@ -176,7 +176,7 @@ class SpeculationController {
   // The DFlash2 confidence width (QWENGINE_SPEC_CONF): how many of the first `kd` drafts to
   // verify given each draft's proposal probability and the proposal's sum_x q(x)^2.
   static int trim_dflash_width_rule(int kd, std::span<const float> mtp_conf,
-                                    std::span<const float> mtp_conf_expected);
+                                    std::span<const float> mtp_conf_expected, bool greedy);
   // MTP positions past `offered` were not offered this round: their weights decay.
   void age_mtp(int offered);
 

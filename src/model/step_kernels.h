@@ -192,11 +192,11 @@ void step_pack_batch_commits(const BatchVerifyOutDev* out, int32_t B, int32_t* d
 void step_batch_gather_configs(const BatchVerifyInDev* in, int32_t B,
                                kernels::SamplingConfig* cfg_out, cudaStream_t s);
 
-// in->dists[b][0..slots) = src[b * slots .. b * slots + slots) for b < B.
+// src is [B][kDflashDraftSlots]. Copy only the live prefix into each non-null slot.
 void step_batch_scatter_dists(const kernels::DraftDistribution* src, int32_t slots,
                               const BatchVerifyInDev* in, int32_t B, cudaStream_t s);
 
-// step_draft_confidence for entry b: dists[b * slots ..) against out->out[b].mtp_drafts.
+// Same fixed pitch as scatter; slots is the live prefix length, not the row stride.
 void step_batch_draft_confidence(const kernels::DraftDistribution* dists, int32_t slots,
                                  BatchVerifyOutDev* out, int32_t B, cudaStream_t s);
 

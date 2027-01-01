@@ -65,4 +65,9 @@ void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uin
                     cudaStream_t stream, const __nv_bfloat16* inject = nullptr,
                     float* inj = nullptr, bool is_int8 = false, bool is_h64 = false, __nv_bfloat16* mix_h64_out = nullptr);
 
+void gr_down_int8_a8_ksplit(const std::uint8_t* a8_codes, const float* a8_scales,
+                            std::int32_t tokens, const std::uint8_t* down_codes,
+                            const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
+                            cudaStream_t stream);
+
 }  // namespace qwengine::kernels

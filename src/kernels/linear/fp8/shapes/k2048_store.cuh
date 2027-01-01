@@ -33,6 +33,9 @@ using Tile8Sm86      = Fp8A16KSplitSchedule<4, 8, 2, Fp8A16KSplitCache::Default,
                                             Fp8A16KSplitCache::EvictFirst,
                                             Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 using Tile16         = Fp8A16KSplitSchedule<8, 16, 2>;
+using Tile16Sm86     = Fp8A16KSplitSchedule<4, 16, 2, Fp8A16KSplitCache::Default,
+                                            Fp8A16KSplitCache::EvictFirst,
+                                            Fp8A16KSplitActivationStage::ActiveOnly, 2>;
 
 template <int N, bool MmaTile8 = false, bool Int8 = false, bool H64 = false>
 void launch_a16_tile(const Fp8Call& call) {
@@ -54,7 +57,10 @@ void launch_a16_tile(const Fp8Call& call) {
             return launch_fp8_simt<Geometry, kKind, 8, C8, true, Int8, H64>(call);
         }
     }
-    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8>(call);
+    if (!current_device_supports_cluster()) {
+        return launch_fp8_ksplit<Geometry, kKind, 16, Tile16Sm86, Int8, H64>(call);
+    }
+    return launch_fp8_ksplit<Geometry, kKind, 16, Tile16, Int8, H64>(call);
 }
 
 // A16 for any T: SIMT/GEMV for T <= 8 (bit-exact across T=1..8), K-split for T <= 16, tiled A16 GEMM above.

@@ -1392,6 +1392,129 @@ gr_up_mma_sm86_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
     emit(acc[3], sc_hi, t1, d_hi);
 }
 
+// Single-pass T=9..16 SM86 GR up [8192, 256] + 4-stream OutGrMix: reads each weight byte ONCE
+// and multiplies both 8-row token halves (0..7 and 8..15).
+template <bool Int8 = false, bool H64 = false>
+__global__ void __launch_bounds__(128, 4)
+gr_up_mma_sm86_b16_kernel(const __nv_bfloat16* __restrict__ r_in, int tokens,
+                          const std::uint8_t* __restrict__ codes,
+                          const __nv_bfloat16* __restrict__ scales,
+                          const __nv_bfloat16* __restrict__ xn_in,
+                          __nv_bfloat16* __restrict__ mix_out) {
+    __shared__ __align__(16) __nv_bfloat16 s_r[H64 ? 16 : 1][H64 ? kRLd : 1];
+
+    const int tile  = static_cast<int>(blockIdx.x);
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int gid   = lane >> 2;
+    const int lid   = lane & 3;
+    const int row_w = tile * 64 + warp * 16;
+
+    const std::uint8_t* c0   = codes + static_cast<std::int64_t>(row_w + gid) * kRLd;
+    const std::uint8_t* c1   = codes + static_cast<std::int64_t>(row_w + gid + 8) * kRLd;
+    const std::uint64_t wpol = l2::policy<l2::Evict::first>();
+
+    uint4 w0_cur = l2::ld_stream<l2::Evict::first>(c0 + 16 * lid, wpol);
+    uint4 w1_cur = l2::ld_stream<l2::Evict::first>(c1 + 16 * lid, wpol);
+
+    pdl_wait();
+    pdl_trigger();
+    const __nv_bfloat16* r  = pdl_coherent(r_in);
+    const __nv_bfloat16* xn = pdl_coherent(xn_in);
+
+    if constexpr (H64) {
+        for (int tok = warp; tok < tokens; tok += 4) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(
+                r + static_cast<std::int64_t>(tok) * kRLd + lane * 8);
+            const auto* bp = reinterpret_cast<const __nv_bfloat16*>(&raw);
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = __bfloat162float(bp[j]);
+            h64_inplace<8>(v, lane);
+            __nv_bfloat16 out_b[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) out_b[j] = __float2bfloat16_rn(v[j]);
+            *reinterpret_cast<uint4*>(&s_r[tok][lane * 8]) =
+                *reinterpret_cast<const uint4*>(out_b);
+        }
+        __syncthreads();
+    }
+
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+    for (int b = 0; b < 4; ++b) {
+        const uint4 v0 = w0_cur;
+        const uint4 v1 = w1_cur;
+        if (b + 1 < 4) {
+            w0_cur = l2::ld_stream<l2::Evict::first>(c0 + (b + 1) * 64 + 16 * lid, wpol);
+            w1_cur = l2::ld_stream<l2::Evict::first>(c1 + (b + 1) * 64 + 16 * lid, wpol);
+        }
+        const __nv_bfloat16* xp0 =
+            H64 ? (&s_r[gid][b * 64 + 16 * lid])
+                : (r + static_cast<std::int64_t>(gid) * kRLd + b * 64 + 16 * lid);
+        const uint4 x00 = *reinterpret_cast<const uint4*>(xp0);
+        const uint4 x01 = *reinterpret_cast<const uint4*>(xp0 + 8);
+        uint4 x10       = make_uint4(0u, 0u, 0u, 0u);
+        uint4 x11       = make_uint4(0u, 0u, 0u, 0u);
+        if (8 + gid < tokens) {
+            const __nv_bfloat16* xp1 =
+                H64 ? (&s_r[8 + gid][b * 64 + 16 * lid])
+                    : (r + static_cast<std::int64_t>(8 + gid) * kRLd + b * 64 + 16 * lid);
+            x10 = *reinterpret_cast<const uint4*>(xp1);
+            x11 = *reinterpret_cast<const uint4*>(xp1 + 8);
+        }
+        const std::uint32_t r0[4]  = {v0.x, v0.y, v0.z, v0.w};
+        const std::uint32_t r1[4]  = {v1.x, v1.y, v1.z, v1.w};
+        const std::uint32_t xw0[8] = {x00.x, x00.y, x00.z, x00.w, x01.x, x01.y, x01.z, x01.w};
+        const std::uint32_t xw1[8] = {x10.x, x10.y, x10.z, x10.w, x11.x, x11.y, x11.z, x11.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const std::uint32_t a0 = Int8 ? s8x2_to_bf16x2_lo(r0[m]) : e4m3x2_to_bf16x2(r0[m]);
+            const std::uint32_t a1 = Int8 ? s8x2_to_bf16x2_lo(r1[m]) : e4m3x2_to_bf16x2(r1[m]);
+            const std::uint32_t a2 = Int8 ? s8x2_to_bf16x2_hi(r0[m]) : e4m3x2_hi_to_bf16x2(r0[m]);
+            const std::uint32_t a3 = Int8 ? s8x2_to_bf16x2_hi(r1[m]) : e4m3x2_hi_to_bf16x2(r1[m]);
+            mma_bf16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, xw0[2 * m], xw0[2 * m + 1]);
+            mma_bf16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, xw1[2 * m], xw1[2 * m + 1]);
+        }
+    }
+
+    const float sc_lo = __bfloat162float(scales[row_w + gid]);
+    const float sc_hi = __bfloat162float(scales[row_w + gid + 8]);
+    const int s       = gid & 3;
+    const int d_lo    = tile * 16 + warp * 4 + (gid >> 2);
+    const int d_hi    = d_lo + 2;
+    const int t0      = 2 * lid;
+    const int t1      = t0 + 1;
+
+    auto emit = [&](float val, float sc, int tok, int d) {
+        float prod = 0.f;
+        if (tok < tokens) {
+            const float v   = val * sc;
+            const float e   = __expf(-fabsf(v));
+            const float inv = __fdividef(1.0f, 1.0f + e);
+            const float sig = v >= 0.0f ? inv : e * inv;
+            const float xv =
+                __bfloat162float(xn[static_cast<std::int64_t>(tok) * kWidth + s * kHidden + d]);
+            prod = sig * xv;
+        }
+        prod += __shfl_xor_sync(0xffffffffu, prod, 4);
+        prod += __shfl_xor_sync(0xffffffffu, prod, 8);
+        if (s == 0 && tok < tokens) {
+            mix_out[static_cast<std::int64_t>(tok) * kHidden + d] = __float2bfloat16_rn(0.25f * prod);
+        }
+    };
+    emit(acc0[0], sc_lo, t0, d_lo);
+    emit(acc0[1], sc_lo, t1, d_lo);
+    emit(acc0[2], sc_hi, t0, d_hi);
+    emit(acc0[3], sc_hi, t1, d_hi);
+    emit(acc1[0], sc_lo, 8 + t0, d_lo);
+    emit(acc1[1], sc_lo, 8 + t1, d_lo);
+    emit(acc1[2], sc_hi, 8 + t0, d_hi);
+    emit(acc1[3], sc_hi, 8 + t1, d_hi);
+}
+
 }  // namespace
 
 void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
@@ -1399,17 +1522,179 @@ void gr_up_mma_sm86(const __nv_bfloat16* r, std::int32_t tokens,
                     const __nv_bfloat16* Xn, __nv_bfloat16* mix_out, cudaStream_t stream,
                     bool is_int8, bool is_h64, __nv_bfloat16* /*mix_h64_out*/) {
     if (tokens <= 0) return;
-    if (tokens > 8) throw std::invalid_argument("gr_up_mma_sm86: tokens > 8");
-    if (is_int8 && is_h64) {
-        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, true>, dim3(128), dim3(128), 0, stream, r,
-                              int(tokens), up_codes, up_scales, Xn, mix_out));
-    } else if (is_int8) {
-        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, false>, dim3(128), dim3(128), 0, stream, r,
-                              int(tokens), up_codes, up_scales, Xn, mix_out));
+    if (tokens > 16) throw std::invalid_argument("gr_up_mma_sm86: tokens > 16");
+    if (tokens <= 8) {
+        if (is_int8 && is_h64) {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, true>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        } else if (is_int8) {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<true, false>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        } else {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<false, false>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        }
     } else {
-        CUDA_CHECK(pdl_launch(gr_up_mma_sm86_kernel<false, false>, dim3(128), dim3(128), 0, stream, r,
-                              int(tokens), up_codes, up_scales, Xn, mix_out));
+        if (is_int8 && is_h64) {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_b16_kernel<true, true>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        } else if (is_int8) {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_b16_kernel<true, false>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        } else {
+            CUDA_CHECK(pdl_launch(gr_up_mma_sm86_b16_kernel<false, false>, dim3(128), dim3(128), 0, stream, r,
+                                  int(tokens), up_codes, up_scales, Xn, mix_out));
+        }
     }
+}
+
+namespace {
+__device__ __forceinline__ std::uint32_t ld_u32_ef(const void* p, std::uint64_t pol) {
+    std::uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v)
+                 : "l"(p), "l"(pol));
+    return v;
+}
+
+__global__ void __launch_bounds__(kKsWarps * 32, 6)
+gr_down_int8_a8_ksplit_kernel(const std::uint8_t* __restrict__ a8_codes,
+                              const float* __restrict__ a8_scales, int tokens,
+                              const std::uint8_t* __restrict__ codes,
+                              const __nv_bfloat16* __restrict__ scales, int* partials,
+                              unsigned* counters, __nv_bfloat16* __restrict__ r) {
+    __shared__ int red[kKsWarps - 1][4][32][4];
+    __shared__ int s_last;
+
+    const int tile   = static_cast<int>(blockIdx.x);
+    const int slice  = static_cast<int>(blockIdx.y);
+    const int warp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int gid    = lane >> 2;
+    const int lid    = lane & 3;
+    const int row0   = tile * kKsRowTile + gid;
+    const int k_base = slice * kKsSliceK + warp * kKsWarpK;
+
+    const std::uint8_t* c0   = codes + static_cast<std::int64_t>(row0) * kWidth + k_base;
+    const std::uint8_t* c1   = c0 + static_cast<std::int64_t>(8) * kWidth;
+    const std::uint64_t wpol = l2::policy<l2::Evict::first>();
+
+    std::uint32_t w0[8], w1[8];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        w0[2 * ks + 0] = ld_u32_ef(c0 + ks * 32 + lid * 4, wpol);
+        w0[2 * ks + 1] = ld_u32_ef(c0 + ks * 32 + 16 + lid * 4, wpol);
+        w1[2 * ks + 0] = ld_u32_ef(c1 + ks * 32 + lid * 4, wpol);
+        w1[2 * ks + 1] = ld_u32_ef(c1 + ks * 32 + 16 + lid * 4, wpol);
+    }
+
+    pdl_wait();
+    pdl_trigger();
+    const std::uint8_t* x = pdl_coherent(a8_codes);
+    int* dst_slice        = partials + static_cast<std::int64_t>(slice) * tokens * kRLd;
+
+#pragma unroll 1
+    for (int t_blk = 0; t_blk < tokens; t_blk += 32) {
+        int acc[4][4] = {};
+#pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+            const int t_base = t_blk + tm * 8;
+            if (t_base >= tokens) break;
+            const int tok          = t_base + gid;
+            const std::uint8_t* xp =
+                (tok < tokens) ? (x + static_cast<std::int64_t>(tok) * kWidth + k_base) : nullptr;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                std::uint32_t b0 = 0u, b1 = 0u;
+                if (xp != nullptr) {
+                    b0 = *reinterpret_cast<const std::uint32_t*>(xp + ks * 32 + lid * 4);
+                    b1 = *reinterpret_cast<const std::uint32_t*>(xp + ks * 32 + 16 + lid * 4);
+                }
+                mma_s8(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], w0[2 * ks + 0],
+                       w1[2 * ks + 0], w0[2 * ks + 1], w1[2 * ks + 1], b0, b1);
+            }
+        }
+        if (warp > 0) {
+#pragma unroll
+            for (int tm = 0; tm < 4; ++tm)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) red[warp - 1][tm][lane][i] = acc[tm][i];
+        }
+        __syncthreads();
+        if (warp == 0) {
+#pragma unroll
+            for (int tm = 0; tm < 4; ++tm) {
+                const int t0 = t_blk + tm * 8 + 2 * lid;
+                if (t0 >= tokens) break;
+                int v[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    v[i] = acc[tm][i] + red[0][tm][lane][i] + red[1][tm][lane][i] +
+                           red[2][tm][lane][i];
+                auto st_cg = [](int* p, int val) {
+                    asm volatile("st.global.cg.s32 [%0], %1;" ::"l"(p), "r"(val) : "memory");
+                };
+                st_cg(dst_slice + static_cast<std::int64_t>(t0) * kRLd + row0, v[0]);
+                st_cg(dst_slice + static_cast<std::int64_t>(t0) * kRLd + row0 + 8, v[2]);
+                if (t0 + 1 < tokens) {
+                    st_cg(dst_slice + static_cast<std::int64_t>(t0 + 1) * kRLd + row0, v[1]);
+                    st_cg(dst_slice + static_cast<std::int64_t>(t0 + 1) * kRLd + row0 + 8, v[3]);
+                }
+            }
+        }
+        if (t_blk + 32 < tokens) __syncthreads();
+    }
+
+    if (warp == 0) __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(prev)
+                     : "l"(counters + tile * kKsCounterStride)
+                     : "memory");
+        s_last = (prev == kKsSlices - 1);
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    const std::int64_t slice_stride = static_cast<std::int64_t>(tokens) * kRLd;
+    const float* asc                = pdl_coherent(a8_scales);
+    for (int i = static_cast<int>(threadIdx.x); i < kKsRowTile * tokens; i += kKsWarps * 32) {
+        const int tok   = i >> 4;
+        const int row   = tile * kKsRowTile + (i & 15);
+        const int* base = partials + static_cast<std::int64_t>(tok) * kRLd + row;
+        int acc_sum     = 0;
+#pragma unroll
+        for (int ks = 0; ks < kKsSlices; ++ks) {
+            int val;
+            asm volatile("ld.global.cg.s32 %0, [%1];"
+                         : "=r"(val)
+                         : "l"(base + ks * slice_stride)
+                         : "memory");
+            acc_sum += val;
+        }
+        const float v = __int2float_rn(acc_sum) * asc[tok] * __bfloat162float(scales[row]) * 0.25f;
+        r[static_cast<std::int64_t>(tok) * kRLd + row] = __float2bfloat16_rn(silu(v));
+    }
+    if (threadIdx.x == 0) counters[tile * kKsCounterStride] = 0u;
+}
+}  // namespace
+
+void gr_down_int8_a8_ksplit(const std::uint8_t* a8_codes, const float* a8_scales,
+                            std::int32_t tokens, const std::uint8_t* down_codes,
+                            const __nv_bfloat16* down_scales, void* workspace, __nv_bfloat16* r,
+                            cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kGrDownKSplitMaxTokens) {
+        throw std::invalid_argument("gr_down_int8_a8_ksplit: tokens out of range");
+    }
+    auto* counters = static_cast<unsigned*>(workspace);
+    auto* partials =
+        reinterpret_cast<int*>(static_cast<unsigned char*>(workspace) + kKsCounterBytes);
+    const dim3 grid(kKsRowTiles, kKsSlices);
+    CUDA_CHECK(pdl_launch(gr_down_int8_a8_ksplit_kernel, grid, dim3(kKsWarps * 32), 0, stream,
+                          a8_codes, a8_scales, int(tokens), down_codes, down_scales, partials,
+                          counters, r));
 }
 
 void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uint8_t* down_codes,
@@ -1439,6 +1724,10 @@ void gr_down_ksplit(const __nv_bfloat16* Xn, std::int32_t tokens, const std::uin
             const dim3 grid(kKsRowTiles, unsigned(kKsSlices + inject_rows));
             if (m <= 8) {
                 CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<8, I8, H>, grid, dim3(kKsWarps * 32), 0,
+                                      stream, xn_c, int(m), down_codes, down_scales, partials,
+                                      counters, r_c, inject, inj_c, inject_rows));
+            } else if (m <= 16) {
+                CUDA_CHECK(pdl_launch(gr_down_ksplit_kernel<16, I8, H>, grid, dim3(kKsWarps * 32), 0,
                                       stream, xn_c, int(m), down_codes, down_scales, partials,
                                       counters, r_c, inject, inj_c, inject_rows));
             } else if (m <= 32) {

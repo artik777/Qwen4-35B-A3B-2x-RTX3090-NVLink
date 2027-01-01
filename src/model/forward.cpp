@@ -36,6 +36,9 @@ bool defer_inj_enabled() {
 }
 bool tp2_shard_dflash_enabled() {
     static const bool en = [] {
+        // The sharded MLP calls the LL16-only BF16 reduction directly.
+        const char* ll = std::getenv("QWENGINE_TP2_LL16");
+        if (ll && *ll && std::atoi(ll) == 0) return false;
         const char* v = std::getenv("QWENGINE_TP2_SHARD_DFLASH");
         return v ? (std::atoi(v) != 0) : true;
     }();
@@ -249,8 +252,8 @@ bool Forward::gr_down_ksplit_ok(int32_t T, const Fp8Weight& down) const {
         return false;
     }
     const int32_t cap      = k::kGrDownKSplitMaxTokens;
-    const int32_t max_rows =
-        std::min<int32_t>(std::max<int32_t>(ctx_.ws->options.batch_rows, dims::kMaxStepTokens), cap);
+    const int32_t max_rows = std::min<int32_t>(
+        std::max<int32_t>({ctx_.ws->options.batch_rows, dims::kMaxStepTokens, 16}), cap);
     return ctx_.ws->gr_down_ws != nullptr && T >= 2 && T <= max_rows &&
            !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8;
 }
@@ -295,8 +298,28 @@ void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat
     xn_a8_prequant_      = false;
     inj_deferred_        = false;
     if (skip_norm) {
-        if (!prequant && ((!current_device_supports_cluster() && T >= 2) || (batched && T >= 13)) &&
-            gr_down_ksplit_ok(T, w.down)) {
+        static const bool use_a8_ksplit = [] {
+            const char* v = std::getenv("QWENGINE_GRDOWN_A8_KSPLIT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (prequant && use_a8_ksplit && !current_device_supports_cluster() &&
+            ws.gr_down_ws != nullptr && T >= 32 && T <= k::kGrDownKSplitMaxTokens &&
+            w.down.is_int8 && w.down.is_h64) {
+            void* ws_ptr         = nullptr;
+            std::size_t ws_bytes = 0;
+            slice_linear_ws(ws, ctx_, T, s, ws_ptr, ws_bytes);
+            if (ws_ptr != nullptr &&
+                ws_bytes >= k::detail::fp8_a8_workspace_bytes(T, dims::kStreamHidden)) {
+                auto a8 = k::detail::fp8_a8_workspace(ws_ptr, ws_bytes, T, dims::kStreamHidden);
+                k::gr_down_int8_a8_ksplit(a8.codes, a8.scales, T, w.down.codes, w.down.scales,
+                                          ws.gr_down_ws, ws.r, s);
+            } else {
+                auto ep        = k::linear_silu_quarter(ws.r);
+                ep.prequant_a8 = prequant;
+                dense(ws.Xn, T, w.down, ep, s);
+            }
+        } else if (!prequant && ((!current_device_supports_cluster() && T >= 2) || (batched && T >= 13)) &&
+                   gr_down_ksplit_ok(T, w.down)) {
             k::gr_down_ksplit(ws.Xn, T, w.down.codes, w.down.scales, ws.gr_down_ws, ws.r, s,
                               do_inj ? w.inject.data : nullptr, do_inj ? ws.inj : nullptr,
                               w.down.is_int8, w.down.is_h64);
@@ -309,7 +332,7 @@ void Forward::gr_read(const GrWeights& w, const float* X, int32_t T, __nv_bfloat
         gr_front(X, T, w.hc_norm.data, w.inject.data, w.down, s, batched);
     }
     mix_h64_valid_ = false;
-    if (peer_mix_out == nullptr && !current_device_supports_cluster() && T >= 3 && T <= 8 &&
+    if (peer_mix_out == nullptr && !current_device_supports_cluster() && T >= 3 && T <= 16 &&
         !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
         const bool emit_h64 = false;
         k::gr_up_mma_sm86(ws.r, T, w.up.codes, w.up.scales, ws.Xn, mix_out, s, w.up.is_int8,
@@ -326,7 +349,7 @@ void Forward::final_mixer(const MixerWeights& w, const float* X, int32_t rows,
     const BatchedDenseScope batched_scope(batched_dense_, batched);
     gr_front(X, rows, w.hc_norm.data, nullptr, w.down, s, batched);
     mix_h64_valid_ = false;
-    if (!current_device_supports_cluster() && rows >= 3 && rows <= 8 && !ctx_.dense_bf16 &&
+    if (!current_device_supports_cluster() && rows >= 3 && rows <= 16 && !ctx_.dense_bf16 &&
         ctx_.fp8_path != k::Fp8LinearPath::A8) {
         const bool emit_h64 = false;
         k::gr_up_mma_sm86(ws.r, rows, w.up.codes, w.up.scales, ws.Xn, mix_out, s, w.up.is_int8,
@@ -371,7 +394,7 @@ bool Forward::lm_head_q4_active(int32_t rows) const noexcept {
                             (ctx_.weights->lm_head_q4().q != nullptr);
     static const int max_rows = [] {
         const char* v = std::getenv("QWENGINE_HEAD4R_MAX_ROWS");
-        return (v != nullptr && *v != 0) ? std::atoi(v) : 128;
+        return (v != nullptr && *v != 0) ? std::atoi(v) : 256;
     }();
     return enabled && !ctx_.dense_bf16 && has_screen &&
            ctx_.ws->head4_xpack != nullptr &&
@@ -2015,7 +2038,8 @@ bool Forward::dflash_tp2_shard_active() const noexcept {
     if (!tp2_shard_dflash_enabled()) return false;
     if (ctx_.tp2 == nullptr || ctx_.dense_bf16) return false;
     if (ctx_.dflash == nullptr || !ctx_.dflash->loaded()) return false;
-    if (ctx_.dflash->config().block_size != 8) return false;
+    const int32_t bs = ctx_.dflash->config().block_size;
+    if (bs != 8 && bs != 16) return false;
     if (ctx_.tp2_dflash_topk_ws_r0 == nullptr) return false;
     if (ctx_.dflash->layer(0).gate_up_nvfp4.codes == nullptr ||
         ctx_.dflash->layer(0).down_nvfp4.codes == nullptr) {
@@ -2032,8 +2056,8 @@ void Forward::dflash_draft_block_r1(const int32_t* anchor_dev, const int32_t* po
     ModelState& st          = *ctx_.state;
     const DFlashWeights& df = *ctx_.dflash;
     const DFlashConfig& cfg = df.config();
-    constexpr int32_t B     = 8;
-    constexpr int32_t S     = 7;
+    const int32_t B         = cfg.block_size;
+    const int32_t S         = B - 1;
 
     k::dflash_embed_block(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
                           df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
@@ -2053,8 +2077,17 @@ void Forward::dflash_draft_block_r1(const int32_t* anchor_dev, const int32_t* po
                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
                                 ws.dflash_attn_ws, s);
         if (L.o_nvfp4.codes != nullptr) {
-            k::dflash_linear_nvfp4_b8(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
-                                      L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
+            if (B == 8) {
+                k::dflash_linear_nvfp4_b8(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
+                                          L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
+            } else if (B == 16) {
+                k::dflash_linear_nvfp4_b16(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
+                                           L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
+            } else {
+                k::dflash_linear_nvfp4_b8_batched(ws.dflash_attn_out, L.o_nvfp4.codes,
+                                                  L.o_nvfp4.scales, L.o_nvfp4.row_scale2,
+                                                  L.o_nvfp4.n, B / 8, ws.dflash_sub_out, s);
+            }
         } else {
             dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
         }
@@ -2068,10 +2101,19 @@ void Forward::dflash_draft_block_r1(const int32_t* anchor_dev, const int32_t* po
         k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
                                ws.dflash_conv_in, s);
         const int ar_idx = 82 + l;
-        k::dflash_mlp_nvfp4_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes, L.gate_up_nvfp4.scales,
-                                L.gate_up_nvfp4.row_scale2, L.down_nvfp4.codes,
-                                L.down_nvfp4.scales, L.down_nvfp4.row_scale2, ctx_.tp2->rank,
-                                ws.dflash_mlp_h, ctx_.tp2->partial_buf(ar_idx), s);
+        if (B == 8) {
+            k::dflash_mlp_nvfp4_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
+                                    L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
+                                    L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                    L.down_nvfp4.row_scale2, ctx_.tp2->rank, ws.dflash_mlp_h,
+                                    ctx_.tp2->partial_buf(ar_idx), s);
+        } else {
+            k::dflash_mlp_nvfp4_b16_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
+                                        L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
+                                        L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                        L.down_nvfp4.row_scale2, ctx_.tp2->rank, ws.dflash_mlp_h,
+                                        ctx_.tp2->partial_buf(ar_idx), s);
+        }
         k::tp2_allreduce_bf16_ll16(*ctx_.tp2, ar_idx, B, ws.dflash_sub_out, s);
         const bool last_layer          = (l + 1 == k::kDflashLayers);
         const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
@@ -2111,7 +2153,9 @@ void Forward::dflash_draft_block_impl(const int32_t* anchor_dev, const int32_t* 
     const DFlashWeights& df = *ctx_.dflash;
     const DFlashConfig& cfg = df.config();
     const int32_t B         = cfg.block_size;
-    const int32_t S         = B - 1;
+    // The per-entry batch fallback shares the fixed-width staging layout with
+    // the DP2 producer. A 16-token drafter may emit all 15 only for solo steps.
+    const int32_t S = batch ? std::min(B - 1, batch_draft_slots(batch->B, batch->W)) : B - 1;
 
     k::dflash_embed_block(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
                           df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
@@ -2142,6 +2186,9 @@ void Forward::dflash_draft_block_impl(const int32_t* anchor_dev, const int32_t* 
             if (B == 8) {
                 k::dflash_linear_nvfp4_b8(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
                                           L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
+            } else if (B == 16) {
+                k::dflash_linear_nvfp4_b16(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
+                                           L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
             } else {
                 k::dflash_linear_nvfp4_b8_batched(ws.dflash_attn_out, L.o_nvfp4.codes,
                                                   L.o_nvfp4.scales, L.o_nvfp4.row_scale2,
@@ -2161,13 +2208,21 @@ void Forward::dflash_draft_block_impl(const int32_t* anchor_dev, const int32_t* 
                                ws.dflash_conv_in, s);
         const bool tp2_df = tp2_sharded && (batch == nullptr) && dflash_tp2_shard_active();
         if (!ctx_.dense_bf16 && L.gate_up_nvfp4.codes != nullptr && L.down_nvfp4.codes != nullptr) {
-            if (B == 8 && tp2_df) {
+            if ((B == 8 || B == 16) && tp2_df) {
                 const int ar_idx = 82 + l;
-                k::dflash_mlp_nvfp4_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
-                                        L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
-                                        L.down_nvfp4.codes, L.down_nvfp4.scales,
-                                        L.down_nvfp4.row_scale2, ctx_.tp2->rank, ws.dflash_mlp_h,
-                                        ctx_.tp2->partial_buf(ar_idx), s);
+                if (B == 8) {
+                    k::dflash_mlp_nvfp4_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
+                                            L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
+                                            L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                            L.down_nvfp4.row_scale2, ctx_.tp2->rank, ws.dflash_mlp_h,
+                                            ctx_.tp2->partial_buf(ar_idx), s);
+                } else {
+                    k::dflash_mlp_nvfp4_b16_tp2(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
+                                                L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
+                                                L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                                L.down_nvfp4.row_scale2, ctx_.tp2->rank,
+                                                ws.dflash_mlp_h, ctx_.tp2->partial_buf(ar_idx), s);
+                }
                 k::tp2_allreduce_bf16_ll16(*ctx_.tp2, ar_idx, B, ws.dflash_sub_out, s);
             } else if (B == 8) {
                 k::dflash_mlp_nvfp4(ws.dflash_conv_in, L.gate_up_nvfp4.codes, L.gate_up_nvfp4.scales,
@@ -2395,8 +2450,12 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
     Workspace& ws           = *ctx_.ws;
     const DFlashWeights& df = *ctx_.dflash;
     const DFlashConfig& cfg = df.config();
-    constexpr int32_t B     = k::kDflashBlockSize;
     const int32_t S         = std::clamp(d.draft_slots, 1, k::kDflashDraftSlots);
+    const bool can_trim_b   = cfg.is_causal && (nb >= 9) && (1 + S < k::kDflashBlockSize) &&
+                              (df.layer(0).o_proj.codes != nullptr) &&
+                              (df.layer(0).gate_up_proj.codes != nullptr) &&
+                              (df.layer(0).down_proj.codes != nullptr);
+    const int32_t B         = can_trim_b ? (1 + S) : k::kDflashBlockSize;
     constexpr int32_t H     = k::kDflashHidden;
     constexpr int32_t QKV   = k::kDflashHidden + 2 * k::kDflashKvDim;
     const auto row          = [](auto* base, int32_t r, int32_t width) {
@@ -2406,7 +2465,7 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
     k::dflash_embed_block_batched(ctx_.weights->embedding().device, d.anchor, d.anchor_stride,
                                   cfg.mask_token_id, df.layer(0).input_layernorm, nb,
                                   cfg.rms_norm_eps, d.x, d.n, d.pos0, d.pos0_stride, d.add_count,
-                                  d.add_stride, d.frontier, s);
+                                  d.add_stride, d.frontier, s, B);
 
     // Entry e's projection in the per-entry fallback (for_each_entry). The A16 paths use no
     // workspace, but an A8 path (forced, or by a low QWENGINE_FP8_A8_MIN_T) and INT8 / H64
@@ -2445,7 +2504,7 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
         const auto& L = df.layer(l);
         conv_proj(L.attention_conv.kernel_projection);
         k::dflash_conv_prepare_batched(d.n, d.conv_proj, L.attention_conv.base_kernel, nb,
-                                       d.conv_in, s);
+                                       d.conv_in, s, B);
         const Fp8Weight& qkv = L.qkv_proj;
         if (nb >= 9 || qkv.is_int8) {
             dense(d.conv_in, nb * B, qkv, k::linear_store_bf16(d.qkv), s);
@@ -2458,11 +2517,11 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
             });
         }
         k::dflash_qk_norm_rope_batched(d.qkv, L.q_norm, L.k_norm, d.frontier, nb,
-                                       cfg.rms_norm_eps, d.q, d.k, d.v, s);
+                                       cfg.rms_norm_eps, d.q, d.k, d.v, s, B);
         k::dflash_swa_attention_batched(d.q, d.k, d.v, batch.views->dflash(), batch.seqs, l,
                                         d.frontier, nb, cfg.sliding_window,
                                         k::kDflashRingCapacity, cfg.is_causal, d.attn_out,
-                                        d.attn_ws, s);
+                                        d.attn_ws, s, B);
         if (L.o_proj.codes != nullptr) {
             dense(d.attn_out, nb * B, L.o_proj, k::linear_store_bf16(d.sub_out), s);
         } else {
@@ -2473,11 +2532,11 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
         k::dflash_conv_finish_add_rmsnorm_batched(d.sub_out, d.conv_proj,
                                                   L.attention_conv.base_kernel, d.x,
                                                   L.post_attention_layernorm, nb, 0,
-                                                  cfg.rms_norm_eps, d.n, s);
+                                                  cfg.rms_norm_eps, d.n, s, B, B);
 
         conv_proj(L.mlp_conv.kernel_projection);
         k::dflash_conv_prepare_batched(d.n, d.conv_proj, L.mlp_conv.base_kernel, nb, d.conv_in,
-                                       s);
+                                       s, B);
         if (L.gate_up_proj.codes != nullptr && L.down_proj.codes != nullptr) {
             dense(d.conv_in, nb * B, L.gate_up_proj, k::linear_swiglu(d.mlp_h), s);
             dense(d.mlp_h, nb * B, L.down_proj, k::linear_store_bf16(d.sub_out), s);
@@ -2492,7 +2551,7 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
         k::dflash_conv_finish_add_rmsnorm_batched(d.sub_out, d.conv_proj, L.mlp_conv.base_kernel,
                                                   d.x, next_norm, nb, last_layer ? 1 : 0,
                                                   cfg.rms_norm_eps, d.n, s,
-                                                  last_layer ? (1 + S) : B);
+                                                  last_layer ? (1 + S) : B, B);
     }
 
     // d.n rows e*7 .. e*7+6 hold entry e's 7 final normalized mask hidden states.
@@ -2522,10 +2581,18 @@ void Forward::dflash_draft_block_batched(const BatchStepIo& batch, const DflashB
                        k::linear_store_f32(row(ws.logits, e * S, vocab)), es);
         });
     }
-    k::dflash_topk16_stage1(ws.logits, nb * S, vocab, d.topk_ws, s);
-    if (aux) join_aux(s);
-    k::dflash_topk16_stage2_batched(d.topk_ws, nb, idmap, d.topk_vals, d.topk_ids, d.supp_logits,
-                                    d.supp_ids, d.supp_count, d.supp_stride, s, S);
+    if (nb * S >= 28 && (vocab & 3) == 0) {
+        if (aux) join_aux(s);
+        k::dflash_topk16_direct_batched(ws.logits, nb, vocab, idmap, d.topk_vals, d.topk_ids,
+                                        d.supp_logits, d.supp_ids, d.supp_count, d.supp_stride, s,
+                                        S);
+    } else {
+        k::dflash_topk16_stage1(ws.logits, nb * S, vocab, d.topk_ws, s);
+        if (aux) join_aux(s);
+        k::dflash_topk16_stage2_batched(d.topk_ws, nb, idmap, d.topk_vals, d.topk_ids,
+                                        d.supp_logits, d.supp_ids, d.supp_count, d.supp_stride, s,
+                                        S);
+    }
     k::dflash_select_candidates_batched(d.topk_vals, d.topk_ids, d.g,
                                         df.selector().predecessor_codebook,
                                         df.selector().successor_codebook, d.anchor,

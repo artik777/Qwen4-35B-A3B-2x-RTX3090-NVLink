@@ -738,9 +738,13 @@ void run_profile(ModelRuntime& rt, StepRunner& steps, BatchRunner& batch, int32_
   for (int32_t sl = 0; sl < B; ++sl) {
     const auto prompt = make_prompt(prompt_len + 37 * sl, uint32_t(300 + sl));
     k::SamplingConfig cfg{};
-    cfg.temperature = 1.0f;
-    cfg.top_p       = 0.95f;
-    cfg.top_k       = 20;
+    const bool greedy_prof = [] {
+      const char* v = std::getenv("QWENGINE_PROFILE_GREEDY");
+      return v != nullptr && std::atoi(v) != 0;
+    }();
+    cfg.temperature = greedy_prof ? 0.0f : 1.0f;
+    cfg.top_p       = greedy_prof ? 1.0f : 0.95f;
+    cfg.top_k       = greedy_prof ? 1 : 20;
     cfg.seed        = 91 + uint64_t(sl);
     int32_t first   = 0;
     prefill_slot(rt, steps, sl, prompt, cfg, &first);

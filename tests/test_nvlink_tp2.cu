@@ -1,6 +1,7 @@
 #include "core/device.h"
 #include "kernels/comm/nvlink_tp2.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -9,12 +10,30 @@
 
 using namespace qwengine::kernels;
 
+// Use exactly representable BF16 operands that change at every graph replay,
+// reduction and lane. Check *each* reduction, not just the final accumulated X.
+__device__ float ll_value(unsigned seq, int ar, int r, int i) {
+    return float(int((seq * (r ? 37u : 17u) + ar * (r ? 11u : 7u) +
+                      unsigned(i) * (r ? 19u : 23u)) % 127u) - 63);
+}
+
+__global__ void ll_fill(__nv_bfloat16* dst, const unsigned* seq, int ar, int rank) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    dst[i] = __float2bfloat16(ll_value(*seq, ar, rank, i));
+}
+
+__global__ void ll_check(const __nv_bfloat16* out, const unsigned* seq, int ar, unsigned* errors) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float want = ll_value(*seq, ar, 0, i) + ll_value(*seq, ar, 1, i);
+    if (__bfloat162float(out[i]) != want) atomicAdd(errors, 1u);
+}
+
 int main() {
     Tp2Comm comm(0, 1, 2048);
     constexpr int kH = 2048;
     constexpr int kW = 8192;
 
-    for (int T : {1, 8, 64}) {
+    for (int T : {1, 8, 16, 17, 31, 32, 33, 64}) {
         std::vector<float> h_a(T * kH), h_b(T * kH), h_inj(T * 4), h_X(T * kW);
         for (int i = 0; i < T * kH; ++i) {
             h_a[i] = std::sin(i * 0.013f);
@@ -114,6 +133,7 @@ int main() {
                                     __bfloat162float(__float2bfloat16(h_b[t * kH + d]));
                     float ref = h_X[idx];
                     for (int k = 0; k < 80; ++k) ref = std::fma(w, y, ref);
+                    if (!std::isfinite(out0[idx]) || !std::isfinite(out1[idx])) return 1;
                     max_diff = std::max(max_diff, std::fabs(out0[idx] - out1[idx]));
                     max_ref_err = std::max(max_ref_err, std::fabs(out0[idx] - ref));
                 }
@@ -128,6 +148,39 @@ int main() {
         if (max_diff != 0.0f || max_ref_err > 1e-4f) {
             std::fprintf(stderr, "FAIL!\n");
             return 1;
+        }
+        if (T <= kTp2Ll16MaxT) {
+            unsigned* errors[2]{};
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                CUDA_CHECK(cudaGraphExecDestroy(exec[r]));
+                CUDA_CHECK(cudaMalloc(&errors[r], sizeof(unsigned)));
+                CUDA_CHECK(cudaMemsetAsync(errors[r], 0, sizeof(unsigned), st[r]));
+                CUDA_CHECK(cudaStreamSynchronize(st[r]));
+                cudaGraph_t g{};
+                CUDA_CHECK(cudaStreamBeginCapture(st[r], cudaStreamCaptureModeGlobal));
+                const auto& c = comm.rank(r);
+                tp2_begin_step(c, st[r]);
+                for (int ar = 0; ar < 16; ++ar) {
+                    ll_fill<<<T * 8, 256, 0, st[r]>>>(c.partial_buf(ar), c.step_seq, ar, r);
+                    CUDA_CHECK(cudaGetLastError());
+                    tp2_allreduce_bf16_ll16(c, ar, T, d_Xn[r], st[r]);
+                    ll_check<<<T * 8, 256, 0, st[r]>>>(d_Xn[r], c.step_seq, ar, errors[r]);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                CUDA_CHECK(cudaStreamEndCapture(st[r], &g));
+                CUDA_CHECK(cudaGraphInstantiate(&exec[r], g, 0));
+                CUDA_CHECK(cudaGraphDestroy(g));
+            }
+            run_both(256);
+            for (int r = 0; r < 2; ++r) {
+                CUDA_CHECK(cudaSetDevice(r));
+                unsigned bad = 0;
+                CUDA_CHECK(cudaMemcpy(&bad, errors[r], sizeof(bad), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaFree(errors[r]));
+                std::printf("LL16 changing payload T=%d rank=%d mismatches=%u\n", T, r, bad);
+                if (bad) return 1;
+            }
         }
         for (int r = 0; r < 2; ++r) {
             CUDA_CHECK(cudaSetDevice(r));

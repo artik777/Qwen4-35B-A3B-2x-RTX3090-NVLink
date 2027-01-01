@@ -1174,7 +1174,7 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_pair_kernel(
     const std::int32_t p0    = positions[t0];
     const std::int32_t p1    = has_t1 ? positions[t1] : -1;
     const KeyList list0      = make_key_list(p0, counts[t0]);
-    const KeyList list1      = has_t1 ? make_key_list(p1, counts[t1]) : KeyList{0, 0, 0, true};
+    const KeyList list1      = has_t1 ? make_key_list(p1, counts[t1]) : KeyList{0, 0, 0, -1, 0, 0u, true};
     const std::int32_t* sel0 = selected + static_cast<std::int64_t>(t0) * qsa::kTopBlocks;
     const std::int32_t* sel1 = has_t1 ? (selected + static_cast<std::int64_t>(t1) * qsa::kTopBlocks) : nullptr;
     const bool both_dense    = list0.dense && list1.dense;
@@ -2164,7 +2164,7 @@ __global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_quad_sparse_k8v
     if (thread < 4) {
         const int tk = t0 + thread;
         slist[thread] = (tk < tokens) ? make_key_list(positions[tk], counts[tk])
-                                      : KeyList{0, 0, 0, true};
+                                      : KeyList{0, 0, 0, -1, 0, 0u, true};
     }
 
     for (int row = warp; row < QuadSparseSharedLayout::kQuadRows; row += kQuadWarps) {
@@ -2214,15 +2214,19 @@ __global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_quad_sparse_k8v
     const int r_tok  = t0 + r_qi;
     const KeyList r_kl = slist[r_qi];
     const int r_nb_sel = (r_tok < tokens && !r_kl.dense) ? (r_kl.selected_keys >> 2) : 0;
-    const std::int32_t* r_sel = selected + static_cast<std::int64_t>(r_tok) * qsa::kTopBlocks;
+    const std::int32_t* r_sel = r_nb_sel > 0
+        ? selected + static_cast<std::int64_t>(r_tok) * qsa::kTopBlocks : nullptr;
+    // Each group owns a private, initially identical refill cursor. The shared
+    // base is published only to the serial merge after the existing CTA barrier.
+    int refill_base = -QuadSparseSharedLayout::kSelCache;
 
     for (;;) {
         // Parallel refill of 64-block caches for all 4 tokens (256 threads = 4 x 64).
         if (r_nb_sel > 0) {
             const int ib = sstate[r_qi] >> 2;
-            const int bs = sstate[5 + r_qi];
-            if (ib < r_nb_sel && ib + (kChunkKeys >> 2) > bs + QuadSparseSharedLayout::kSelCache) {
+            if (ib < r_nb_sel && ib + (kChunkKeys >> 2) > refill_base + QuadSparseSharedLayout::kSelCache) {
                 const int new_bs = ib;
+                refill_base = new_bs;
                 if (new_bs + r_off < r_nb_sel) {
                     ssel[r_qi * QuadSparseSharedLayout::kSelCache + r_off] = r_sel[new_bs + r_off];
                 }
@@ -3990,7 +3994,7 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_batched_pair_k8v8_k
     const std::int32_t p0    = seq.position + j0;
     const std::int32_t p1    = has_t1 ? (seq.position + j1) : -1;
     const KeyList list0      = make_key_list(p0, counts[t0]);
-    const KeyList list1      = has_t1 ? make_key_list(p1, counts[t1]) : KeyList{0, 0, 0, true};
+    const KeyList list1      = has_t1 ? make_key_list(p1, counts[t1]) : KeyList{0, 0, 0, -1, 0, 0u, true};
     const std::int32_t* sel0 = selected + static_cast<std::int64_t>(t0) * qsa::kTopBlocks;
     const std::int32_t* sel1 = has_t1 ? (selected + static_cast<std::int64_t>(t1) * qsa::kTopBlocks) : nullptr;
     const bool both_dense    = list0.dense && list1.dense;
@@ -4038,6 +4042,9 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_batched_pair_k8v8_k
     const bool both_sparse = has_t1 && !list0.dense && !list1.dense;
     int dense_base    = 0;
     const int dense_total = both_dense ? (has_t1 ? (p1 + 1) : (p0 + 1)) : 0;
+    // All warps advance these cursors from the same synchronized merge indices.
+    // Do not publish a new shared base while other warps still test the old one.
+    int base0 = -PairSharedLayout::kSelCache, base1 = -PairSharedLayout::kSelCache;
 
     for (;;) {
         if (both_dense) {
@@ -4052,18 +4059,17 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_batched_pair_k8v8_k
         } else {
             const int i0_b = sstate[0] >> 2;
             const int i1_b = sstate[1] >> 2;
-            if (!list0.dense && i0_b < nb0_sel && i0_b + 8 > sstate[3] + PairSharedLayout::kSelCache) {
+            if (i0_b < nb0_sel && i0_b + 8 > base0 + PairSharedLayout::kSelCache) {
                 if (i0_b + thread < nb0_sel) ssel0[thread] = sel0[i0_b + thread];
-                if (thread == 0) sstate[3] = i0_b;
+                base0 = i0_b;
             }
-            if (has_t1 && !list1.dense && i1_b < nb1_sel && i1_b + 8 > sstate[4] + PairSharedLayout::kSelCache) {
+            if (i1_b < nb1_sel && i1_b + 8 > base1 + PairSharedLayout::kSelCache) {
                 if (i1_b + thread < nb1_sel) ssel1[thread] = sel1[i1_b + thread];
-                if (thread == 0) sstate[4] = i1_b;
+                base1 = i1_b;
             }
             __syncthreads();
             if (thread == 0) {
                 int i0 = sstate[0], i1 = sstate[1];
-                const int base0 = sstate[3], base1 = sstate[4];
                 int n = 0;
                 if (both_sparse && ((i0 | i1) & 3) == 0) {
                     int sb0 = i0 >> 2, sb1 = i1 >> 2;
@@ -4268,6 +4274,533 @@ __global__ __launch_bounds__(kThreads, 3) void qsa_attention_batched_pair_k8v8_k
     }
 }
 
+// 4-token batched verify K8V8 kernel for TP=2 (8 heads x 4 tokens = 32 Q-rows, 8 warps = 256 threads):
+// Cuts K/V HBM reads and FP8->FP16 unpacks by 1.5x (W=6) to 2.0x (W=8) vs pair, with overlapped
+// dense LDG prefetch (ctx < 2048) and exact 4-way sparse union merge (ctx >= 2048).
+__global__ __launch_bounds__(kQuadThreads, 2) void qsa_attention_batched_quad_k8v8_kernel(
+    const QsaSlotView* __restrict__ views, const BatchSeq* __restrict__ seqs, std::int32_t width,
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
+    const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
+    __nv_bfloat16* __restrict__ out, bool apply_h64) {
+    static_assert(kHalfGroup);
+    using E = Elem<QsaKvFormat::K8V8>;
+    using T = typename E::type;
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    T* sq           = reinterpret_cast<T*>(smem + QuadSparseSharedLayout::q);
+    T* sk           = reinterpret_cast<T*>(smem + QuadSparseSharedLayout::k);
+    T* sv           = sk;
+    float* ss       = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::s);
+    T* sp           = reinterpret_cast<T*>(smem + QuadSparseSharedLayout::p);
+    float* salpha   = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::alpha);
+    float* sl       = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::l);
+    float* skscale  = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::kscale);
+    float* svscale  = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::vscale);
+    float* sqscale  = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::qscale);
+    float* su_cur   = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::u_cur);
+    float* su_chunk = reinterpret_cast<float*>(smem + QuadSparseSharedLayout::u_chunk);
+    int* spos       = reinterpret_cast<int*>(smem + QuadSparseSharedLayout::pos);
+    int* smask      = reinterpret_cast<int*>(smem + QuadSparseSharedLayout::mask);
+    int* sstate     = reinterpret_cast<int*>(smem + QuadSparseSharedLayout::state);
+    int* ssel       = reinterpret_cast<int*>(smem + QuadSparseSharedLayout::sel);
+    KeyList* slist  = reinterpret_cast<KeyList*>(smem + QuadSparseSharedLayout::list);
+
+    const int thread   = static_cast<int>(threadIdx.x);
+    const int warp     = thread >> 5;
+    const int lane     = thread & 31;
+    const int m_grp    = warp >> 2;
+    const int kwarp    = warp & 3;
+    const int row_base = m_grp * 16;
+    const int g        = lane >> 2;
+    const int c        = lane & 3;
+    const int b        = static_cast<int>(blockIdx.x);
+    const int j0       = static_cast<int>(blockIdx.y) * 4;
+    const int kv_head  = static_cast<int>(blockIdx.z);
+    const int t0       = b * width + j0;
+    const bool has_t1  = (j0 + 1) < width;
+    const bool has_t2  = (j0 + 2) < width;
+    const bool has_t3  = (j0 + 3) < width;
+
+    pdl_trigger();
+    pdl_wait();
+    const BatchSeq seq = seqs[b];
+    if (seq.valid <= 0) {
+        const int n_tok = min(4, width - j0);
+        for (int qidx = 0; qidx < n_tok; ++qidx) {
+            __nv_bfloat16* dst =
+                out + (static_cast<std::int64_t>(t0 + qidx) * qsa::kHeads + kv_head * qsa::kGroup) * kD;
+            for (int i = thread; i < qsa::kGroup * kD; i += kQuadThreads) {
+                dst[i] = __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const QsaSlotView view = views[seq.slot];
+    const KvPlanes cache{view.k, view.v, view.k_scale, view.v_scale};
+
+    if (thread < 4) {
+        const int jj = j0 + thread;
+        slist[thread] = (jj < width) ? make_key_list(seq.position + jj, counts[t0 + thread])
+                                     : KeyList{0, 0, 0, -1, 0, 0u, true};
+    }
+
+    for (int row = warp; row < QuadSparseSharedLayout::kQuadRows; row += kQuadWarps) {
+        const int qidx = row >> 3;
+        const int jj   = j0 + qidx;
+        const int tk   = t0 + qidx;
+        const int hrow = row & 7;
+        float values[8];
+        if (jj < width && hrow < qsa::kGroup) {
+            const __nv_bfloat16* src =
+                q + (static_cast<std::int64_t>(tk) * qsa::kHeads + kv_head * qsa::kGroup + hrow) * kD;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = __bfloat162float(src[lane + 32 * r]);
+            normalized_hadamard_d256_inplace(values, lane);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) values[r] = 0.0f;
+        }
+        float l1 = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) l1 += fabsf(values[r]);
+        l1                = warp_sum(l1);
+        const float q_sc  = fmaxf(1.0f, l1 * (448.0f / 58000.0f));
+        const float inv_q = 1.0f / q_sc;
+        if (lane == 0) sqscale[row] = q_sc;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            sq[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_q);
+        }
+    }
+
+    if (thread < 9) {
+        sstate[thread] = (thread >= 5) ? -QuadSparseSharedLayout::kSelCache : 0;
+    }
+    if (thread < 2) su_cur[thread] = 1.0f;
+    __syncthreads();
+
+    const bool all_dense =
+        slist[0].dense && (!has_t1 || slist[1].dense) && (!has_t2 || slist[2].dense) &&
+        (!has_t3 || slist[3].dense);
+
+    float o[8][4]    = {};
+    const int srow   = thread >> 3;
+    const int ssub   = thread & 7;
+    const int sm_grp = srow >> 4;
+    float m_run      = -INFINITY;
+    float l_run      = 0.0f;
+    float u_run      = 1.0f;
+
+    if (all_dense) {
+        const int p0          = seq.position + j0;
+        const int p1          = has_t1 ? (seq.position + j0 + 1) : -1;
+        const int p2          = has_t2 ? (seq.position + j0 + 2) : -1;
+        const int p3          = has_t3 ? (seq.position + j0 + 3) : -1;
+        const int lim0        = max(p0, p1);
+        const int lim1        = has_t2 ? max(p2, p3) : -1;
+        const int dense_total = max(lim0, lim1) + 1;
+        const int p_lo        = (m_grp == 0) ? p0 : p2;
+        const int p_hi        = (m_grp == 0) ? p1 : p3;
+
+        for (int dense_base = 0; dense_base < dense_total; dense_base += kChunkKeys) {
+            int4 v_codes[kChunkKeys * (kD / 16) / kQuadThreads];
+            load_k8v8_dense_k_and_prefetch_v_256(cache, kv_head, dense_base, dense_total, lim0,
+                                                 lim1, dense_base > 0, sk, skscale, svscale,
+                                                 su_chunk, v_codes, thread);
+            {
+                float acc[4] = {};
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    unsigned d0 = 0u, d1 = 0u;
+#pragma unroll
+                    for (int ksub = 0; ksub < kD / 32; ksub += 2) {
+                        const int ks  = half * (kD / 32) + ksub;
+                        const int key = kwarp * 8 + (lane & 7);
+                        const int col = ks * 16 + (lane >> 3) * 8;
+                        unsigned b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                        unsigned qa0[4], qa1[4];
+                        const int qrow = row_base + (lane & 15);
+                        const int qsub = (lane >> 4) * 8;
+                        ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3],
+                                    smem_addr(sq + qrow * kStride + ks * 16 + qsub));
+                        ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3],
+                                    smem_addr(sq + qrow * kStride + (ks + 1) * 16 + qsub));
+                        if (ksub == 0) {
+                            mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1);
+                        } else {
+                            mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1, d0, d1);
+                        }
+                        mma_f16_f16acc(d0, d1, qa1[0], qa1[1], qa1[2], qa1[3], b2, b3, d0, d1);
+                    }
+                    const float2 f0 = E::unpack(d0);
+                    const float2 f1 = E::unpack(d1);
+                    acc[0] += f0.x; acc[1] += f0.y;
+                    acc[2] += f1.x; acc[3] += f1.y;
+                }
+                const int key   = kwarp * 8 + 2 * c;
+                const int kpos0 = dense_base + key;
+                const int kpos1 = kpos0 + 1;
+                const float sc0 = kScaleLog2 * skscale[key];
+                const float sc1 = kScaleLog2 * skscale[key + 1];
+                const float qs0 = sqscale[row_base + g];
+                const float qs1 = sqscale[row_base + g + 8];
+                store_vec(ss + (row_base + g) * kSStride + key,
+                          make_float2((kpos0 <= p_lo) ? acc[0] * (sc0 * qs0) : -INFINITY,
+                                      (kpos1 <= p_lo) ? acc[1] * (sc1 * qs0) : -INFINITY));
+                store_vec(ss + (row_base + g + 8) * kSStride + key,
+                          make_float2((kpos0 <= p_hi) ? acc[2] * (sc0 * qs1) : -INFINITY,
+                                      (kpos1 <= p_hi) ? acc[3] * (sc1 * qs1) : -INFINITY));
+            }
+            __syncthreads();
+            unpack_k8v8_codes_256(v_codes, sv, thread);
+            {
+                const float4 a    = load_vec<float4>(ss + srow * kSStride + ssub * 4);
+                const float s4[4] = {a.x, a.y, a.z, a.w};
+                float m_local     = fmaxf(fmaxf(s4[0], s4[1]), fmaxf(s4[2], s4[3]));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 1));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 2));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 4));
+                const float m_new = fmaxf(m_run, m_local);
+                const float alpha = (m_new == -INFINITY) ? 1.0f : exp2_approx(m_run - m_new);
+                float p[4];
+                float sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    p[i] = (s4[i] == -INFINITY) ? 0.0f : exp2_approx(s4[i] - m_new);
+                    sum += p[i];
+                }
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 1);
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 2);
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 4);
+                l_run = l_run * alpha + sum;
+                m_run = m_new;
+                float u = su_chunk[sm_grp];
+                if (u == 0.0f) u = u_run;
+                const float inv_u = 1.0f / u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
+                const float alpha_out = alpha * (u_run * inv_u);
+                u_run                 = u;
+                store_vec(sp + srow * kPStride + ssub * 4,
+                          make_uint2(E::pack(p[0], p[1]), E::pack(p[2], p[3])));
+                if (ssub == 0) salpha[srow] = alpha_out;
+                if (thread == 0) su_cur[0] = u_run;
+                if (thread == 128) su_cur[1] = u_run;
+            }
+            __syncthreads();
+            {
+                const float alpha0 = salpha[row_base + g];
+                const float alpha1 = salpha[row_base + g + 8];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    o[nt][0] *= alpha0; o[nt][1] *= alpha0;
+                    o[nt][2] *= alpha1; o[nt][3] *= alpha1;
+                }
+                unsigned pa[2][4];
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const int offset = (row_base + (lane & 15)) * kPStride + kk * 16 + (lane >> 4) * 8;
+                    ldmatrix_x4(pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], smem_addr(sp + offset));
+                }
+#pragma unroll
+                for (int np = 0; np < 4; ++np) {
+                    const int dim = kwarp * 64 + np * 16 + ((lane >> 4) << 3);
+                    const int k0  = (lane & 7) + (((lane >> 3) & 1) << 3);
+                    unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+                    ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + k0 * kStride + dim));
+                    ldmatrix_x4_t(b4, b5, b6, b7, smem_addr(sv + (k0 + 16) * kStride + dim));
+                    unsigned d0, d1, d2, d3;
+                    mma_f16_f16acc(d0, d1, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
+                    mma_f16_f16acc(d2, d3, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b2, b3);
+                    mma_f16_f16acc(d0, d1, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b4, b5, d0, d1);
+                    mma_f16_f16acc(d2, d3, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b6, b7, d2, d3);
+                    const float2 f0 = E::unpack(d0), f1 = E::unpack(d1);
+                    const float2 f2 = E::unpack(d2), f3 = E::unpack(d3);
+                    o[2 * np][0]     += f0.x; o[2 * np][1]     += f0.y;
+                    o[2 * np][2]     += f1.x; o[2 * np][3]     += f1.y;
+                    o[2 * np + 1][0] += f2.x; o[2 * np + 1][1] += f2.y;
+                    o[2 * np + 1][2] += f3.x; o[2 * np + 1][3] += f3.y;
+                }
+            }
+        }
+    } else {
+        const int r_qi   = thread >> 6;
+        const int r_off  = thread & 63;
+        const int r_jj   = j0 + r_qi;
+        const int r_tok  = t0 + r_qi;
+        const KeyList r_kl = slist[r_qi];
+        const int r_nb_sel = (r_jj < width && !r_kl.dense) ? (r_kl.selected_keys >> 2) : 0;
+        const std::int32_t* r_sel = r_nb_sel > 0
+            ? selected + static_cast<std::int64_t>(r_tok) * qsa::kTopBlocks : nullptr;
+        int refill_base = -QuadSparseSharedLayout::kSelCache;
+
+        for (;;) {
+            if (r_nb_sel > 0) {
+                const int ib = sstate[r_qi] >> 2;
+                if (ib < r_nb_sel &&
+                    ib + (kChunkKeys >> 2) > refill_base + QuadSparseSharedLayout::kSelCache) {
+                    const int new_bs = ib;
+                    refill_base      = new_bs;
+                    if (new_bs + r_off < r_nb_sel) {
+                        ssel[r_qi * QuadSparseSharedLayout::kSelCache + r_off] =
+                            r_sel[new_bs + r_off];
+                    }
+                    if (r_off == 0) sstate[5 + r_qi] = new_bs;
+                }
+            }
+            __syncthreads();
+
+            if (thread == 0) {
+                const KeyList l0 = slist[0], l1 = slist[1], l2 = slist[2], l3 = slist[3];
+                const int nb0 = (!l0.dense) ? (l0.selected_keys >> 2) : 0;
+                const int nb1 = (has_t1 && !l1.dense) ? (l1.selected_keys >> 2) : 0;
+                const int nb2 = (has_t2 && !l2.dense) ? (l2.selected_keys >> 2) : 0;
+                const int nb3 = (has_t3 && !l3.dense) ? (l3.selected_keys >> 2) : 0;
+                const bool all_sparse =
+                    has_t3 && !l0.dense && !l1.dense && !l2.dense && !l3.dense;
+                int i0 = sstate[0], i1 = sstate[1], i2 = sstate[2], i3 = sstate[3];
+                const int b0 = sstate[5], b1 = sstate[6], b2 = sstate[7], b3 = sstate[8];
+                const int* c0 = ssel + 0 * QuadSparseSharedLayout::kSelCache;
+                const int* c1 = ssel + 1 * QuadSparseSharedLayout::kSelCache;
+                const int* c2 = ssel + 2 * QuadSparseSharedLayout::kSelCache;
+                const int* c3 = ssel + 3 * QuadSparseSharedLayout::kSelCache;
+                int n = 0;
+
+                if (all_sparse && ((i0 | i1 | i2 | i3) & 3) == 0) {
+                    int sb0 = i0 >> 2, sb1 = i1 >> 2, sb2 = i2 >> 2, sb3 = i3 >> 2;
+                    while (n < kChunkKeys && sb0 < nb0 && sb1 < nb1 && sb2 < nb2 && sb3 < nb3) {
+                        const int v0 = c0[sb0 - b0];
+                        const int v1 = c1[sb1 - b1];
+                        const int v2 = c2[sb2 - b2];
+                        const int v3 = c3[sb3 - b3];
+                        int bm, mk;
+                        if (v0 == v1 && v0 == v2 && v0 == v3) {
+                            bm = v0; mk = 15;
+                            ++sb0; ++sb1; ++sb2; ++sb3;
+                        } else {
+                            const int m01 = v0 < v1 ? v0 : v1;
+                            const int m23 = v2 < v3 ? v2 : v3;
+                            bm            = m01 < m23 ? m01 : m23;
+                            mk            = 0;
+                            if (v0 == bm) { mk |= 1; ++sb0; }
+                            if (v1 == bm) { mk |= 2; ++sb1; }
+                            if (v2 == bm) { mk |= 4; ++sb2; }
+                            if (v3 == bm) { mk |= 8; ++sb3; }
+                        }
+                        const int pp = bm * qsa::kBlock;
+                        store_vec(spos + n, make_int4(pp, pp + 1, pp + 2, pp + 3));
+                        store_vec(smask + n, make_int4(mk, mk, mk, mk));
+                        n += 4;
+                    }
+                    i0 = sb0 << 2; i1 = sb1 << 2; i2 = sb2 << 2; i3 = sb3 << 2;
+                }
+
+                if (n < kChunkKeys) {
+                    const std::int32_t* sel0 = selected + static_cast<std::int64_t>(t0 + 0) * qsa::kTopBlocks;
+                    const std::int32_t* sel1 = selected + static_cast<std::int64_t>(t0 + 1) * qsa::kTopBlocks;
+                    const std::int32_t* sel2 = selected + static_cast<std::int64_t>(t0 + 2) * qsa::kTopBlocks;
+                    const std::int32_t* sel3 = selected + static_cast<std::int64_t>(t0 + 3) * qsa::kTopBlocks;
+                    auto pos_of = [](const KeyList& kl, const std::int32_t* sel_ptr, int idx,
+                                     int base, const int* cache_arr) -> int {
+                        if (!kl.dense && idx < kl.selected_keys) {
+                            const int bi  = idx >> 2;
+                            const int blk =
+                                (bi >= base && bi < base + QuadSparseSharedLayout::kSelCache)
+                                    ? cache_arr[bi - base]
+                                    : sel_ptr[bi];
+                            return blk * qsa::kBlock + (idx & 3);
+                        }
+                        return kl.position(sel_ptr, idx);
+                    };
+                    while (n < kChunkKeys) {
+                        const int k0  = (i0 < l0.keys) ? pos_of(l0, sel0, i0, b0, c0) : INT_MAX;
+                        const int k1  = (has_t1 && i1 < l1.keys) ? pos_of(l1, sel1, i1, b1, c1) : INT_MAX;
+                        const int k2  = (has_t2 && i2 < l2.keys) ? pos_of(l2, sel2, i2, b2, c2) : INT_MAX;
+                        const int k3  = (has_t3 && i3 < l3.keys) ? pos_of(l3, sel3, i3, b3, c3) : INT_MAX;
+                        const int m01 = k0 < k1 ? k0 : k1;
+                        const int m23 = k2 < k3 ? k2 : k3;
+                        const int km  = m01 < m23 ? m01 : m23;
+                        if (km == INT_MAX) break;
+                        int mk = 0;
+                        if (k0 == km) { mk |= 1; ++i0; }
+                        if (k1 == km) { mk |= 2; ++i1; }
+                        if (k2 == km) { mk |= 4; ++i2; }
+                        if (k3 == km) { mk |= 8; ++i3; }
+                        spos[n]  = km;
+                        smask[n] = mk;
+                        ++n;
+                    }
+                    for (int j = n; j < kChunkKeys; ++j) {
+                        spos[j]  = -1;
+                        smask[j] = 0;
+                    }
+                }
+                sstate[0] = i0; sstate[1] = i1; sstate[2] = i2; sstate[3] = i3;
+                sstate[4] = n;
+            }
+            __syncthreads();
+            if (sstate[4] == 0) break;
+
+            int4 v_codes[kChunkKeys * (kD / 16) / kQuadThreads];
+            load_k8v8_sparse_k_and_prefetch_v_256(cache, kv_head, spos, smask, sk, skscale, svscale,
+                                                  su_chunk, v_codes, thread);
+            {
+                float acc[4] = {};
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    unsigned d0 = 0u, d1 = 0u;
+#pragma unroll
+                    for (int ksub = 0; ksub < kD / 32; ksub += 2) {
+                        const int ks  = half * (kD / 32) + ksub;
+                        const int key = kwarp * 8 + (lane & 7);
+                        const int col = ks * 16 + (lane >> 3) * 8;
+                        unsigned b0, b1, b2, b3;
+                        ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk + key * kStride + col));
+                        unsigned qa0[4], qa1[4];
+                        const int qrow = row_base + (lane & 15);
+                        const int qsub = (lane >> 4) * 8;
+                        ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3],
+                                    smem_addr(sq + qrow * kStride + ks * 16 + qsub));
+                        ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3],
+                                    smem_addr(sq + qrow * kStride + (ks + 1) * 16 + qsub));
+                        if (ksub == 0) {
+                            mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1);
+                        } else {
+                            mma_f16_f16acc(d0, d1, qa0[0], qa0[1], qa0[2], qa0[3], b0, b1, d0, d1);
+                        }
+                        mma_f16_f16acc(d0, d1, qa1[0], qa1[1], qa1[2], qa1[3], b2, b3, d0, d1);
+                    }
+                    const float2 f0 = E::unpack(d0);
+                    const float2 f1 = E::unpack(d1);
+                    acc[0] += f0.x; acc[1] += f0.y;
+                    acc[2] += f1.x; acc[3] += f1.y;
+                }
+                const int key   = kwarp * 8 + 2 * c;
+                const float sc0 = kScaleLog2 * skscale[key];
+                const float sc1 = kScaleLog2 * skscale[key + 1];
+                const float qs0 = sqscale[row_base + g];
+                const float qs1 = sqscale[row_base + g + 8];
+                const int m0    = smask[key];
+                const int m1    = smask[key + 1];
+                const int bit0  = (m_grp == 0) ? 1 : 4;
+                const int bit1  = (m_grp == 0) ? 2 : 8;
+                store_vec(ss + (row_base + g) * kSStride + key,
+                          make_float2((m0 & bit0) ? acc[0] * (sc0 * qs0) : -INFINITY,
+                                      (m1 & bit0) ? acc[1] * (sc1 * qs0) : -INFINITY));
+                store_vec(ss + (row_base + g + 8) * kSStride + key,
+                          make_float2((m0 & bit1) ? acc[2] * (sc0 * qs1) : -INFINITY,
+                                      (m1 & bit1) ? acc[3] * (sc1 * qs1) : -INFINITY));
+            }
+            __syncthreads();
+            unpack_k8v8_codes_256(v_codes, sv, thread);
+            {
+                const float4 a    = load_vec<float4>(ss + srow * kSStride + ssub * 4);
+                const float s4[4] = {a.x, a.y, a.z, a.w};
+                float m_local     = fmaxf(fmaxf(s4[0], s4[1]), fmaxf(s4[2], s4[3]));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 1));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 2));
+                m_local           = fmaxf(m_local, __shfl_xor_sync(kFullWarpMask, m_local, 4));
+                const float m_new = fmaxf(m_run, m_local);
+                const float alpha = (m_new == -INFINITY) ? 1.0f : exp2_approx(m_run - m_new);
+                float p[4];
+                float sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    p[i] = (s4[i] == -INFINITY) ? 0.0f : exp2_approx(s4[i] - m_new);
+                    sum += p[i];
+                }
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 1);
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 2);
+                sum += __shfl_xor_sync(kFullWarpMask, sum, 4);
+                l_run = l_run * alpha + sum;
+                m_run = m_new;
+                float u = su_chunk[sm_grp];
+                if (u == 0.0f) u = u_run;
+                const float inv_u = 1.0f / u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) p[i] *= svscale[ssub * 4 + i] * inv_u;
+                const float alpha_out = alpha * (u_run * inv_u);
+                u_run                 = u;
+                store_vec(sp + srow * kPStride + ssub * 4,
+                          make_uint2(E::pack(p[0], p[1]), E::pack(p[2], p[3])));
+                if (ssub == 0) salpha[srow] = alpha_out;
+                if (thread == 0) su_cur[0] = u_run;
+                if (thread == 128) su_cur[1] = u_run;
+            }
+            __syncthreads();
+            {
+                const float alpha0 = salpha[row_base + g];
+                const float alpha1 = salpha[row_base + g + 8];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    o[nt][0] *= alpha0; o[nt][1] *= alpha0;
+                    o[nt][2] *= alpha1; o[nt][3] *= alpha1;
+                }
+                unsigned pa[2][4];
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const int offset = (row_base + (lane & 15)) * kPStride + kk * 16 + (lane >> 4) * 8;
+                    ldmatrix_x4(pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], smem_addr(sp + offset));
+                }
+#pragma unroll
+                for (int np = 0; np < 4; ++np) {
+                    const int dim = kwarp * 64 + np * 16 + ((lane >> 4) << 3);
+                    const int k0  = (lane & 7) + (((lane >> 3) & 1) << 3);
+                    unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+                    ldmatrix_x4_t(b0, b1, b2, b3, smem_addr(sv + k0 * kStride + dim));
+                    ldmatrix_x4_t(b4, b5, b6, b7, smem_addr(sv + (k0 + 16) * kStride + dim));
+                    unsigned d0, d1, d2, d3;
+                    mma_f16_f16acc(d0, d1, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b0, b1);
+                    mma_f16_f16acc(d2, d3, pa[0][0], pa[0][1], pa[0][2], pa[0][3], b2, b3);
+                    mma_f16_f16acc(d0, d1, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b4, b5, d0, d1);
+                    mma_f16_f16acc(d2, d3, pa[1][0], pa[1][1], pa[1][2], pa[1][3], b6, b7, d2, d3);
+                    const float2 f0 = E::unpack(d0), f1 = E::unpack(d1);
+                    const float2 f2 = E::unpack(d2), f3 = E::unpack(d3);
+                    o[2 * np][0]     += f0.x; o[2 * np][1]     += f0.y;
+                    o[2 * np][2]     += f1.x; o[2 * np][3]     += f1.y;
+                    o[2 * np + 1][0] += f2.x; o[2 * np + 1][1] += f2.y;
+                    o[2 * np + 1][2] += f3.x; o[2 * np + 1][3] += f3.y;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (ssub == 0) sl[srow] = l_run;
+    __syncthreads();
+    float* so           = reinterpret_cast<float*>(sq);
+    const float u_final = su_cur[m_grp];
+    const bool has_lo   = (m_grp == 0) ? true : has_t2;
+    const bool has_hi   = (m_grp == 0) ? has_t1 : has_t3;
+    const float inv0    = has_lo ? (u_final / sl[row_base + g]) : 0.0f;
+    const float inv1    = has_hi ? (u_final / sl[row_base + g + 8]) : 0.0f;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int dim = kwarp * 64 + nt * 8 + 2 * c;
+        if (has_lo) {
+            store_vec(so + (row_base + g) * kOStride + dim,
+                      make_float2(o[nt][0] * inv0, o[nt][1] * inv0));
+        }
+        if (has_hi) {
+            store_vec(so + (row_base + g + 8) * kOStride + dim,
+                      make_float2(o[nt][2] * inv1, o[nt][3] * inv1));
+        }
+    }
+    __syncthreads();
+    for (int row = warp; row < QuadSparseSharedLayout::kQuadRows; row += kQuadWarps) {
+        const int qidx = row >> 3;
+        if (j0 + qidx >= width) continue;
+        const int hrow = row & 7;
+        if (hrow >= qsa::kGroup) continue;
+        float values[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) values[r] = so[row * kOStride + lane + 32 * r];
+        store_output_row<QsaKvFormat::K8V8>(values, t0 + qidx, kv_head * qsa::kGroup + hrow, qkv,
+                                            out, lane, apply_h64);
+    }
+}
+
 std::once_flag g_attention_batched_attributes_once[16];
 
 template <QsaKvFormat Format>
@@ -4280,6 +4813,19 @@ void launch_batched(const QsaSlotView* views, const BatchSeq* seqs, int32_t B, i
     const int32_t rows = B * W;
     if (splits == 1) {
         if constexpr (Format == QsaKvFormat::K8V8 && kHalfGroup) {
+            static const bool use_quad = [] {
+                const char* v = std::getenv("QWENGINE_QSA_BATCH_QUAD");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (use_quad && W >= 4) {
+                const dim3 grid(static_cast<unsigned>(B), static_cast<unsigned>((W + 3) / 4),
+                                qsa::kKvHeads);
+                CUDA_CHECK(pdl_launch(qsa_attention_batched_quad_k8v8_kernel, grid,
+                                      dim3(kQuadThreads), QuadSparseSharedLayout::bytes, stream,
+                                      views, seqs, W, q, qkv, selected, counts, out, apply_h64));
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
             if (W >= 2) {
                 const dim3 grid(static_cast<unsigned>(B), static_cast<unsigned>((W + 1) / 2),
                                 qsa::kKvHeads);
@@ -4341,6 +4887,17 @@ void qsa_attention_batched(QsaKvFormat format, const QsaSlotView* views, const B
         for (const void* kernel : kernels) {
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             SharedLayout::bytes));
+        }
+        if constexpr (kHalfGroup) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(qsa_attention_batched_pair_k8v8_kernel),
+                cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+            CUDA_CHECK(cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(qsa_attention_batched_quad_k8v8_kernel),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, QuadSparseSharedLayout::bytes));
+            CUDA_CHECK(cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(qsa_attention_batched_quad_k8v8_kernel),
+                cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         }
     });
     const int32_t rows   = B * W;

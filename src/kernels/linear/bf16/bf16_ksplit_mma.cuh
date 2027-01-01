@@ -176,9 +176,19 @@ __global__ __launch_bounds__(KWarps * 32) void bf16_tiled_mma_k2048_kernel(
 
     const __nv_bfloat16* p0 = weight + static_cast<std::int64_t>(r0) * K + k0;
     const __nv_bfloat16* p1 = weight + static_cast<std::int64_t>(r1) * K + k0;
+    const bool ok0 = (r0 < n);
+    const bool ok1 = (r1 < n);
+    uint4 wa_nxt   = ok0 ? load_bf16_weight_cg(p0) : make_uint4(0, 0, 0, 0);
+    uint4 wb_nxt   = ok1 ? load_bf16_weight_cg(p1) : make_uint4(0, 0, 0, 0);
 
     pdl_wait();
     const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(tok0) * K;
+    const __nv_bfloat16* xptrs[kTokenMmas];
+#pragma unroll
+    for (int tm = 0; tm < kTokenMmas; ++tm) {
+        const int tok = tm * 8 + g;
+        xptrs[tm] = (tok < local_tokens) ? (xs + static_cast<std::int64_t>(tok) * K + k0) : nullptr;
+    }
 
     float acc[kTokenMmas][4];
 #pragma unroll
@@ -186,20 +196,24 @@ __global__ __launch_bounds__(KWarps * 32) void bf16_tiled_mma_k2048_kernel(
 
 #pragma unroll
     for (int c = 0; c < kChunks; ++c) {
-        const uint4 wa = r0 < n ? load_bf16_weight_cg(p0 + 32 * c) : make_uint4(0, 0, 0, 0);
-        const uint4 wb = r1 < n ? load_bf16_weight_cg(p1 + 32 * c) : make_uint4(0, 0, 0, 0);
+        const uint4 wa = wa_nxt;
+        const uint4 wb = wb_nxt;
+        uint4 xb[kTokenMmas];
+#pragma unroll
+        for (int tm = 0; tm < kTokenMmas; ++tm) {
+            xb[tm] = xptrs[tm] ? load_vec<uint4>(xptrs[tm] + 32 * c) : make_uint4(0, 0, 0, 0);
+        }
+        if (c + 1 < kChunks) {
+            wa_nxt = ok0 ? load_bf16_weight_cg(p0 + 32 * (c + 1)) : make_uint4(0, 0, 0, 0);
+            wb_nxt = ok1 ? load_bf16_weight_cg(p1 + 32 * (c + 1)) : make_uint4(0, 0, 0, 0);
+        }
 #pragma unroll
         for (int tm = 0; tm < kTokenMmas; ++tm) {
             if (tm * 8 >= local_tokens) break;
-            const int tok = tm * 8 + g;
-            uint4 xb      = make_uint4(0, 0, 0, 0);
-            if (tok < local_tokens) {
-                xb = load_vec<uint4>(xs + static_cast<std::int64_t>(tok) * K + k0 + 32 * c);
-            }
             mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], wa.x, wb.x, wa.y, wb.y,
-                     xb.x, xb.y);
+                     xb[tm].x, xb[tm].y);
             mma_bf16(acc[tm][0], acc[tm][1], acc[tm][2], acc[tm][3], wa.z, wb.z, wa.w, wb.w,
-                     xb.z, xb.w);
+                     xb[tm].z, xb[tm].w);
         }
     }
 #pragma unroll

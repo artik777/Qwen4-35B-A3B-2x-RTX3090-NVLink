@@ -250,27 +250,30 @@ StagedParams batched_params(const __nv_bfloat16* conv_out, const float* g, const
     return p;
 }
 
-// grid (32 value heads, B, 8 state tiles) like gdn_staged_kernel; `base` holds the B*W-row
-// tensors and base.width = W.
-template <StagedMode Mode, bool FusedGate>
-__global__ void __launch_bounds__(kWarpSize* gdn::kNumWarps, 8)
+// grid (32 value heads, B, state tiles) like gdn_staged_kernel; `base` holds the B*W-row
+// tensors and base.width = W. NumWarps=8 (kTileDv=32, 4 tiles) halves redundant Q/K/gate loads
+// and L2-norm work on large batches (B >= 8).
+template <StagedMode Mode, bool FusedGate, int NumWarps = gdn::kNumWarps>
+__global__ void __launch_bounds__(kWarpSize * NumWarps,
+                                      NumWarps == 4 ? 8 : (NumWarps == 8 ? 4 : 2))
     gdn_staged_batched_kernel(const __grid_constant__ StagedParams base,
                               const GdnSlotView* __restrict__ views,
                               const BatchSeq* __restrict__ seqs) {
     static_assert(Mode != StagedMode::Fold);
+    constexpr int kTileDv   = NumWarps * gdn::kDvPerWarp;
     const int b             = static_cast<int>(blockIdx.z);
     const int tile          = static_cast<int>(blockIdx.x * gdn::kValueHeadCount + blockIdx.y);
     const std::int64_t row0 = static_cast<std::int64_t>(b) * base.width;
     if (pdl_load_settled(&seqs[b].valid) <= 0) {
-        // Padding entry: zero this CTA's core rows (one value head, one 16-row state tile).
+        // Padding entry: zero this CTA's core rows (one value head, one kTileDv-row state tile).
         pdl_trigger();
         pdl_wait();
         const int thread     = static_cast<int>(threadIdx.y) * kWarpSize + static_cast<int>(threadIdx.x);
         const int value_head = tile % gdn::kValueHeadCount;
-        const int tile_dv    = (tile / gdn::kValueHeadCount) * gdn::kBlockDv;
-        for (int i = thread; i < base.width * gdn::kBlockDv; i += kWarpSize * gdn::kNumWarps) {
-            const int t = i / gdn::kBlockDv;
-            const int d = i - t * gdn::kBlockDv;
+        const int tile_dv    = (tile / gdn::kValueHeadCount) * kTileDv;
+        for (int i = thread; i < base.width * kTileDv; i += kWarpSize * NumWarps) {
+            const int t = i / kTileDv;
+            const int d = i - t * kTileDv;
             base.out[(row0 + t) * gdn_dims::kValueDim +
                      static_cast<std::int64_t>(value_head) * gdn::kStateDim + tile_dv + d] =
                 __float2bfloat16(0.0f);
@@ -295,7 +298,7 @@ __global__ void __launch_bounds__(kWarpSize* gdn::kNumWarps, 8)
     if constexpr (Mode == StagedMode::Decode) {
         gdn::staged_decode_fast<FusedGate>(p, tile, 0);
     } else {
-        gdn::staged_record_fast<FusedGate, false, 8, true>(p, tile, 0);
+        gdn::staged_record_fast<FusedGate, false, 8, true, NumWarps>(p, tile, 0);
     }
 }
 
@@ -332,6 +335,40 @@ __global__ void gdn_pending_clear_batched_kernel(const GdnSlotView* __restrict__
 template <StagedMode Mode>
 void launch_staged_batched(const StagedParams& p, const GdnSlotView* views, const BatchSeq* seqs,
                            std::int32_t B, bool fused, cudaStream_t stream) {
+    if constexpr (Mode == StagedMode::Record) {
+        static const int force_warps = [] {
+            const char* v = std::getenv("QWENGINE_GDN_BATCH_WARPS");
+            return (v && *v) ? std::atoi(v) : 0;
+        }();
+        if (force_warps == 16 && B >= 8) {
+            const dim3 grid(gdn::kStateTiles / 4, gdn::kValueHeadCount, static_cast<unsigned>(B));
+            const dim3 blk(kWarpSize, 16);
+            if (fused) {
+                CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, true, 16>, grid, blk, 0,
+                                      stream, p, views, seqs));
+            } else {
+                CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, false, 16>, grid, blk, 0,
+                                      stream, p, views, seqs));
+            }
+            return;
+        }
+        static const bool use_8w = [] {
+            const char* v = std::getenv("QWENGINE_GDN_BATCH_8W");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (use_8w && B >= 8) {
+            const dim3 grid(gdn::kStateTiles / 2, gdn::kValueHeadCount, static_cast<unsigned>(B));
+            const dim3 blk(kWarpSize, 8);
+            if (fused) {
+                CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, true, 8>, grid, blk, 0,
+                                      stream, p, views, seqs));
+            } else {
+                CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, false, 8>, grid, blk, 0,
+                                      stream, p, views, seqs));
+            }
+            return;
+        }
+    }
     const dim3 grid(gdn::kStateTiles, gdn::kValueHeadCount, static_cast<unsigned>(B));
     if (fused) {
         CUDA_CHECK(pdl_launch(gdn_staged_batched_kernel<Mode, true>, grid, kBlock, 0, stream, p,

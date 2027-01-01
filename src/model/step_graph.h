@@ -23,6 +23,7 @@ struct StepResult {
   int32_t licensed[kStepMaxTokens] = {};
   int32_t count = 0;     // licensed tokens (accepted + 1)
   int32_t accepted = 0;  // accepted drafts
+  int32_t verified_width = 1;  // actual rows, including any tree branches
   int32_t mtp_drafts[kStepMaxTokens] = {};
   int32_t mtp_count = 0;  // valid drafts; zero when drafting would exceed the context
   float mtp_conf[kStepMaxTokens] = {};           // q of each draft (DFlash), else 0

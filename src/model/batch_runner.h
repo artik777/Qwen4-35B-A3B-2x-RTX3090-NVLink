@@ -60,6 +60,7 @@ struct BatchVerifyEntry {
 
 struct BatchVerifyResult {
   StepResult results[kBatchMaxRows];  // per entry, as StepRunner::step returns them
+  int32_t physical_batch = 0;          // including graph padding, not live requests
   int32_t B         = 0;
   int32_t W         = 0;
   double seconds    = 0;              // launch -> outputs available
@@ -181,7 +182,7 @@ class BatchRunner {
   BatchVerifyOutDev* vout_dev_             = nullptr;
   BatchVerifyScratch* vscratch_            = nullptr;
   kernels::SamplingConfig* cfg_local_      = nullptr;  // [8] per-entry config copies
-  kernels::DraftDistribution* dists_local_ = nullptr;  // [8][7] drafter output
+  kernels::DraftDistribution* dists_local_ = nullptr;  // [kBatchMaxRows][kDflashDraftSlots]
   int32_t* supp_dev_                       = nullptr;  // [8][4 + 512] {count, ids}
   BatchVerifyInDev* vin_host_              = nullptr;
   BatchVerifyOutDev* vout_host_            = nullptr;

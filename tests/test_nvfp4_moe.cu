@@ -290,6 +290,73 @@ void test_nvfp4_moe_decode_and_prefill() {
         }
     };
 
+    // Wave C: expose unwritten pair rows even when the last token is not among them.
+    // T > 64 reaches the batch override; at most 24 experts are used here.
+    // No dispatch is made on a route plan that could exceed the table capacity.
+    {
+        constexpr int T = 65;
+        constexpr int pairs = T * kTopK;
+        std::vector<__nv_bfloat16> x(T * kH, __float2bfloat16(0.03125f));
+        std::vector<float> logits(T * kRld);
+        std::vector<std::uint16_t> down(pairs * kH);
+        d_x.copy_from_host(x.data(), x.size() * sizeof(x[0]));
+        int failures = 0;
+        for (int hot : {32, 33, 63, 64, 65}) {
+            std::fill(logits.begin(), logits.end(), -50.0f);
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < kTopK; ++j) {
+                    // Only expert 0 can exceed 32 assignments (others get at most 23).
+                    const int e = j == 0 && t < hot ? 0 : 1 + (8*t+j) % 23;
+                    logits[t * kRld + e] = 8.0f - float(j);
+                }
+            }
+            d_router.copy_from_host(logits.data(), logits.size() * sizeof(float));
+            CUDA_CHECK(cudaMemset(pre_ws.down, 0xff, down.size() * sizeof(down[0])));
+            moe_prefill_experts(static_cast<const __nv_bfloat16*>(d_x.p),
+                static_cast<const float*>(d_router.p), kRld, T, exp, pre_ws, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(down.data(), pre_ws.down, down.size() * sizeof(down[0]),
+                                  cudaMemcpyDeviceToHost));
+            int count0 = 0;
+            CUDA_CHECK(cudaMemcpy(&count0, pre_ws.counts, sizeof(count0), cudaMemcpyDeviceToHost));
+            require(count0 == hot, "WaveC hot expert routing mismatch");
+            int bad = 0;
+            for (int pair = 0; pair < pairs; ++pair) {
+                const auto begin = down.begin() + pair * kH;
+                bad += std::any_of(begin, begin + kH, [](std::uint16_t v) {
+                    return (v & 0x7f80u) == 0x7f80u; // BF16 Inf/NaN, incl. unwritten 0xffff
+                });
+            }
+            std::cout << "WaveC T=65 hot=" << hot << " nonfinite_pair_rows=" << bad << "\n";
+            failures += (bad != 0);
+        }
+        require(!failures, "WaveC MoE: incomplete or nonfinite expert outputs");
+        // Observe the actual tile size at T=192 (the default differs from T=65).
+        // Concentrate the probe on 8 experts: <=192 tiles even for TM=8.
+        constexpr int probe = 192;
+        x.assign(probe * kH, __float2bfloat16(0.03125f));
+        logits.assign(probe * kRld, -50.0f);
+        for (int t = 0; t < probe; ++t) {
+            for (int j = 0; j < kTopK; ++j) logits[t * kRld + j] = 8.0f - float(j);
+        }
+        d_x.copy_from_host(x.data(), x.size() * sizeof(x[0]));
+        d_router.copy_from_host(logits.data(), logits.size() * sizeof(float));
+        moe_prefill_experts(static_cast<const __nv_bfloat16*>(d_x.p),
+            static_cast<const float*>(d_router.p), kRld, probe, exp, pre_ws, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        int4 first{};
+        CUDA_CHECK(cudaMemcpy(&first, pre_ws.tiles, sizeof(first), cudaMemcpyDeviceToHost));
+        require(first.x == 0 && first.z > 0, "WaveC missing expert-0 tile");
+        const int tr = first.z;
+        // T=192 witness: 80 experts get 17 hits each, 176 get one each.
+        // Do NOT pass this route to an undersized workspace. Check the carved span.
+        const int needed = 80 * ((17 + tr - 1) / tr) + 176;
+        const auto capacity = (reinterpret_cast<std::uintptr_t>(pre_ws.pair_token) -
+                               reinterpret_cast<std::uintptr_t>(pre_ws.tiles)) / sizeof(int4);
+        std::cout << "WaveC TM=" << tr << " T192 needs=" << needed << " available=" << capacity << "\n";
+        require(capacity >= std::size_t(needed), "WaveC small MoE workspace tile table");
+    }
+
     run_case(1, true);
     run_case(3, true);
     run_case(4, true);

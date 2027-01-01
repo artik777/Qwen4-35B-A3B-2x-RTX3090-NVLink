@@ -70,7 +70,7 @@ struct QsaKvCache {
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
 
-// Bytes per token per layer (both KV heads): K8V4 804, K8V8 1032, BF16 2048.
+// Bytes per token per layer on one rank. Per KV head: K8V4 402, K8V8 516, K4V4 288, BF16 1024.
 size_t qsa_kv_bytes_per_token(QsaKvFormat format);
 // Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
 size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);

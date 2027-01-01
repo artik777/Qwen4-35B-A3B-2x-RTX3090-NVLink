@@ -85,7 +85,7 @@ void test_reasoning_effort_and_cli() {
         require(serve::parse_engine_flag("--slots", [&](const char*) { return four; }, s_opts),
                 "parse --slots 4");
         require(s_opts.sequence_slots == 4, "--slots sets sequence_slots = 4");
-        for (const char* bad : {"0", "17"}) {
+        for (const char* bad : {"0", "33"}) {
             bool threw = false;
             try {
                 EngineOptions bad_s;
@@ -229,8 +229,8 @@ void test_chat_thinking_budget() {
 }
 
 void test_speculation_controller() {
-    static_assert(engine::SpeculationController::kMaxWidth >= 8);
-    static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
+    static_assert(engine::SpeculationController::kMaxWidth >= 16);
+    static_assert(engine::SpeculationController::kMaxLookupDrafts == 15);
     engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
     ctrl.record_step(1, 0.0040, 0.0);
     ctrl.record_step(4, 0.0045, 0.0);

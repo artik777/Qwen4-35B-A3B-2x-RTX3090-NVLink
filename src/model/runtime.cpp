@@ -470,7 +470,8 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 (!has_dflash || tp2_worker_->has_dflash())) {
                 std::size_t free_cp = 0, total_cp = 0;
                 CUDA_CHECK(cudaMemGetInfo(&free_cp, &total_cp));
-                const std::size_t need_cp = cp_explicit ? (1350ull << 20) : (3072ull << 20);
+                // Auto-CP2 needs enough VRAM for peer dense mirror + resident peer experts + 32-slot KV headroom.
+                const std::size_t need_cp = cp_explicit ? (1350ull << 20) : (3584ull << 20);
                 if (free_cp >= need_cp) {
                     int least_p = 0, greatest_p = 0;
                     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p));

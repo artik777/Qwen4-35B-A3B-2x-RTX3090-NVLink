@@ -429,9 +429,11 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
 // Verify record path: prefetches the 60 MB recurrent state tile BEFORE pdl_wait() (overlapping
 // gdn_conv_record + gdn_gating), stages all tokens via cp_async into smem (avoiding L1 thrash on
 // coherent strided views), and uses #pragma unroll 1 to keep register pressure low for PDL overlap.
-template <bool FusedGate, bool Tree = false, int MaxTokens = kBankStride, bool IdentityColMap = false>
+template <bool FusedGate, bool Tree = false, int MaxTokens = kBankStride, bool IdentityColMap = false,
+          int NumWarps = kNumWarps>
 __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int tile, int b) {
-    constexpr int kThreads        = kWarpSize * kNumWarps;
+    constexpr int kTileDv         = NumWarps * kDvPerWarp;
+    constexpr int kThreads        = kWarpSize * NumWarps;
     constexpr int kPacksPerColumn = kStateDim / 8;
 
     const int lane                 = static_cast<int>(threadIdx.x);
@@ -440,7 +442,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     const std::uint32_t value_head = static_cast<std::uint32_t>(tile % kValueHeadCount);
     const std::int32_t state_tile  = tile / kValueHeadCount;
     const std::uint32_t qk_head    = value_head / kGroup;
-    const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kBlockDv);
+    const std::uint32_t tile_dv    = static_cast<std::uint32_t>(state_tile * kTileDv);
     const std::uint32_t dv_base    = tile_dv + static_cast<std::uint32_t>(warp * kDvPerWarp);
     const std::uint32_t dqk_base   = static_cast<std::uint32_t>(lane * kQkPerLane);
     const std::int64_t head_offset =
@@ -448,12 +450,12 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
 
     __shared__ __align__(16) __nv_bfloat16 key_raw[MaxTokens][kStateDim];
     __shared__ __align__(16) __nv_bfloat16 query_raw[MaxTokens][kStateDim];
-    __shared__ __align__(16) __nv_bfloat16 value_raw[MaxTokens][kBlockDv];
+    __shared__ __align__(16) __nv_bfloat16 value_raw[MaxTokens][kTileDv];
     __shared__ float key_scale[MaxTokens];
     __shared__ float query_scale[MaxTokens];
     __shared__ float decay[MaxTokens];
     __shared__ __align__(8) uint2 gate_raw[MaxTokens];
-    __shared__ __align__(16) float s_ckpt[Tree ? 3 : 1][Tree ? kBlockDv : 1][Tree ? kStateDim : 1];
+    __shared__ __align__(16) float s_ckpt[Tree ? 3 : 1][Tree ? kTileDv : 1][Tree ? kStateDim : 1];
     __shared__ std::int8_t s_par[Tree ? MaxTokens : 1];
     __shared__ std::int8_t s_dep[Tree ? MaxTokens : 1];
 
@@ -495,9 +497,9 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
                          rkey_base + static_cast<std::int64_t>(src_t) * gdn_dims::kKeyDim +
                              pack * 8);
         }
-        for (int task = thread; task < pf.commit * (kBlockDv / 8); task += kThreads) {
-            const int token = task / (kBlockDv / 8);
-            const int pack  = task - token * (kBlockDv / 8);
+        for (int task = thread; task < pf.commit * (kTileDv / 8); task += kThreads) {
+            const int token = task / (kTileDv / 8);
+            const int pack  = task - token * (kTileDv / 8);
             const int src_t = IdentityColMap ? token : gdn_pending_col(pf, token);
             cp_async<16>(&value_raw[token][pack * 8],
                          rval_base + static_cast<std::int64_t>(src_t) * gdn_dims::kValueDim +
@@ -527,7 +529,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
         cp_wait<0>();
         __syncthreads();
-        for (int token = warp; token < pf.commit; token += kNumWarps) {
+        for (int token = warp; token < pf.commit; token += NumWarps) {
             const RawQkLane key = load_raw_qk_lane(key_raw[token], dqk_base);
             const float ks      = head_l2_scale(lane_sumsq(key.value), lane);
             if (lane == 0) {
@@ -561,7 +563,6 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
                 }
             }
         }
-        store_state_tile_cs(state, state_ptr, dv_base, dqk_base);
         write_bank = pf.bank ^ 1;
         __syncthreads();
     } else {
@@ -584,9 +585,9 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
             cp_async<16>(&query_raw[token][pack * 8], query_base + token * p.qkv_ld + pack * 8);
         }
     }
-    for (int task = thread; task < valid * (kBlockDv / 8); task += kThreads) {
-        const int token = task / (kBlockDv / 8);
-        const int pack  = task - token * (kBlockDv / 8);
+    for (int task = thread; task < valid * (kTileDv / 8); task += kThreads) {
+        const int token = task / (kTileDv / 8);
+        const int pack  = task - token * (kTileDv / 8);
         cp_async<16>(&value_raw[token][pack * 8],
                      value_base + token * p.qkv_ld + tile_dv + pack * 8);
     }
@@ -600,6 +601,10 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         }
     }
     cp_commit();
+    // Overlap pending-fold FP16 state store + in-register FP16 sync behind async key/value/gate DMA.
+    if (pf.commit > 0) {
+        store_state_tile_cs(state, state_ptr, dv_base, dqk_base);
+    }
     if constexpr (FusedGate) {
         const float* const ab_ptr = pdl_coherent(p.ab) + b_tok_off * gdn_dims::kAbLd;
         if (thread < valid) {
@@ -613,7 +618,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     cp_wait<0>();
     __syncthreads();
 
-    for (int token = warp; token < valid; token += kNumWarps) {
+    for (int token = warp; token < valid; token += NumWarps) {
         const RawQkLane key   = load_raw_qk_lane(key_raw[token], dqk_base);
         const float ks        = head_l2_scale(lane_sumsq(key.value), lane);
         const RawQkLane query = load_raw_qk_lane(query_raw[token], dqk_base);
@@ -637,9 +642,9 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
             store_u4_cs(destination + pack * 8, load_vec<uint4>(&key_raw[token][pack * 8]));
         }
     }
-    for (int task = thread; task < valid * (kBlockDv / 8); task += kThreads) {
-        const int token = task / (kBlockDv / 8);
-        const int pack  = task - token * (kBlockDv / 8);
+    for (int task = thread; task < valid * (kTileDv / 8); task += kThreads) {
+        const int token = task / (kTileDv / 8);
+        const int pack  = task - token * (kTileDv / 8);
         __nv_bfloat16* destination =
             p.value_record +
             record_column(src_slot, p.layer, write_bank, token) * gdn_dims::kValueDim +

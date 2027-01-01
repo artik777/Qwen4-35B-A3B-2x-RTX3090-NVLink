@@ -29,6 +29,16 @@ target_link_libraries(test_text_and_spec PRIVATE
   qwengine_serve_protocol)
 add_test(NAME text_and_spec COMMAND test_text_and_spec)
 
+add_executable(test_verify_policy test_verify_policy.cpp)
+qwengine_internal_includes(test_verify_policy)
+target_link_libraries(test_verify_policy PRIVATE qwengine_speculation)
+add_test(NAME verify_policy COMMAND test_verify_policy)
+add_test(NAME verify_policy_greedy COMMAND test_verify_policy 2 2)
+set_tests_properties(verify_policy PROPERTIES ENVIRONMENT
+  "QWENGINE_BATCH_SPEC_CONF=0;QWENGINE_SPEC_CONF=;QWENGINE_GREEDY_TAU=0.18")
+set_tests_properties(verify_policy_greedy PROPERTIES ENVIRONMENT
+  "QWENGINE_BATCH_SPEC_CONF=0;QWENGINE_SPEC_CONF=;QWENGINE_GREEDY_TAU=0.25")
+
 add_executable(test_tool_call_recovery test_tool_call_recovery.cpp)
 qwengine_internal_includes(test_tool_call_recovery)
 target_link_libraries(test_tool_call_recovery PRIVATE
@@ -108,6 +118,7 @@ target_link_libraries(test_batching PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME batching COMMAND test_batching)
+add_test(NAME draft_stride COMMAND test_batching --wave-c-only)
 
 add_executable(test_nvlink_tp2 test_nvlink_tp2.cu)
 qwengine_cuda_target(test_nvlink_tp2)
@@ -117,6 +128,7 @@ target_link_libraries(test_nvlink_tp2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME nvlink_tp2 COMMAND test_nvlink_tp2)
+set_tests_properties(nvlink_tp2 PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
 add_executable(test_head4r test_head4r.cu)
 qwengine_cuda_target(test_head4r)

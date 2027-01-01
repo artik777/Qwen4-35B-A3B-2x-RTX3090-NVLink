@@ -99,7 +99,7 @@ double SpeculationController::expected_value(SpecSource source, int k, double lo
 // output toward drafts the proposal favours; this rule depends only on what is fixed
 // before d_j is drawn, so the output distribution remains exact.
 int SpeculationController::trim_dflash_width_rule(int kd, std::span<const float> mtp_conf,
-                                                  std::span<const float> mtp_conf_expected) {
+                                                  std::span<const float> mtp_conf_expected, bool greedy) {
   struct ConfRule {
     double tau = 0.35;
     int kmin   = 2;
@@ -113,15 +113,17 @@ int SpeculationController::trim_dflash_width_rule(int kd, std::span<const float>
     const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
     return ConfRule{tau, std::max(1, kmin), true};
   }();
-  if (conf_rule.tau > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
-    // Greedy DFlash2 emits exact softmax top-1 probability in both conf and conf_expected
-    // (whereas sampled mode emits q(d) and sum_x q(x)^2). Use calibrated 0.25 default for greedy
-    // while keeping 0.35 untouched for sampled mode unless QWENGINE_SPEC_CONF overrides both.
-    bool greedy_conf = !conf_rule.from_env && kd > 0;
-    for (int j = 0; greedy_conf && j < kd; ++j) {
-      if (mtp_conf[size_t(j)] != mtp_conf_expected[size_t(j)]) greedy_conf = false;
-    }
-    const double tau = greedy_conf ? 0.18 : conf_rule.tau;
+  // Equality of q(d) and sum(q^2) is not a sampling-mode flag. In particular
+  // never infer the mode from tokens that have not yet been offered.
+  static const double greedy_tau = [] {
+    const char* v = std::getenv("QWENGINE_GREEDY_TAU");
+    if (!v || !*v) return 0.18;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    return end != v && *end == '\0' && x >= 0.0 && x <= 1.0 ? x : 0.18;
+  }();
+  const double tau = greedy && !conf_rule.from_env ? greedy_tau : conf_rule.tau;
+  if (tau > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
     double run = 1.0;
     int k = 0;
     while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= tau) {
@@ -146,7 +148,7 @@ bool SpeculationController::reprobe_due(bool dflash_mode, int kmtp, SpecSource c
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
                                            float lookup_token_prob, int lookup_window,
                                            std::span<const float> mtp_conf,
-                                           std::span<const float> mtp_conf_expected) {
+                                           std::span<const float> mtp_conf_expected, bool greedy) {
   const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
                        mode_ == SpeculationMode::DFlash;
   const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
@@ -158,7 +160,7 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   };
 
   const auto trim_dflash_width = [&](int kd) {
-    return trim_dflash_width_rule(kd, mtp_conf, mtp_conf_expected);
+    return trim_dflash_width_rule(kd, mtp_conf, mtp_conf_expected, greedy);
   };
 
   if (mode_ == SpeculationMode::DFlash) {
@@ -173,11 +175,12 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   const bool dflash_mode = max_mtp_ > kMaxMtpDrafts;
   // Walk widths in increasing order; a candidate must beat the best by a relative margin, so
   // ties keep the smaller T (and MTP over lookup at equal T).
-  // For DFlash2 (block=7), arbitrate Mtp vs Lookup vs None using the untrimmed full width kmtp
-  // (independent of the realized draft draws d_0..d_{K-1}, preserving exact output distribution),
-  // then apply the causal confidence trim only after DFlash2 wins.
+  // For DFlash2, arbitrate Mtp vs Lookup vs None using ONLY the historical EMA across k=1..kmtp
+  // (strictly independent of realized draft draws d_0..d_{K-1}, preserving exact output
+  // distribution, while preventing block=16 or low-acceptance prose from falsely parking at T=1
+  // when a shorter k beats plain decode). Once Mtp wins, apply the causal confidence trim from kmtp.
   for (int k = 1; k <= std::max(kmtp, klook); ++k) {
-    if (k <= kmtp && (!dflash_mode || k == kmtp)) {
+    if (k <= kmtp) {
       const double v = value(SpecSource::Mtp, k);
       if (v > best.value * (1.0 + 1e-9)) best = {SpecSource::Mtp, k, v};
     }
@@ -187,7 +190,7 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
     }
   }
   if (dflash_mode && best.source == SpecSource::Mtp) {
-    best.k = trim_dflash_width(best.k);
+    best.k = trim_dflash_width(kmtp);
     best.value = value(SpecSource::Mtp, best.k);
   }
   if (reprobe_due(dflash_mode, kmtp, best.source))
@@ -228,7 +231,7 @@ SpecDecision SpeculationController::decide_batched(int kcap, int mtp_drafts_avai
                                                    int lookup_drafts_available,
                                                    float lookup_token_prob,
                                                    std::span<const float> mtp_conf,
-                                                   std::span<const float> mtp_conf_expected) {
+                                                   std::span<const float> mtp_conf_expected, bool greedy) {
   kcap = std::max(0, kcap);
   const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
                        mode_ == SpeculationMode::DFlash;
@@ -265,7 +268,7 @@ SpecDecision SpeculationController::decide_batched(int kcap, int mtp_drafts_avai
     return e != nullptr && std::atoi(e) != 0;
   }();
   if (batch_trim && (dflash_mode || mode_ == SpeculationMode::DFlash) && best.source == SpecSource::Mtp) {
-    best.k = trim_dflash_width_rule(best.k, mtp_conf, mtp_conf_expected);
+    best.k = trim_dflash_width_rule(best.k, mtp_conf, mtp_conf_expected, greedy);
     if (best.k == 0) best = {SpecSource::None, 0, 1.0 / step_latency(1)};
     else best.value = value(SpecSource::Mtp, best.k);
   }

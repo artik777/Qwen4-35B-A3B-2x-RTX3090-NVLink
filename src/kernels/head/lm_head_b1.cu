@@ -46,11 +46,11 @@ __device__ __forceinline__ void mma_b1_xor_popc(int (&d)[4], uint4 a, uint2 b) {
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
 
-// Fast parallel column mean over [N][K] (256 CTAs: 32 row chunks x 8 col blocks -> ~1.5 ms).
+// Deterministic parallel column mean over [N][K] (32 row blocks -> fixed-order reduction, zero atomicAdd jitter).
 __global__ void compute_fp8_col_mean_partial_kernel(const std::uint8_t* __restrict__ fp8_codes,
                                                     const __nv_bfloat16* __restrict__ fp8_scales,
                                                     std::int32_t n, std::int32_t k,
-                                                    float* __restrict__ mu_accum) {
+                                                    float* __restrict__ partials) {
     const int col    = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int r_blk  = static_cast<int>(blockIdx.y);
     const int n_rblk = static_cast<int>(gridDim.y);
@@ -62,7 +62,17 @@ __global__ void compute_fp8_col_mean_partial_kernel(const std::uint8_t* __restri
         const float sc = __bfloat162float(__ldg(fp8_scales + r));
         sum += e4m3_to_float(__ldg(fp8_codes + static_cast<std::int64_t>(r) * k + col)) * sc;
     }
-    atomicAdd(mu_accum + col, sum / static_cast<float>(n));
+    partials[static_cast<std::size_t>(r_blk) * k + col] = sum;
+}
+
+__global__ void compute_fp8_col_mean_reduce_kernel(const float* __restrict__ partials,
+                                                   std::int32_t n_rblk, std::int32_t n,
+                                                   std::int32_t k, float* __restrict__ mu) {
+    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (col >= k) return;
+    double sum = 0.0;
+    for (int b = 0; b < n_rblk; ++b) sum += static_cast<double>(partials[static_cast<std::size_t>(b) * k + col]);
+    mu[col] = static_cast<float>(sum / static_cast<double>(n));
 }
 
 __global__ void __launch_bounds__(256, 2)
@@ -80,6 +90,7 @@ quantize_fp8_to_b1_mma_kernel(const std::uint8_t* __restrict__ fp8_codes,
 
     __shared__ float s_w[2048];
     __shared__ float s_red[8];
+    __shared__ float first_scale;
     __shared__ std::uint32_t s_p0[8][16][8];
     __shared__ std::uint32_t s_p1[8][16][8];
 
@@ -102,10 +113,11 @@ quantize_fp8_to_b1_mma_kernel(const std::uint8_t* __restrict__ fp8_codes,
         if (warp == 0) {
             float s = (lane < 8) ? s_red[lane] : 0.0f;
             s = warp_sum_f(s);
-            if (lane == 0) s_red[0] = s / 2048.0f;
+            if (lane == 0) first_scale = s / 2048.0f;
         }
         __syncthreads();
-        const float a0 = s_red[0];
+        // Warp 0 can start the residual reduction before other warps read a0.
+        const float a0 = first_scale;
 
         float abs_sum1 = 0.0f;
 #pragma unroll
@@ -165,6 +177,7 @@ lm_head_b1_xpack2_kernel(const __nv_bfloat16* __restrict__ x, std::int32_t T,
 
     __shared__ float s_x[2048];
     __shared__ float s_red[8];
+    __shared__ float first_scale;
     __shared__ std::uint32_t s_u[2][8][8];  // [plane 0..1][kb 0..7][word 0..7]
 
     const __nv_bfloat16* xp = x + static_cast<std::int64_t>(tok) * 2048;
@@ -184,12 +197,12 @@ lm_head_b1_xpack2_kernel(const __nv_bfloat16* __restrict__ x, std::int32_t T,
         s = warp_sum_f(s);
         if (lane == 0) {
             const float g0 = s / 2048.0f;
-            s_red[0] = g0;
+            first_scale = g0;
             x_scales[nt * 8 + tp * 2 + 0] = g0;
         }
     }
     __syncthreads();
-    const float gamma0 = s_red[0];
+    const float gamma0 = first_scale;
 
     float abs_sum1 = 0.0f;
 #pragma unroll
@@ -409,7 +422,7 @@ lm_head_b1_rescore_argmax_kernel(const std::uint8_t* __restrict__ fp8_codes,
     __shared__ __nv_bfloat16 sx[2048];
     __shared__ float sv[1024];
     __shared__ std::int32_t si[1024];
-    __shared__ float ex_v[32];
+    __shared__ float ex_v[64];
 
     const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * k);
     reinterpret_cast<uint4*>(sx)[tid] = __ldg(xp + tid);
@@ -450,7 +463,10 @@ lm_head_b1_rescore_argmax_kernel(const std::uint8_t* __restrict__ fp8_codes,
         }
     }
 
-    for (int c = warp; c < 32; c += 8) {
+    // Adaptive exact FP8 rescore depth: high-margin tokens need only top-16 (2 rows/warp),
+    // while close/ambiguous tokens rescore full top-64 (8 rows/warp).
+    const int rescore_n = ((sv[0] - sv[1]) >= 2.5f && (sv[0] - sv[15]) >= 6.0f) ? 16 : 64;
+    for (int c = warp; c < rescore_n; c += 8) {
         const std::int32_t row = si[c];
         float logit = -INFINITY;
         if (row >= 0 && row < INT_MAX) {
@@ -486,11 +502,17 @@ lm_head_b1_rescore_argmax_kernel(const std::uint8_t* __restrict__ fp8_codes,
         }
         if (lane == 0) ex_v[c] = logit;
     }
+    if (rescore_n < 64) {
+        for (int c = tid + rescore_n; c < 64; c += 256) ex_v[c] = -INFINITY;
+    }
     __syncthreads();
 
     if (warp == 0) {
         float bv        = ex_v[lane];
         std::int32_t bi = si[lane];
+        const float bv2        = ex_v[lane + 32];
+        const std::int32_t bi2 = si[lane + 32];
+        if (cand_better(bv2, bi2, bv, bi)) { bv = bv2; bi = bi2; }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov        = __shfl_down_sync(0xffffffffu, bv, o);
@@ -527,16 +549,22 @@ void quantize_fp8_to_lm_head_b1(const std::uint8_t* fp8_codes,
     if (n <= 0 || (n & 15) != 0 || k != 2048) {
         throw std::invalid_argument("quantize_fp8_to_lm_head_b1: n%16 and k==2048 required");
     }
+    constexpr int kRBlocks = 32;
     float* d_mu = nullptr;
+    float* d_partials = nullptr;
     CUDA_CHECK(cudaMalloc(&d_mu, static_cast<std::size_t>(k) * sizeof(float)));
-    CUDA_CHECK(cudaMemsetAsync(d_mu, 0, static_cast<std::size_t>(k) * sizeof(float), stream));
-    compute_fp8_col_mean_partial_kernel<<<dim3(k / 256, 32), 256, 0, stream>>>(
-        fp8_codes, fp8_scales, n, k, d_mu);
+    CUDA_CHECK(cudaMalloc(&d_partials, static_cast<std::size_t>(kRBlocks) * k * sizeof(float)));
+    compute_fp8_col_mean_partial_kernel<<<dim3(k / 256, kRBlocks), 256, 0, stream>>>(
+        fp8_codes, fp8_scales, n, k, d_partials);
+    CUDA_CHECK(cudaGetLastError());
+    compute_fp8_col_mean_reduce_kernel<<<k / 256, 256, 0, stream>>>(
+        d_partials, kRBlocks, n, k, d_mu);
     CUDA_CHECK(cudaGetLastError());
     quantize_fp8_to_b1_mma_kernel<<<n / 16, 256, 0, stream>>>(
         fp8_codes, fp8_scales, d_mu, n, k, planes_out, scales_out);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(d_partials));
     CUDA_CHECK(cudaFree(d_mu));
 }
 

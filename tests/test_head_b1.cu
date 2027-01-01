@@ -3,6 +3,8 @@
 #include "core/device.h"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -48,8 +50,8 @@ __global__ void ref_fp8_argmax(const uint8_t* codes, const __nv_bfloat16* scales
     }
 }
 
-int main() {
-    constexpr int N = 124160, K = 2048, MAXT = 64;
+int main(int argc, char** argv) {
+    constexpr int N = 124160, K = 2048, MAXT = 128;
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 0.017f);
     std::vector<uint8_t> h_codes((size_t)N * K);
@@ -110,6 +112,43 @@ int main() {
     float qms = 0; cudaEventElapsedTime(&qms, e0, e1);
     printf("B1 quantize [124160x2048] (%.2f MiB vs Q4 %.2f MiB): %.2f ms\n",
            lm_head_b1_bytes(N,K)/(1024.0*1024.0), lm_head_q4_bytes(N,K)/(1024.0*1024.0), qms);
+
+    // Wave C strict contract witness. Use production N, K and the real full FP8 reference.
+    // Adjacent +/- pairs make every column mean zero. All four rows share one warp.
+    if (argc == 2 && std::strcmp(argv[1], "--strict-b1") == 0) {
+        std::fill(h_codes.begin(), h_codes.end(), uint8_t(0));
+        std::fill(h_scales.begin(), h_scales.end(), __float2bfloat16(1.0f));
+        std::fill(h_x.begin(), h_x.end(), __float2bfloat16(1.0f));
+        for (int c = 0; c < K; ++c) {
+            h_codes[c] = c < 256 ? 0x50 : 0x28; // 8, 0.25 (E4M3)
+            h_codes[K+c] = h_codes[c] ^ 0x80;
+            h_codes[2*K+c] = 0x30;              // 0.5
+            h_codes[3*K+c] = 0xb0;              // -0.5
+        }
+        CUDA_CHECK(cudaMemcpy(d_codes, h_codes.data(), h_codes.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_scales, h_scales.data(), N * sizeof(h_scales[0]), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(h_x[0]), cudaMemcpyHostToDevice));
+        quantize_fp8_to_lm_head_b1(d_codes, d_scales, N, K, (uint4*)b1.planes, (__half2*)b1.scales, 0);
+        ref_fp8_argmax<<<1, 256, 256*8>>>(d_codes, d_scales, d_x, N, K, 1, d_ref);
+        CUDA_CHECK(cudaGetLastError());
+        uint64_t ref = 0;
+        CUDA_CHECK(cudaMemcpy(&ref, d_ref, sizeof(ref), cudaMemcpyDeviceToHost));
+        if (uint32_t(ref) != 0xffffffffu) { std::fprintf(stderr, "invalid FP8 witness\n"); return 2; }
+        int mismatches = 0;
+        for (int T : {1, 8, 16, 31, 32, 33, 63, 64, 65, 96, 127, 128}) {
+            CUDA_CHECK(cudaMemset(d_b1k, 0, T * sizeof(uint64_t)));
+            lm_head_b1_screen_rescore_argmax(b1, d_codes, d_scales, d_x, T,
+                d_xpack, d_cv, d_ci, d_b1k, 0);
+            std::vector<uint64_t> got(T);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_b1k, T * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            int bad = 0;
+            for (auto key : got) bad += uint32_t(key) != uint32_t(ref);
+            std::printf("WaveC strict B1 T=%d ref_id=0 first_id=%u mismatches=%d\n",
+                        T, unsigned(0xffffffffu - uint32_t(got[0])), bad);
+            mismatches += bad;
+        }
+        return mismatches != 0;
+    }
 
     ref_fp8_argmax<<<MAXT, 256, 256*8>>>(d_codes, d_scales, d_x, N, K, MAXT, d_ref);
     cudaDeviceSynchronize();

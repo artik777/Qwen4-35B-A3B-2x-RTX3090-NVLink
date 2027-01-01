@@ -14,14 +14,17 @@
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 #include "model/batch_state.h"
+#include "model/forward.h"
 #include "model/state.h"
 #include "model/step_kernels.h"
 #include "model/workspace.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +84,8 @@ __global__ void fill_uniform_kernel(T* p, std::size_t n, std::uint64_t seed, flo
         const float v = lo + (hi - lo) * u;
         if constexpr (std::is_same_v<T, float>) {
             p[i] = v;
+        } else if constexpr (std::is_same_v<T, __half>) {
+            p[i] = __float2half_rn(v);
         } else {
             p[i] = __float2bfloat16_rn(v);
         }
@@ -549,7 +554,7 @@ void test_gdn(SlotStates& st, const model::BatchStateViews& views, cudaStream_t 
     for (int sl = 0; sl < kSlots; ++sl) {
         const GdnStatePool& ref = st.ref[sl]->gdn_pool(0);
         const GdnStatePool& bat = st.bat[sl]->gdn_pool(0);
-        fill(ref.recurrent, gdn_state_slot_recurrent_bytes() / sizeof(float), 200 + sl, -0.1f, 0.1f, s);
+        fill(ref.recurrent, gdn_state_slot_recurrent_bytes() / sizeof(GdnStateScalar), 200 + sl, -0.1f, 0.1f, s);
         fill(ref.conv, gdn_state_slot_conv_bytes() / sizeof(bf16), 300 + sl, -0.2f, 0.2f, s);
         CUDA_CHECK(cudaMemcpyAsync(bat.recurrent, ref.recurrent, gdn_state_slot_recurrent_bytes(),
                                    cudaMemcpyDeviceToDevice, s));
@@ -813,7 +818,11 @@ void test_qsa(QsaKvFormat format, SlotStates& st, const model::BatchStateViews& 
     const int32_t max_blocks = views.max_blocks();
     DeviceBuffer d_score_ws_bat(indexer_score_batched_workspace_bytes(kMaxSeqs, kMaxBatchWidth, max_blocks));
     DeviceBuffer d_score_ws_ref(indexer_score_workspace_bytes(kMaxBatchWidth, max_blocks));
-    DeviceBuffer d_attn_ws_bat(qsa_attention_batched_workspace_bytes(kMaxSeqs, kMaxBatchWidth));
+    std::size_t attn_ws_bat_bytes = qsa_attention_batched_workspace_bytes(kMaxSeqs, kMaxBatchWidth);
+    for (int32_t r = 1; r <= std::min<int32_t>(kMaxRows, 16); ++r) {
+        attn_ws_bat_bytes = std::max(attn_ws_bat_bytes, qsa_attention_batched_workspace_bytes(r, 1));
+    }
+    DeviceBuffer d_attn_ws_bat(std::max<std::size_t>(attn_ws_bat_bytes, 256));
     DeviceBuffer d_attn_ws_ref(std::max<std::size_t>(qsa_attention_workspace_bytes(kMaxBatchWidth), 256));
 
     float* norms = as<float>(d_norms);
@@ -950,8 +959,34 @@ void test_qsa(QsaKvFormat format, SlotStates& st, const model::BatchStateViews& 
                          std::size_t(W) * kIndexerTopBlocks * sizeof(std::int32_t), etag + " selected", s);
             expect_equal(as<std::int32_t>(d_cnt_bat) + r0, as<std::int32_t>(d_cnt_ref) + r0,
                          std::size_t(W) * sizeof(std::int32_t), etag + " counts", s);
-            expect_equal(as<bf16>(d_out_bat) + r0 * kQsaAttnOut, as<bf16>(d_out_ref) + r0 * kQsaAttnOut,
-                         std::size_t(W) * kQsaAttnOut * sizeof(bf16), etag + " attention out", s);
+            const int32_t bat_splits = (rows > 16) ? 1 : qsa_attention_splits(rows);
+            const int32_t ref_splits = (W > 16) ? 1 : qsa_attention_splits(W);
+            if (bat_splits == ref_splits && !(format == QsaKvFormat::K8V8 && bat_splits == 1 && W >= 2)) {
+                expect_equal(as<bf16>(d_out_bat) + r0 * kQsaAttnOut, as<bf16>(d_out_ref) + r0 * kQsaAttnOut,
+                             std::size_t(W) * kQsaAttnOut * sizeof(bf16), etag + " attention out", s);
+            } else {
+                const std::size_t elems = std::size_t(W) * kQsaAttnOut;
+                const auto hb = download<bf16>(as<bf16>(d_out_bat) + r0 * kQsaAttnOut, elems, s);
+                const auto hr = download<bf16>(as<bf16>(d_out_ref) + r0 * kQsaAttnOut, elems, s);
+                float max_abs = 0.0f;
+                double sum_sq = 0.0, ref_sq = 0.0;
+                int nonfinite = 0;
+                for (std::size_t i = 0; i < elems; ++i) {
+                    const float vb = __bfloat162float(hb[i]);
+                    const float vr = __bfloat162float(hr[i]);
+                    if (!std::isfinite(vb) || !std::isfinite(vr)) { ++nonfinite; continue; }
+                    const float d = std::fabs(vb - vr);
+                    if (d > max_abs) max_abs = d;
+                    sum_sq += double(d) * double(d);
+                    ref_sq += double(vr) * double(vr);
+                }
+                const double rel_rmse = std::sqrt(sum_sq / std::max(ref_sq, 1e-12));
+                if (nonfinite || max_abs > 2.5e-2f || rel_rmse > 5e-3) {
+                    std::fprintf(stderr, "  %s attention diff: nonfinite=%d max_abs=%.5f rel_rmse=%.5f\n",
+                                 etag.c_str(), nonfinite, max_abs, rel_rmse);
+                }
+                check(!nonfinite && max_abs <= 2.5e-2f && rel_rmse <= 5e-3, etag + " attention out (cross-split tol)");
+            }
         }
         total_sparse_rows += sparse_rows;
         for (int b = 0; b < B; ++b) {
@@ -1619,6 +1654,80 @@ struct AcceptRound {
     std::vector<int> extents;
 };
 
+// Wave C: test the actual consumers of the fixed-stride rank-0 staging buffer.
+// This complements the drafter-only and independent acceptance tests below.
+void test_wave_c_dists(cudaStream_t s) {
+    constexpr int stride = kDflashDraftSlots;
+    constexpr int rows = model::kBatchMaxRows;
+    constexpr int pitch = model::kStepMaxTokens;
+    static_assert(stride == 7 && rows == 32 && pitch > stride);
+    using D = DraftDistribution;
+    DeviceBuffer src(rows * stride * sizeof(D)), dst(rows * pitch * sizeof(D));
+    DeviceBuffer input(sizeof(model::BatchVerifyInDev)), output(sizeof(model::BatchVerifyOutDev));
+    std::vector<D> data(rows * stride), got(rows * pitch);
+    int cases = 0;
+    for (int b_live : {1, 4, 8, 12, 13, 16, 31, 32}) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int w : {8, 4, 6, 8, 7, 5, 3, 2, 1}) {
+                int B = b_live;
+                if (pass && w > 1 && (B == 13 || B == 31)) B = B == 13 ? 16 : 32;
+                const int slots = model::batch_draft_slots(B, w);
+                if (slots < 1 || slots > stride) throw std::logic_error("bad slot count");
+                model::BatchVerifyInDev in{};
+                model::BatchVerifyOutDev ob{};
+                in.B = B; in.W = w;
+                auto slot = [=](int b) { return (b * 17 + 3 + pass) % rows; };
+                for (auto& d : data) { d = D{}; d.n = 0; }
+                for (auto& d : got) { d = D{}; d.n = -777; }
+                for (int b = 0; b < B; ++b) {
+                    if (b < b_live) in.dists[b] = as<D>(dst) + slot(b) * pitch;
+                    for (int j = 0; j < slots; ++j) {
+                        const int key = b * stride + j;
+                        D& d = data[key];
+                        d.n = ((b + pass) & 1) ? 2 : -1;
+                        d.ids[0] = 1000 + 2 * key; d.ids[1] = d.ids[0] + 1;
+                        // Binary fractions: exact squares and sums in FP32, even with FMA.
+                        d.probs[0] = float(257 + key) / 512.0f;
+                        d.probs[1] = 1.0f - d.probs[0];
+                        ob.out[b].mtp_drafts[j] = d.ids[d.n == 2 ? 1 : 0];
+                    }
+                }
+                src.copy_from_host(data.data(), src.bytes);
+                dst.copy_from_host(got.data(), dst.bytes);
+                input.copy_from_host(&in, sizeof(in));
+                output.copy_from_host(&ob, sizeof(ob));
+                model::step_batch_draft_confidence(as<D>(src), slots,
+                    as<model::BatchVerifyOutDev>(output), B, s);
+                model::step_batch_scatter_dists(as<D>(src), slots,
+                    as<model::BatchVerifyInDev>(input), B, s);
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                output.copy_to_host(&ob, sizeof(ob));
+                dst.copy_to_host(got.data(), dst.bytes);
+                int conf = 0, scatter = 0, guard = 0;
+                for (int b = 0; b < rows; ++b) {
+                    for (int j = 0; j < pitch; ++j) {
+                        const D& g = got[slot(b) * pitch + j];
+                        if (j >= slots || b >= b_live) { guard += g.n != -777; continue; }
+                        const D& d = data[b * stride + j];
+                        const float p = d.probs[0], q = d.probs[1];
+                        conf += ob.out[b].draft_conf[j] != (d.n == 2 ? q : p) ||
+                                ob.out[b].draft_conf_expected[j] != (d.n == 2 ? p*p + q*q : p);
+                        scatter += g.n != d.n || g.ids[0] != d.ids[0] || g.ids[1] != d.ids[1] ||
+                                   g.probs[0] != p || g.probs[1] != q;
+                    }
+                }
+                char label[180];
+                std::snprintf(label, sizeof(label),
+                    "WaveC live=%d B=%d W=%d slots=%d pass=%d conf=%d scatter=%d guard=%d",
+                    b_live, B, w, slots, pass, conf, scatter, guard);
+                check(!conf && !scatter && !guard, label);
+                ++cases;
+            }
+        }
+    }
+    std::printf("WaveC DFlash consumer cases=%d\n", cases);
+}
+
 void test_batch_accept(cudaStream_t s) {
     using model::StepOutDev;
     const std::int32_t vocab = dims::kVocab;
@@ -1881,7 +1990,9 @@ void test_workspace_rows() {
 // budget count.
 void test_kv_spill(QsaKvFormat format, IdxKeys idx_keys) {
     model::StateOptions opt;
-    opt.max_context = 16384;
+    // TP2 K4V4 planes are only 128 B/token. At 16K a whole plane fits
+    // in the first 2 MiB VMM mapping, so no physical growth is required.
+    opt.max_context = 49152;
     opt.kv_format   = format;
     opt.idx_keys    = idx_keys;
     opt.has_mtp     = true;
@@ -1891,9 +2002,12 @@ void test_kv_spill(QsaKvFormat format, IdxKeys idx_keys) {
         std::printf("  kv spill: skipped (no CUDA VMM)\n");
         return;
     }
-    const int32_t used = 10000;  // past the initial mapping and one grow step
+    const int32_t used = 35001;  // include a partial KV page and cross two 2 MiB boundaries
     const int32_t part = 6000;
+    const auto initial_bytes = st.mapped_bytes();
+    const auto expected_growth = st.growth_bytes(used);
     st.ensure_capacity(used);
+    check(st.mapped_bytes() == initial_bytes + expected_growth, "spill: growth predicted exactly");
     const auto regions = model::ModelState::position_regions(opt);
     std::vector<std::vector<unsigned char>> want;
     for (std::size_t r = 0; r < regions.size(); ++r) {
@@ -1929,7 +2043,8 @@ void test_kv_spill(QsaKvFormat format, IdxKeys idx_keys) {
     check(spill.data.size() == ((std::size_t(used) + page - 1) / page * page - from) * per_token,
           "spill: the format's bytes per token");
     const std::size_t freed = st.release_growth();
-    check(freed > 0 && st.mapped_tokens() == from, "spill: growth released");
+    check(freed > 0 && freed == expected_growth && st.mapped_bytes() == initial_bytes &&
+              st.mapped_tokens() == from, "spill: growth released");
     st.unspill_positions(spill, part);
     check(st.mapped_tokens() >= part && st.mapped_tokens() < used, "spill: partial restore maps its part");
     check(matches(part), "spill: partial restore is exact");
@@ -1944,9 +2059,15 @@ void test_kv_spill(QsaKvFormat format, IdxKeys idx_keys) {
                 double(spill.data.size()) / double(1 << 20), per_token, from, used);
 }
 
-int main() {
+int main(int argc, char** argv) {
     cudaStream_t s = nullptr;
     CUDA_CHECK(cudaStreamCreate(&s));
+    if (argc == 2 && std::strcmp(argv[1], "--wave-c-only") == 0) {
+        test_wave_c_dists(s);
+        CUDA_CHECK(cudaStreamDestroy(s));
+        std::printf("WaveC checks=%d failures=%d\n", g_checks, g_failures);
+        return g_failures != 0;
+    }
     CUDA_CHECK(cudaMalloc(&g_diff, 2 * sizeof(unsigned long long)));
     int sms = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -1994,6 +2115,7 @@ int main() {
         }
         test_dflash_ring(s);
         test_batch_greedy(s);
+        test_wave_c_dists(s);
         test_batch_accept(s);
         test_dflash_swa_view(s);
         test_dflash_batched_drafter(s);

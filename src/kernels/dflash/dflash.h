@@ -250,11 +250,20 @@ void dflash_mlp_nvfp4_tp2(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
                           const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
                           const float* dn_s2, int tp_rank, __nv_bfloat16* mid_h,
                           __nv_bfloat16* partial_out, cudaStream_t stream);
+// Single-pass B=16 NVFP4 DFlash2 MLP (1x weight read across both 8-row halves) & linear.
+void dflash_mlp_nvfp4_b16_tp2(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
+                              const std::uint8_t* gu_scales, const float* gu_s2,
+                              const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
+                              const float* dn_s2, int tp_rank, __nv_bfloat16* mid_h,
+                              __nv_bfloat16* partial_out, cudaStream_t stream);
 
-// Register-direct NVFP4 B=8 DFlash2 linear [8, 2048] -> [8, n] BF16 (e.g. o_proj [2048, 2048]).
+// Register-direct NVFP4 B=8 / B=16 DFlash2 linear [B, 2048] -> [B, n] BF16 (e.g. o_proj).
 void dflash_linear_nvfp4_b8(const __nv_bfloat16* x, const std::uint8_t* codes,
                             const std::uint8_t* scales, const float* row_scale2, std::int32_t n,
                             __nv_bfloat16* out, cudaStream_t stream);
+void dflash_linear_nvfp4_b16(const __nv_bfloat16* x, const std::uint8_t* codes,
+                             const std::uint8_t* scales, const float* row_scale2, std::int32_t n,
+                             __nv_bfloat16* out, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // Batched drafting (model::BatchRunner): nb <= kDflashMaxBatchEntries draft blocks per launch.
@@ -270,10 +279,12 @@ void dflash_embed_block_batched(const __nv_bfloat16* embed_table, const std::int
                                 __nv_bfloat16* x_out, __nv_bfloat16* norm0_out,
                                 const std::int32_t* pos0_dev, std::int32_t pos0_stride,
                                 const std::int32_t* add_count_dev, std::int32_t add_stride,
-                                std::int32_t* frontier_out, cudaStream_t stream);
+                                std::int32_t* frontier_out, cudaStream_t stream,
+                                std::int32_t block_rows = kDflashBlockSize);
 void dflash_conv_prepare_batched(const __nv_bfloat16* x, const __nv_bfloat16* proj_out,
                                  const __nv_bfloat16* base_kernel, std::int32_t nb,
-                                 __nv_bfloat16* y_out, cudaStream_t stream);
+                                 __nv_bfloat16* y_out, cudaStream_t stream,
+                                 std::int32_t block_rows = kDflashBlockSize);
 void dflash_conv_finish_add_rmsnorm_batched(const __nv_bfloat16* sub_out,
                                             const __nv_bfloat16* proj_out,
                                             const __nv_bfloat16* base_kernel,
@@ -281,11 +292,13 @@ void dflash_conv_finish_add_rmsnorm_batched(const __nv_bfloat16* sub_out,
                                             const __nv_bfloat16* norm_w, std::int32_t nb,
                                             std::int32_t norm_start_row, float eps,
                                             __nv_bfloat16* norm_out, cudaStream_t stream,
-                                            std::int32_t norm_end_row = kDflashBlockSize);
+                                            std::int32_t norm_end_row = kDflashBlockSize,
+                                            std::int32_t block_rows = kDflashBlockSize);
 void dflash_qk_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                                  const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                                  std::int32_t nb, float eps, __nv_bfloat16* q_out,
-                                 __nv_bfloat16* k_out, __nv_bfloat16* v_out, cudaStream_t stream);
+                                 __nv_bfloat16* k_out, __nv_bfloat16* v_out, cudaStream_t stream,
+                                 std::int32_t block_rows = kDflashBlockSize);
 // Entry e reads the rings of views[seqs[e].slot] (layer `layer`); split_ws holds nb *
 // dflash_attn_workspace_bytes().
 // Tree-4 Stage-2 batched embed: nb blocks of 8 rows [anchor, branch_ids[b], M*6],
@@ -312,7 +325,7 @@ void dflash_swa_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k
                                   const std::int32_t* frontier_dev, std::int32_t nb,
                                   std::int32_t sliding_window, std::int32_t ring_cap,
                                   bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, std::int32_t block_rows = kDflashBlockSize);
 void dflash_mlp_nvfp4_batched(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
                               const std::uint8_t* gu_scales, const float* gu_s2,
                               const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
@@ -346,6 +359,13 @@ void dflash_score_supplement_fp8_batched(const __nv_bfloat16* x, std::int32_t nb
                                          std::int32_t supp_stride, float* supp_logits,
                                          cudaStream_t stream,
                                          std::int32_t slots = kDflashDraftSlots);
+// Single-launch 1-CTA-per-row top-16 + supplement merge for batched drafting (rows >= 28).
+void dflash_topk16_direct_batched(const float* logits, std::int32_t nb, std::int32_t vocab,
+                                  const std::int32_t* id_map, float* out_vals,
+                                  std::int32_t* out_ids, const float* supp_logits,
+                                  const std::int32_t* supp_ids, const std::int32_t* supp_count_dev,
+                                  std::int32_t supp_stride, cudaStream_t stream,
+                                  std::int32_t slots = kDflashDraftSlots);
 // Stage 2 over nb * 7 rows (stage 1 is row-local: dflash_topk16_stage1 with rows = nb * 7).
 void dflash_topk16_stage2_batched(const unsigned long long* tile_ws, std::int32_t nb,
                                   const std::int32_t* id_map, float* out_vals,
