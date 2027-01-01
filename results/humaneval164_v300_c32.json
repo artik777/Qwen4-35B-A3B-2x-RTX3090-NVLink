@@ -1,0 +1,53 @@
+{
+  "limit": 164,
+  "thinking": false,
+  "passed": 153,
+  "pass_rate_pct": 93.29,
+  "wall_s": 11.7,
+  "failures": [
+    [
+      "HumanEval/9",
+      "IndexError: list index out of range"
+    ],
+    [
+      "HumanEval/75",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/91",
+      "AssertionError: Test 2"
+    ],
+    [
+      "HumanEval/93",
+      "AssertionError: This prints if this assert fails 2 (good for debugging!)"
+    ],
+    [
+      "HumanEval/97",
+      "AssertionError: First test error: 6"
+    ],
+    [
+      "HumanEval/120",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/127",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/130",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/132",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/134",
+      "AssertionError"
+    ],
+    [
+      "HumanEval/145",
+      "AssertionError"
+    ]
+  ]
+}

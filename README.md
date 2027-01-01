@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on 2× NVIDIA RTX 3090 NVLink (Pure C++20/CUDA `sm_86` · FP16 GDN + 4-Warp DFlash SWA + 1-Bit Binary TC LM Head + D3 CP2 · `18.5K` Warm / `15.4K` HTTP 16K · `615–902` C1 Code · `1,914` C8 / `2,698` C16 / `3,534` C32 Peak · `150–155/164` HumanEval)
+# Qwen4-35B-A3B on 2× NVIDIA RTX 3090 NVLink (Pure C++20/CUDA `sm_86` · `v3.0.0 Final` · `3,711–3,764` C32 @ 250 W / **`4,614–4,793` C32 & `20,309` 8K Prefill @ 350 W** · `153–155/164` HumanEval)
 
 > **Verified Production Release (`v2.11.0` · Wave 42A/42B: FP16 GDN Recurrent State Storage (`+480 MiB/GPU`, `STACK:0`, Bit-Exact Deferred Fold) + `w.ab` Aux-Stream Prefill Overlap + 4-Warp Unified 8-Query Adaptive Split-K DFlash-2 SWA (`2.7×` faster) · CUDA `13.5.79`, 2× RTX 3090 strictly capped at `250.00 W/card`, NVLink `NV4`):**
 > - 🏆 **Zero Quality Loss — `155 / 164` (`94.5%` ALL-TIME HIGH!) C=8 (`18.6s`) & `152 / 164` (`92.7%`) C=1 (`35.7s`) Official HumanEval-164 · Smoke `math/code/uncensored = PASS`:** Verified live on `:8020` using the exact read-only NVIDIA ModelOpt QAD + Pi-adapter + surgical SVD abliteration weights (`Qwen4-35B-A3B-NVIDIA-QAD-SM86-pi-unc`) and Wave-7 on-policy DFlash-2 drafter (`qwen4-dflash2-dari-d10-w7-onpolicy`). All 5 kernel suites pass (`test_nvlink_tp2` `0.00e+00`, `test_ple_and_kernels`, `test_nvfp4_moe` RMSE `0.01721`, `test_dflash2`, `test_head4r` **100% exact top-1 match across `T=1..32`**).
@@ -13,6 +13,31 @@
 >   - **C16:** `2,563.0` → **`3,194.5 tok/s`** (peak **`3,241.0`**, **+24.6%**)
 >   - **C32:** `3,002.5` → **`4,249.0 tok/s`** (peak **`4,267.4`**, **+41.5% / 1.42×**)
 > - ⚡ **Zero-Dependency Native Binary (`qwengine-serve`):** Loads full TP=2 weights + TP=2/DP=2 DFlash-2 (`0.60 GiB`) + dual-GPU CUDA graphs in **`~9.5 s`**, fits cleanly inside **`12.8 GiB / 24 GiB`** per RTX 3090 (`32` concurrent VMM slots, `19.07 GiB` HugePage mmap PLE table in host RAM, zero Python/PyTorch/vLLM runtime overhead).
+
+## Latest Release: `v3.0.0` Final (Wave C + Single-Read W4A8 MoE Down)
+
+Live 5-Pillar OpenAI HTTP (`scripts/bench_5pillar.py`, 32 slots, cold diverse prompts, `cached=0`, `512` out, 3 rounds, canonical `w7-b8` drafter):
+
+| Metric | `v2.12.0` (`250 W`) | **`v3.0.0` Final (`250 W` primary)** | **`v3.0.0` Final (`350 W` stock TDP)** |
+|---|---:|---:|---:|
+| **HumanEval-164 C=1 / C=8 / C=32** | 154 / 155 / — | **153 / 153 / 153** (`31.3s` / `15.7s` / `11.7s`) | — |
+| **16K Dual-Needle / `ctest`** | PASS / 5/5 | **PASS / 17/17 PASS (`STACK:0 LOCAL:0`)** | PASS |
+| **C1 Code** (med / peak) | 552.4 / 750.8 | **611.9 / 772.8** | 586.6 / **786.3** |
+| **C1 Prose** (med / peak) | 361.9 / 374.5 | 352.1 / 383.0 | **393.6 / 439.4** |
+| **C1 Structured** (med / peak) | 551.8 / 744.3 | **566.6** / 613.0 | 558.5 / 571.7 |
+| **Prefill 4K** (`cached=0`) | 15,040.3 | 14,802.7 *(cool: **15,409.1**)* | **19,857.5** (`0.191 s`) |
+| **Prefill 8K** (`cached=0`) | 16,478.7 | 15,934.7 *(cool: **16,723.1**)* | **20,309.3** (`0.376 s`) |
+| **Prefill 16K** (`cached=0`) | 15,303.6 | 15,158.8 *(cool: **15,639.1**)* | **19,695.5** (`0.778 s`) |
+| **Prefill 32K** (`cached=0`) | 15,015.4 | 14,826.2 *(cool: **15,258.9**)* | **19,344.8** (`1.587 s`) |
+| **C4-Code** (med / peak) | 1,185.0 / 1,190.3 | **1,226.0 / 1,281.9** | **1,408.1 / 1,462.1** |
+| **C8-Code** (med / peak) | 1,723.9 / 1,926.2 | 1,653.1 / **1,962.2** | **1,947.0 / 1,959.5** |
+| **C16-Code** (med / peak) | 2,669.9 / 2,728.2 | **2,708.1 / 2,809.3** | **3,158.4 / 3,409.0** |
+| **C32-Code** (med / peak) | 3,420.5 / 3,431.4 | **3,711.3 / 3,763.5** (**+8.5%!**) | **4,614.3 / 4,793.1** |
+| **C32-Structured** (med / peak) | 3,288.2 / 3,424.6 | **3,385.8 / 3,527.6** | **4,452.4 / 4,586.7** |
+| **C32-Prose** (med / peak) | 2,389.2 / 2,398.0 | 2,361.1 / 2,376.0 | **2,949.1 / 2,957.5** |
+| **C32-Mixed** (med / peak) | 2,437.7 / 2,471.1 | **2,544.2 / 2,558.1** | **3,128.5 / 3,304.8** |
+
+Raw JSONs: [`results/bench_5pillar_v300_250w.json`](results/bench_5pillar_v300_250w.json), [`results/bench_5pillar_v300_350w.json`](results/bench_5pillar_v300_350w.json), [`results/humaneval164_v300_c1.json`](results/humaneval164_v300_c1.json), [`results/humaneval164_v300_c8.json`](results/humaneval164_v300_c8.json), [`results/humaneval164_v300_c32.json`](results/humaneval164_v300_c32.json). Full wave history & rejected experiments: [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md#v300-final-wave-c--single-read-w4a8-moe-down).
 
 ## Latest Release: `v2.12.0` (Wave A + B1)
 

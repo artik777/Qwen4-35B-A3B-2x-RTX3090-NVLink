@@ -85,3 +85,4 @@ Modifications by artik777/Qwen4-35B-A3B-2x-RTX3090-NVLink:
   (https://github.com/bpx03/QEngine), Copyright (c) 2026 Krzysztof Jagus, MIT License.
 
 src/kernels/comm/nvlink_tp2.cu LL16 uint4+uint2 AllReduce: concept adapted from bpx03/QEngine comm_ll16.cuh (MIT License).
+src/kernels/moe/moe_prefill.cu wgemm_i8_down_single_act_kernel: single-read activation Down concept adapted from bpx03/QEngine k_moe_dn_q2 (MIT License).

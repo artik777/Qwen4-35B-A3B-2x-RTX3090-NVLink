@@ -1984,6 +1984,304 @@ void launch_wgemm_w4a8_tm128(const GemmW4A8Args& g, int grid, cudaStream_t strea
     launch_wgemm_i8<MODE, K, 128, PerTok>(g, grid, stream);
 }
 
+
+// Wave C+ (Single-read activation W4A8 Down, concept adapted from bpx03/QEngine k_moe_dn_q2, MIT):
+// Keeps full TM (128 or 64) per CTA so w2 weights are NEVER duplicated (1x weight reads!),
+// loads all KS=kInter/64 slices of ws.act into SMEM ONCE (32 KiB for TM=128, TP2 kInter=256),
+// and splits N=2048 across N_SPLITS=2 CTAs (8 x 128 output cols/CTA -> 8x fewer ws.act HBM reads,
+// 2x SM load balance on hot experts, STACK:0 LOCAL:0, 46.5 KiB SMEM -> 2 CTAs/SM on sm_86).
+template <int TM_, int N_SPLITS_>
+struct CfgI8DnSingle {
+    static constexpr int TM         = TM_;
+    static constexpr int N_SPLITS   = N_SPLITS_;
+    static constexpr int TN_L       = 128;
+    static constexpr int BK_L       = 64;
+    static constexpr int KS         = kInter / BK_L;               // 4 in TP2, 8 in TP1
+    static constexpr int NSTEPS     = (kHidden / TN_L) / N_SPLITS; // 8 when N_SPLITS=2
+    static constexpr int CODE_ROW   = kInter / 2;
+    static constexpr int SCALE_ROW  = kInter / 16;
+    static constexpr int WSTRIDE    = 48;
+    static constexpr int A_SLICE    = TM * BK_L;
+    static constexpr int A_BYTES    = KS * A_SLICE;                // 32,768 B for TM=128 TP2
+    static constexpr int W_BYTES    = TN_L * WSTRIDE;              // 6,144 B
+    static constexpr int OFF_W      = A_BYTES;
+    static constexpr int OFF_ASC    = OFF_W + 2 * W_BYTES;
+    static constexpr int OFF_DSTP   = OFF_ASC + KS * TM * 4;
+    static constexpr int SMEM       = OFF_DSTP + TM * 4;           // 47,616 B (46.5 KiB) for TM=128 TP2
+    static_assert((kInter % 64) == 0 && kHidden == 2048 && (16 % N_SPLITS) == 0);
+};
+
+template <int TM, int N_SPLITS, int MTT>
+__device__ __forceinline__ void dn_single_act_body(
+    const GemmW4A8Args& g, int e, int n, int step0,
+    unsigned char* a_smem, unsigned char* w_smem, const float* asc_smem, const int* dst_p_smem,
+    const std::uint8_t* code_e, const std::uint8_t* scale_e) {
+    using C = CfgI8DnSingle<TM, N_SPLITS>;
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int lane      = tid & 31;
+    const int warp      = tid >> 5;
+    const int n_lane    = lane >> 2;
+    const int c         = lane & 3;
+    const std::uint32_t a_smem_base = static_cast<std::uint32_t>(__cvta_generic_to_shared(a_smem));
+
+    auto load_w = [&](std::uint32_t stage_off, int step, int ks) {
+        unsigned char* dst = w_smem + stage_off;
+        const int n0   = (step0 + step) * C::TN_L;
+        const int w_r  = tid >> 1;
+        const int w_sg = tid & 1;
+        cp_async16(dst + static_cast<std::uint32_t>(w_r * C::WSTRIDE + w_sg * 16),
+                   code_e + static_cast<std::int64_t>(n0 + w_r) * C::CODE_ROW + ks * 32 + w_sg * 16, 16);
+        if (tid < 128) {
+            cp_async4(dst + static_cast<std::uint32_t>(tid * C::WSTRIDE + 32),
+                      scale_e + static_cast<std::int64_t>(n0 + tid) * C::SCALE_ROW + ks * 4);
+        }
+    };
+
+    auto clean_e4m3x4 = [](std::uint32_t w) -> std::uint32_t {
+        w &= 0x7F7F7F7Fu;
+        const std::uint32_t nan_msb = (w + 0x01010101u) & 0x80808080u;
+        const std::uint32_t nan_msk = nan_msb - (nan_msb >> 7);
+        return w & ~nan_msk;
+    };
+
+#pragma unroll 1
+    for (int step = 0; step < C::NSTEPS; ++step) {
+        float acc[MTT][2][4];
+#pragma unroll
+        for (int mt = 0; mt < MTT; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                acc[mt][nt][0] = 0.0f;
+                acc[mt][nt][1] = 0.0f;
+                acc[mt][nt][2] = 0.0f;
+                acc[mt][nt][3] = 0.0f;
+            }
+        }
+#pragma unroll 1
+        for (int ks = 0; ks < C::KS; ++ks) {
+            const int gstep = step * C::KS + ks;
+            const std::uint32_t cur_off = (gstep & 1) ? static_cast<std::uint32_t>(C::W_BYTES) : 0u;
+            const std::uint32_t nxt_off = (gstep & 1) ? 0u : static_cast<std::uint32_t>(C::W_BYTES);
+            if (gstep + 1 < C::NSTEPS * C::KS) {
+                const int ng = gstep + 1;
+                load_w(nxt_off, ng / C::KS, ng % C::KS);
+                cp_commit();
+            }
+
+            const unsigned char* w_stage = w_smem + cur_off;
+            const unsigned char* wr0     = w_stage + (warp * 16 + n_lane) * C::WSTRIDE;
+            const unsigned char* wr1     = wr0 + 8 * C::WSTRIDE;
+            const std::uint32_t sc0 = clean_e4m3x4(*reinterpret_cast<const std::uint32_t*>(wr0 + 32));
+            const std::uint32_t sc1 = clean_e4m3x4(*reinterpret_cast<const std::uint32_t*>(wr1 + 32));
+
+            const int quad_base       = lane & ~3;
+            const std::uint32_t my_sc = (c < 2) ? sc0 : sc1;
+            const float my_smax       = float2_from_e4m3x2(static_cast<std::uint16_t>(max_u8x4(my_sc))).x;
+            const float my_inv        = my_smax > 0.0f ? (20.0f * __frcp_rn(my_smax)) : 0.0f;
+            const float sm0_e         = __shfl_sync(0xffffffffu, my_smax, c * 8);
+            const float sm0_o         = __shfl_sync(0xffffffffu, my_smax, c * 8 + 4);
+            const float sm1_e         = __shfl_sync(0xffffffffu, my_smax, c * 8 + 2);
+            const float sm1_o         = __shfl_sync(0xffffffffu, my_smax, c * 8 + 6);
+            const float inv0          = __shfl_sync(0xffffffffu, my_inv, quad_base | 0);
+            const float inv1          = __shfl_sync(0xffffffffu, my_inv, quad_base | 2);
+
+            const float m_lo0 = (c & 1) ? 2.0f : 0.0f;
+            const float m_lo1 = (c & 1) ? 3.0f : 0.5f;
+            const float m_lo2 = (c & 1) ? 4.0f : 1.0f;
+            const float m_lo3 = (c & 1) ? 6.0f : 1.5f;
+            const std::uint32_t pair_sel = (c < 2) ? 0x4420u : 0x4431u;
+            std::uint32_t b0[2][2], b1[2][2];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const std::uint32_t sc_nt   = (nt == 0) ? sc0 : sc1;
+                const float inv_nt          = (nt == 0) ? inv0 : inv1;
+                const unsigned char* wr     = (nt == 0) ? wr0 : wr1;
+                const std::uint32_t sc_pair = detail::prmt_b32(sc_nt, 0u, pair_sel);
+                const float2 sc_f2          = float2_from_e4m3x2(static_cast<std::uint16_t>(sc_pair));
+#pragma unroll
+                for (int lkk = 0; lkk < 2; ++lkk) {
+                    const float r = ((lkk == 0) ? sc_f2.x : sc_f2.y) * inv_nt;
+                    const std::uint32_t lut   = e2m1_lut_u8x4(m_lo0, m_lo1, m_lo2, m_lo3, r);
+                    const std::uint32_t l0_lo = __shfl_sync(0xffffffffu, lut, quad_base | 0);
+                    const std::uint32_t l0_hi = __shfl_sync(0xffffffffu, lut, quad_base | 1);
+                    const std::uint32_t l1_lo = __shfl_sync(0xffffffffu, lut, quad_base | 2);
+                    const std::uint32_t l1_hi = __shfl_sync(0xffffffffu, lut, quad_base | 3);
+                    const std::uint32_t u0    = *reinterpret_cast<const std::uint16_t*>(wr + lkk * 16 + c * 2);
+                    const std::uint32_t u1    = *reinterpret_cast<const std::uint16_t*>(wr + lkk * 16 + 8 + c * 2);
+                    b0[lkk][nt] = e2m1x4_lut_s8x4(u0, l0_lo, l0_hi);
+                    b1[lkk][nt] = e2m1x4_lut_s8x4(u1, l1_lo, l1_hi);
+                }
+            }
+
+            const std::uint32_t a_kk0 = a_smem_base + static_cast<std::uint32_t>(ks * C::A_SLICE) + swz64_b(lane & 15, lane >> 4);
+            const std::uint32_t a_kk1 = a_smem_base + static_cast<std::uint32_t>(ks * C::A_SLICE) + swz64_b(lane & 15, 2 + (lane >> 4));
+            const float* asc_cur      = asc_smem + ks * C::TM;
+            std::uint32_t af0[4], af1[4];
+            ldmatrix_x4(af0[0], af0[1], af0[2], af0[3], a_kk0);
+#pragma unroll
+            for (int mt = 0; mt < MTT; ++mt) {
+                ldmatrix_x4(af1[0], af1[1], af1[2], af1[3], a_kk1 + static_cast<std::uint32_t>(mt * 1024));
+                int t0[4], t1[4];
+                mma_s8_bias(t0[0], t0[1], t0[2], t0[3], af0[0], af0[1], af0[2], af0[3], b0[0][0], b1[0][0]);
+                mma_s8_bias(t1[0], t1[1], t1[2], t1[3], af0[0], af0[1], af0[2], af0[3], b0[0][1], b1[0][1]);
+                if (mt + 1 < MTT) {
+                    ldmatrix_x4(af0[0], af0[1], af0[2], af0[3],
+                                a_kk0 + static_cast<std::uint32_t>((mt + 1) * 1024));
+                }
+                mma_s8(t0[0], t0[1], t0[2], t0[3], af1[0], af1[1], af1[2], af1[3], b0[1][0], b1[1][0]);
+                mma_s8(t1[0], t1[1], t1[2], t1[3], af1[0], af1[1], af1[2], af1[3], b0[1][1], b1[1][1]);
+                float f0v[4], f1v[4];
+                unbias_s32x4(t0, f0v);
+                unbias_s32x4(t1, f1v);
+                const float asl = asc_cur[mt * 16 + n_lane];
+                const float ash = asc_cur[mt * 16 + n_lane + 8];
+                acc[mt][0][0] = fmaf(f0v[0], asl * sm0_e, acc[mt][0][0]);
+                acc[mt][0][1] = fmaf(f0v[1], asl * sm0_o, acc[mt][0][1]);
+                acc[mt][0][2] = fmaf(f0v[2], ash * sm0_e, acc[mt][0][2]);
+                acc[mt][0][3] = fmaf(f0v[3], ash * sm0_o, acc[mt][0][3]);
+                acc[mt][1][0] = fmaf(f1v[0], asl * sm1_e, acc[mt][1][0]);
+                acc[mt][1][1] = fmaf(f1v[1], asl * sm1_o, acc[mt][1][1]);
+                acc[mt][1][2] = fmaf(f1v[2], ash * sm1_e, acc[mt][1][2]);
+                acc[mt][1][3] = fmaf(f1v[3], ash * sm1_o, acc[mt][1][3]);
+                asm volatile("" : "+f"(acc[mt][0][0]), "+f"(acc[mt][1][0]));
+            }
+
+            if (gstep + 1 < C::NSTEPS * C::KS) {
+                cp_wait<0>();
+                __syncthreads();
+            }
+        }
+
+        const float f0     = __ldg(g.factors0 + e) * (1.0f / 20.0f);
+        auto* out_bf       = static_cast<std::uint16_t*>(g.out);
+        const int col_base = (step0 + step) * C::TN_L + warp * 16 + c * 2;
+#pragma unroll
+        for (int mt = 0; mt < MTT; ++mt) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int row = mt * 16 + n_lane + half * 8;
+                if (row < n) {
+                    const int dst_p = dst_p_smem[row];
+                    std::uint16_t* dst = out_bf + static_cast<std::size_t>(dst_p) * kHidden + col_base;
+                    *reinterpret_cast<std::uint32_t*>(dst) =
+                        pack_bf16x2(acc[mt][0][2 * half] * f0, acc[mt][0][2 * half + 1] * f0);
+                    *reinterpret_cast<std::uint32_t*>(dst + 8) =
+                        pack_bf16x2(acc[mt][1][2 * half] * f0, acc[mt][1][2 * half + 1] * f0);
+                }
+            }
+        }
+    }
+}
+
+template <int TM, int N_SPLITS>
+__global__ void __launch_bounds__(256, 2) wgemm_i8_down_single_act_kernel(const GemmW4A8Args g) {
+    using C = CfgI8DnSingle<TM, N_SPLITS>;
+    const int tile_idx = static_cast<int>(blockIdx.x) / N_SPLITS;
+    if (tile_idx >= *g.w.tiles_n) return;
+    const int split_id = static_cast<int>(blockIdx.x) - tile_idx * N_SPLITS;
+    const int step0    = split_id * C::NSTEPS;
+    const int4 tile    = g.w.tiles[tile_idx];
+    const int e = tile.x, pb = tile.y, n = tile.z;
+    if (n <= 0) return;
+
+    extern __shared__ __align__(128) unsigned char smem[];
+    unsigned char* a_smem = smem;
+    unsigned char* w_smem = smem + C::OFF_W;
+    float* asc_smem       = reinterpret_cast<float*>(smem + C::OFF_ASC);
+    int* dst_p_smem       = reinterpret_cast<int*>(smem + C::OFF_DSTP);
+
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int a_r0     = tid >> 2;
+    const int a_seg_ld = tid & 3;
+    const int a_bytes0 = (a_r0 < n) ? 16 : 0;
+    const std::int8_t* arow0 = g.a_i8 + static_cast<std::size_t>(pb + (a_r0 < n ? a_r0 : 0)) * kInter;
+    const std::int8_t* arow1 = nullptr;
+    int a_bytes1 = 0;
+    if constexpr (TM == 128) {
+        const int a_r1 = a_r0 + 64;
+        a_bytes1       = (a_r1 < n) ? 16 : 0;
+        arow1          = g.a_i8 + static_cast<std::size_t>(pb + (a_r1 < n ? a_r1 : 0)) * kInter;
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < C::KS; ++ks) {
+        cp_async16(a_smem + ks * C::A_SLICE + swz64_b(a_r0, a_seg_ld),
+                   arow0 + ks * C::BK_L + a_seg_ld * 16, a_bytes0);
+        if constexpr (TM == 128) {
+            cp_async16(a_smem + ks * C::A_SLICE + swz64_b(a_r0 + 64, a_seg_ld),
+                       arow1 + ks * C::BK_L + a_seg_ld * 16, a_bytes1);
+        }
+    }
+
+    const std::uint8_t* code_e =
+        g.codes + static_cast<std::int64_t>(e) * kHidden * C::CODE_ROW;
+    const std::uint8_t* scale_e =
+        g.scales + static_cast<std::int64_t>(e) * kHidden * C::SCALE_ROW;
+    const int w_r   = tid >> 1;
+    const int w_seg = tid & 1;
+    const int n0_init = step0 * C::TN_L;
+    cp_async16(w_smem + w_r * C::WSTRIDE + w_seg * 16,
+               code_e + static_cast<std::int64_t>(n0_init + w_r) * C::CODE_ROW + w_seg * 16, 16);
+    if (tid < 128) {
+        cp_async4(w_smem + tid * C::WSTRIDE + 32,
+                  scale_e + static_cast<std::int64_t>(n0_init + tid) * C::SCALE_ROW);
+    }
+    cp_commit();
+
+    constexpr int kAscTotal = C::TM * C::KS;
+#pragma unroll
+    for (int idx = tid; idx < kAscTotal; idx += 256) {
+        const int r  = idx / C::KS;
+        const int ks = idx % C::KS;
+        asc_smem[ks * C::TM + r] =
+            (r < n) ? __ldg(g.act_scales + static_cast<std::size_t>(pb + r) * C::KS + ks) : 0.0f;
+    }
+    if (tid < C::TM) {
+        dst_p_smem[tid] = (tid < n) ? __ldg(g.w.pair_dst + pb + tid) : 0;
+    }
+
+    cp_wait<0>();
+    __syncthreads();
+
+    const int mact = (n + 15) >> 4;
+    if constexpr (TM == 128) {
+        switch (mact) {
+            case 1: dn_single_act_body<TM, N_SPLITS, 1>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 2: dn_single_act_body<TM, N_SPLITS, 2>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 3: dn_single_act_body<TM, N_SPLITS, 3>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 4: dn_single_act_body<TM, N_SPLITS, 4>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 5: dn_single_act_body<TM, N_SPLITS, 5>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 6: dn_single_act_body<TM, N_SPLITS, 6>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 7: dn_single_act_body<TM, N_SPLITS, 7>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            default: dn_single_act_body<TM, N_SPLITS, 8>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+        }
+    } else {
+        switch (mact) {
+            case 1: dn_single_act_body<TM, N_SPLITS, 1>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 2: dn_single_act_body<TM, N_SPLITS, 2>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            case 3: dn_single_act_body<TM, N_SPLITS, 3>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+            default: dn_single_act_body<TM, N_SPLITS, 4>(g, e, n, step0, a_smem, w_smem, asc_smem, dst_p_smem, code_e, scale_e); break;
+        }
+    }
+}
+
+template <int TM, int N_SPLITS>
+void launch_wgemm_i8_down_single(const GemmW4A8Args& g, int max_tiles, cudaStream_t stream) {
+    using C = CfgI8DnSingle<TM, N_SPLITS>;
+    static_assert(C::SMEM <= 49152);
+    static std::once_flag once[16];
+    int dev = 0;
+    (void)cudaGetDevice(&dev);
+    std::call_once(once[dev & 15], [] {
+        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_down_single_act_kernel<TM, N_SPLITS>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        CUDA_CHECK(cudaFuncSetAttribute(wgemm_i8_down_single_act_kernel<TM, N_SPLITS>,
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    });
+    wgemm_i8_down_single_act_kernel<TM, N_SPLITS><<<max_tiles * N_SPLITS, 256, C::SMEM, stream>>>(g);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <Mode MODE, int K, bool PerTok = false>
 void launch_wgemm_w4a8_tm64(const GemmW4A8Args& g, int grid, cudaStream_t stream) {
     launch_wgemm_i8<MODE, K, 64, PerTok>(g, grid, stream);
@@ -3625,14 +3923,25 @@ void moe_prefill_experts(const __nv_bfloat16* x, const float* router_logits,
             GemmW4A8Args d8{experts.w2, experts.w2_scale, experts.w2_factor, experts.w2_factor,
                             reinterpret_cast<const std::int8_t*>(ws.act), nullptr, act_scales, ws,
                             static_cast<void*>(ws.down), T, max_tiles};
+            static const bool use_dn_single = [] {
+                const char* v = std::getenv("QWENGINE_MOE_DN_SINGLE");
+                return v ? (std::atoi(v) != 0) : true;
+            }();
+            constexpr bool kDn128Fits = (CfgI8DnSingle<128, 4>::SMEM <= 49152);
             if (tm == 128) {
                 if (use_pertok) launch_wgemm_w4a8_tm128<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
                 else            launch_wgemm_w4a8_tm128<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
-                launch_wgemm_w4a8_tm128<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+                if constexpr (kDn128Fits) {
+                    if (use_dn_single) launch_wgemm_i8_down_single<128, 4>(d8, max_tiles, stream);
+                    else               launch_wgemm_w4a8_tm128<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+                } else {
+                    launch_wgemm_w4a8_tm128<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+                }
             } else {
                 if (use_pertok) launch_wgemm_w4a8_tm64<Mode::Up, kHidden, true>(u8, (2 * kInter / 128) * max_tiles, stream);
                 else            launch_wgemm_w4a8_tm64<Mode::Up, kHidden, false>(u8, (2 * kInter / 128) * max_tiles, stream);
-                launch_wgemm_w4a8_tm64<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
+                if (use_dn_single) launch_wgemm_i8_down_single<64, 4>(d8, max_tiles, stream);
+                else               launch_wgemm_w4a8_tm64<Mode::Down, kInter>(d8, (kHidden / 128) * max_tiles, stream);
             }
             return;
         }

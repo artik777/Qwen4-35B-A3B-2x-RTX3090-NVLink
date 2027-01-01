@@ -204,6 +204,14 @@ Every change below was tested directly on **2× NVIDIA RTX 3090 (`sm_86`, 24 GiB
 | **Uncalibrated `E_k/L(1+k)` linear width rule in `speculation.cpp` (replacing `tau=0.25`)** | Regressed C1 Code (`615 → 531`) and C1 Prose (`387 → 350`) on cold prompts | Reverted to calibrated `tau=0.25` |
 | **Lowering `moe_batch_prefill_min_t` to `32` & `n8192_k256` `min_tokens` to `32`** | Regressed `C4-Code` (`B=4, W=8, T=32`) vs `moe_decode` + `gr_up_mma_sm86` | Raised both to `48` (keeps `C4` fast while `C8+` gets full speedup) |
 
+## v3.0.0 Final (Wave C + Single-Read W4A8 MoE Down)
+
+| Wave | Change | Result | Quality |
+|---|---|---|---|
+| **Wave C (`wave-c`)** | QSA Quad Batched Verify (`attention.cu`), GDN 8-Warp Batched Recurrence (`recurrent.{cu,cuh}`), DFlash-2 Batched `b16` & Direct TopK16 (`dflash.cu`), GR Down INT8-A8 K-Split (`gr.cu`), TP2 KV sizing & admission serialization fix, 64-bit atomic-safe LL16, `lm_head_b1` `s_red[0]` sync fix, `QWENGINE_STRICT_HEAD` flag (`0` in `launch/start.sh`), fixed `test_batching`/`test_text_and_spec` + `VerifyRates` policy | **250 W:** C32-Code **`3,711.3`** (peak `3,763.5`, **+8.5%** vs v2.12), C16-Code **`2,708.1`**, C32-Struct **`3,385.8`**, C32-Mixed **`2,544.2`**, C1 Code **`611.9`** (peak `772.8`); **350 W stock TDP:** Prefill **8K `20,309` / 4K `19,858` / 16K `19,696` / 32K `19,345`**, C32-Code **`4,614.3`** (peak **`4,793.1`**), C32-Struct **`4,452.4`**, C16-Code **`3,158.4`** | **17/17 `ctest` PASS**, **16K Dual-Needle PASS**, **HumanEval-164 `153/164` (`93.3%`) across C=1 (`31.3s`), C=8 (`15.7s`), C=32 (`11.7s`)** |
+| **Wave C+ (`moe_prefill.cu`, `launch/start.sh`)** | `wgemm_i8_down_single_act_kernel<TM, 4>` (concept adapted from `bpx03/QEngine` `k_moe_dn_q2`, MIT): loads all `KS` slices of `ws.act` into 32 KiB SMEM once per CTA with `N_SPLITS=4` (4× fewer `ws.act` HBM reads, zero `w2` weight duplication, direct register epilogue, `REG:128 STACK:0 LOCAL:0`) + `QWENGINE_TP2_LL16_MAX_T=32` | `qwengine-profile --prefill-T 4096`: `11_moe_experts_x40` **`68.13 → 61.72 ms` (`-6.41 ms / -9.4%`)**, full TP2 `warm` **`308.1 → 297.9 ms` (`-10.1 ms`)**; cool 250 W HTTP Prefill: **4K `15,409` / 8K `16,723` / 16K `15,639` / 32K `15,259`** (ALL 4 records!) | `test_nvfp4_moe` `T=280` `rel_rmse=0.0172067` (7-digit exact match), `STACK:0 LOCAL:0` |
+| **Rejected in A/B** | `QWENGINE_MOE_W4A8_MIN_T=192` + `C32 W=8` (`HEAD4R=256`); `qwen4-dflash2-d10-w8-b16-onpolicy` (`block=16`) drafter | W4A8 at `T=192` regressed C32-Code `3,642 → 3,173` (`W=8`: `3,333`); `w8-b16` regressed C1 Code `572 → 480`, C32 `3,642 → 3,197` and dropped HumanEval to `150/164` | kept `W4A8_MIN_T=257`, `C32 W=6`, canonical `w7-b8` |
+
 ## v2.12.0 (Wave A + B1)
 
 | Wave | Change | Result | Quality |
